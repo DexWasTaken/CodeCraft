@@ -225,8 +225,8 @@ pub const LIGHT: Palette = Palette {
 };
 
 pub const FOREST: Palette = Palette {
-    shell: c(0x072219),
-    panel: c(0x0B3126),
+    shell: c(0x03130D),
+    panel: c(0x082A20),
     editor: c(0x0F3D30),
     raised: c(0x14493A),
     hover: c(0x17513F),

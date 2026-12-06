@@ -1,5 +1,5 @@
 //! CodeCraft desktop app: the main window with the JetBrains-style layout.
-//! M0 so far: themes and corner styles, project tree, tabs, a read-only file view with syntax colours,
+//! M0 so far: themes and corner styles, project tree, tabs, an editor with syntax colours and colour boxes,
 //! Git status in the tree, tabs, gutter and toolbar.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -584,7 +584,7 @@ impl App {
                         Part::Icon(Icon::ChevD, 14.0, p.faint),
                     ],
                 )
-                .on_hover_text("Branches arrive with the Git tool window in M5");
+                .on_hover_text("Branches arrive with the Git tool window in M6");
 
                 let (m, a, d) = (repo.count(Change::Modified), repo.count(Change::Added), repo.count(Change::Removed));
                 if m + a + d > 0 {
@@ -611,15 +611,15 @@ impl App {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings (arrive in M7)", Tone::Normal);
+                icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings (arrive in M9)", Tone::Normal);
                 icons::icon_button(ui, &p, r, 30.0, Icon::Search, "Find anything (arrives in M2)", Tone::Normal);
                 let roller = icons::icon_button(ui, &p, r, 30.0, Icon::Roller, "Theme and corners", Tone::Normal);
                 egui::Popup::menu(&roller).align(egui::RectAlign::BOTTOM_END).show(|ui| self.theme_menu(ui));
                 let (sep, _) = ui.allocate_exact_size(vec2(9.0, 18.0), Sense::hover());
                 ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, p.line_soft));
                 icons::icon_button(ui, &p, r, 30.0, Icon::Stop, "Stop", Tone::Disabled);
-                icons::icon_button(ui, &p, r, 30.0, Icon::Bug, "Debug (arrives in M4)", Tone::Colored(p.indicator));
-                icons::icon_button(ui, &p, r, 30.0, Icon::Play, "Run (arrives in M4)", Tone::Colored(p.ok));
+                icons::icon_button(ui, &p, r, 30.0, Icon::Bug, "Debug (arrives in M7)", Tone::Colored(p.indicator));
+                icons::icon_button(ui, &p, r, 30.0, Icon::Play, "Run (arrives in M5)", Tone::Colored(p.ok));
                 let mut parts = Vec::new();
                 if let Some(path) = self.active.and_then(|i| self.tabs.get(i)).and_then(|t| t.buffer.path()) {
                     parts.push(Part::File(path.to_path_buf()));
@@ -631,7 +631,7 @@ impl App {
                     stroke: Some(p.line_soft),
                     ..self.widget_style(28.0)
                 };
-                icons::chip(ui, &p, &style, "Run configuration: Current File", parts).on_hover_text("Run configurations arrive in M4");
+                icons::chip(ui, &p, &style, "Run configuration: Current File", parts).on_hover_text("Run configurations arrive in M5");
             });
         });
     }
@@ -882,11 +882,11 @@ impl App {
         child.set_clip_rect(body.intersect(ui.clip_rect()));
         match self.bottom {
             Bottom::Run => self.run_body(&mut child),
-            Bottom::Terminal => empty_state(&mut child, &p, "The terminal arrives in milestone M4, with run configurations."),
+            Bottom::Terminal => empty_state(&mut child, &p, "The terminal arrives in milestone M5 (see PLAN.md), with run configurations."),
             Bottom::Problems => empty_state(
                 &mut child,
                 &p,
-                "Inspections and quick fixes arrive in milestone M3. Problems will be listed here.",
+                "Inspections and quick fixes arrive in milestone M3 (see PLAN.md). Problems will be listed here.",
             ),
             Bottom::Git => self.git_body(&mut child),
         }
@@ -906,7 +906,13 @@ impl App {
                 icons::icon_button(ui, &p, r, 28.0, Icon::Stop, "Stop", Tone::Disabled);
             });
             ui.painter().vline(tools.left() + 40.0, tools.y_range(), Stroke::new(1.0, p.line_soft));
-            ui.vertical(|ui| empty_state(ui, &p, "Nothing has run yet. Run configurations and test results arrive in milestone M4."));
+            ui.vertical(|ui| {
+                empty_state(
+                    ui,
+                    &p,
+                    "Nothing has run yet. Run configurations and test results arrive in milestone M5 (see PLAN.md).",
+                )
+            });
         });
     }
 
@@ -1008,7 +1014,7 @@ impl App {
                     let seg = |ui: &mut Ui, text: String, tip: &str| {
                         icons::chip(ui, &p, &style, &text, vec![Part::Text(text.clone(), font.clone(), p.muted)]).on_hover_text(tip);
                     };
-                    seg(ui, tab.lang.name().to_owned(), "Language. Language servers arrive in M1.");
+                    seg(ui, tab.lang.name().to_owned(), "Language. Language servers arrive in M3.");
                     seg(ui, tab.indent_label.clone(), "Indentation");
                     seg(ui, "UTF-8".to_owned(), "File encoding");
                     seg(ui, if tab.buffer.line_ending() == "\r\n" { "CRLF" } else { "LF" }.to_owned(), "Line separator");

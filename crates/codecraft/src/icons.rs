@@ -31,6 +31,12 @@ pub enum Icon {
     Minus,
     Roller,
     Git,
+    File,
+    FileText,
+    FileBraces,
+    FileConfig,
+    FileCode,
+    FileImage,
 }
 
 impl Icon {
@@ -59,6 +65,12 @@ impl Icon {
             Icon::Minus => egui::include_image!("../icons/minus.svg"),
             Icon::Roller => egui::include_image!("../icons/roller.svg"),
             Icon::Git => egui::include_image!("../icons/git.svg"),
+            Icon::File => egui::include_image!("../icons/file.svg"),
+            Icon::FileText => egui::include_image!("../icons/file-text.svg"),
+            Icon::FileBraces => egui::include_image!("../icons/file-braces.svg"),
+            Icon::FileConfig => egui::include_image!("../icons/file-config.svg"),
+            Icon::FileCode => egui::include_image!("../icons/file-code.svg"),
+            Icon::FileImage => egui::include_image!("../icons/file-image.svg"),
         }
     }
 }
@@ -125,33 +137,37 @@ pub fn count_badge(ui: &Ui, p: &Palette, anchor: Rect, count: usize) {
     ui.painter().galley(rect.center() - text.size() / 2.0, text, p.editor);
 }
 
-/// The coloured square that says what kind of file a path is.
+/// What kind of file a path is: a filled letter badge for code languages, a tinted line icon for
+/// everything else.
 pub fn file_badge(ui: &Ui, p: &Palette, path: &Path, center: egui::Pos2) {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    // (label, fill, ink); a transparent fill draws an outlined badge.
-    let (label, fill, ink) = match ext.as_str() {
-        "ts" | "tsx" | "mts" | "cts" => ("TS", Color32::from_rgb(0x2F, 0x74, 0xC0), Color32::WHITE),
-        "js" | "jsx" | "mjs" | "cjs" => ("JS", Color32::from_rgb(0xE9, 0xCF, 0x4B), Color32::from_rgb(0x2B, 0x25, 0x00)),
-        "py" | "pyi" => ("PY", Color32::from_rgb(0x3B, 0x6F, 0xA3), Color32::from_rgb(0xFF, 0xE8, 0x73)),
-        "rs" => ("RS", Color32::from_rgb(0xB8, 0x55, 0x2E), Color32::WHITE),
-        "json" | "jsonc" => ("{}", Color32::TRANSPARENT, p.syntax.string),
-        "md" | "markdown" => ("M", Color32::TRANSPARENT, p.muted),
-        "toml" | "yaml" | "yml" | "lock" => ("T", Color32::TRANSPARENT, p.muted),
-        "html" | "htm" | "svg" | "xml" => ("<>", Color32::TRANSPARENT, p.syntax.keyword),
-        "css" | "scss" | "less" => ("#", Color32::TRANSPARENT, p.syntax.number),
-        "png" | "jpg" | "jpeg" | "gif" | "ico" | "webp" => ("◩", Color32::TRANSPARENT, p.muted),
-        _ => ("·", Color32::TRANSPARENT, p.faint),
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    // (label, fill, ink) for the code languages.
+    let badge = match ext.as_str() {
+        "ts" | "tsx" | "mts" | "cts" => Some(("TS", Color32::from_rgb(0x2F, 0x74, 0xC0), Color32::WHITE)),
+        "js" | "jsx" | "mjs" | "cjs" => Some(("JS", Color32::from_rgb(0xE9, 0xCF, 0x4B), Color32::from_rgb(0x2B, 0x25, 0x00))),
+        "py" | "pyi" => Some(("PY", Color32::from_rgb(0x3B, 0x6F, 0xA3), Color32::from_rgb(0xFF, 0xE8, 0x73))),
+        "rs" => Some(("RS", Color32::from_rgb(0xB8, 0x55, 0x2E), Color32::WHITE)),
+        _ => None,
     };
-    let rect = Rect::from_center_size(center, Vec2::splat(15.0));
-    if fill == Color32::TRANSPARENT {
-        ui.painter()
-            .rect_stroke(rect.shrink(0.5), 3.0, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
-    } else {
+    if let Some((label, fill, ink)) = badge {
+        let rect = Rect::from_center_size(center, Vec2::splat(15.0));
         ui.painter().rect_filled(rect, 3.0, fill);
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), semibold(8.5), ink);
+        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
+        return;
     }
-    let size = if label.chars().count() > 1 { 8.5 } else { 9.5 };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), semibold(size), ink);
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
+    let (icon, color) = match ext.as_str() {
+        "md" | "markdown" | "txt" | "rst" => (Icon::FileText, p.syntax.type_name),
+        "json" | "jsonc" => (Icon::FileBraces, p.syntax.string),
+        "toml" | "yaml" | "yml" | "lock" | "ini" | "cfg" | "env" => (Icon::FileConfig, p.syntax.number),
+        "html" | "htm" | "svg" | "xml" => (Icon::FileCode, p.syntax.keyword),
+        "css" | "scss" | "less" => (Icon::FileCode, p.syntax.constant),
+        "png" | "jpg" | "jpeg" | "gif" | "ico" | "webp" => (Icon::FileImage, p.ok),
+        _ if name.starts_with('.') => (Icon::FileConfig, p.faint),
+        _ => (Icon::File, p.faint),
+    };
+    paint(ui, icon, center, 17.0, color);
 }
 
 /// One piece of a [`chip`]: the toolbar widgets, bottom tabs and status segments are rows of these.
