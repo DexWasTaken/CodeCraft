@@ -13,6 +13,7 @@ pub enum Lang {
     Json,
     Markdown,
     Html,
+    Css,
     Plain,
 }
 
@@ -28,6 +29,7 @@ impl Lang {
             "json" | "jsonc" => Lang::Json,
             "md" | "markdown" => Lang::Markdown,
             "html" | "htm" | "svg" | "xml" => Lang::Html,
+            "css" | "scss" | "less" => Lang::Css,
             _ => Lang::Plain,
         }
     }
@@ -42,11 +44,12 @@ impl Lang {
             Lang::Json => "JSON",
             Lang::Markdown => "Markdown",
             Lang::Html => "HTML",
+            Lang::Css => "CSS",
             Lang::Plain => "Plain text",
         }
     }
 
-    fn line_comment(self) -> Option<&'static str> {
+    pub fn line_comment(self) -> Option<&'static str> {
         match self {
             Lang::TypeScript | Lang::JavaScript | Lang::Rust | Lang::Json => Some("//"),
             Lang::Python | Lang::Toml => Some("#"),
@@ -249,7 +252,8 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
     }
 
     let comment = lang.line_comment();
-    let block = matches!(lang, Lang::TypeScript | Lang::JavaScript | Lang::Rust | Lang::Json);
+    let block = matches!(lang, Lang::TypeScript | Lang::JavaScript | Lang::Rust | Lang::Json | Lang::Css);
+    let css = lang == Lang::Css;
     let mut prev_word: &str = "";
     while i < b.len() {
         let rest = &text[i..];
@@ -309,16 +313,28 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
             }
             continue;
         }
+        // A CSS hex colour reads as one number.
+        if css && c == b'#' && rest[1..].starts_with(|ch: char| ch.is_ascii_hexdigit()) {
+            let end = i + 1 + rest[1..].bytes().take_while(u8::is_ascii_alphanumeric).count();
+            push(i..end, Kind::Number);
+            i = end;
+            continue;
+        }
         if c.is_ascii_digit() {
             let end = i + rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.').count();
             push(i..end, Kind::Number);
             i = end;
             continue;
         }
-        if c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80 {
+        // Only a letter, `_` or `$` starts a word. (Testing the first byte alone let any non-ASCII
+        // character in, such as `›`, which then matched zero characters and never advanced.)
+        let first = rest.chars().next().unwrap_or(' ');
+        // CSS names may hold and start with dashes (`--shell-bg`, `-webkit-x`).
+        let css_word = css && first == '-' && rest[1..].starts_with(|ch: char| ch.is_alphabetic() || ch == '-');
+        if first.is_alphabetic() || first == '_' || first == '$' || css_word {
             let len: usize = rest
                 .char_indices()
-                .find(|(_, ch)| !(ch.is_alphanumeric() || *ch == '_' || *ch == '$'))
+                .find(|(_, ch)| !(ch.is_alphanumeric() || *ch == '_' || *ch == '$' || (css && *ch == '-')))
                 .map_or(rest.len(), |(n, _)| n);
             let word = &rest[..len];
             let after = rest[len..].trim_start();
@@ -326,6 +342,14 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
                 if lang.constants().contains(&word) {
                     Kind::Constant
                 } else if lang == Lang::Toml && after.starts_with('=') {
+                    Kind::Keyword
+                } else {
+                    Kind::Text
+                }
+            } else if css {
+                if after.starts_with('(') {
+                    Kind::Function
+                } else if after.starts_with(':') && !after.starts_with("::") && prev_word != ":" {
                     Kind::Keyword
                 } else {
                     Kind::Text
@@ -420,6 +444,50 @@ mod tests {
         let py = line_states(Lang::Python, ["x = '''doc", "more", "'''", "y"].into_iter());
         assert_eq!(py[3], State::Normal);
         assert_eq!(py[1], State::LongString(Quote::TripleSingle));
+    }
+
+    #[test]
+    fn every_language_covers_lines_with_any_characters() {
+        let langs = [
+            Lang::TypeScript,
+            Lang::JavaScript,
+            Lang::Python,
+            Lang::Rust,
+            Lang::Toml,
+            Lang::Json,
+            Lang::Markdown,
+            Lang::Html,
+            Lang::Css,
+            Lang::Plain,
+        ];
+        let samples = [
+            "a › b · c",
+            "✓ 😀 é_1 “x” ‘y’ —",
+            "<p>fieldnotes › <b>orders.ts</b></p>",
+            "x = '€' # ±",
+            "'\u{301}",
+        ];
+        for lang in langs {
+            for text in samples {
+                let (runs, _) = line(lang, text, State::Normal);
+                let mut at = 0;
+                for (range, _) in runs {
+                    assert_eq!(range.start, at, "{lang:?} left a gap in {text:?}");
+                    at = range.end;
+                }
+                assert_eq!(at, text.len(), "{lang:?} stopped early in {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn css() {
+        let got = kinds(Lang::Css, ".a { --shell-bg: #2A2C30; color: rgba(1, 2, 3, .5); } /* x */");
+        assert!(got.contains(&("--shell-bg", Kind::Keyword)));
+        assert!(got.contains(&("#2A2C30", Kind::Number)));
+        assert!(got.contains(&("color", Kind::Keyword)));
+        assert!(got.contains(&("rgba", Kind::Function)));
+        assert!(got.contains(&("/* x */", Kind::Comment)));
     }
 
     #[test]

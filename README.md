@@ -29,6 +29,26 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+## Editor keys
+
+JetBrains-style defaults on Windows:
+
+| Keys | Does |
+|---|---|
+| Ctrl+S / Ctrl+Shift+S | Save / save all |
+| Ctrl+Z / Ctrl+Shift+Z | Undo / redo (typing and deleting undo a run at a time) |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste; with nothing selected they act on the whole line |
+| Ctrl+D / Ctrl+Y | Duplicate / delete line |
+| Ctrl+/ | Comment or uncomment lines |
+| Tab / Shift+Tab | Indent / outdent (whole lines when several are selected) |
+| Ctrl+Arrows, Ctrl+Backspace, Ctrl+Delete | Move or delete by word |
+| Home, Ctrl+Home, Ctrl+End | Smart home, start and end of file |
+| Ctrl+F4 | Close tab (asks first if it has unsaved changes) |
+
+Click the gutter beside a line number to toggle a breakpoint; click a line number to select the line.
+
+Colour values (`#5BE0B0`, `#fff8`, `rgb(…)`, `rgba(…)`) get a small colour box in front of them: in CSS and HTML anywhere outside comments, in code only inside strings. Click the box to open a colour picker; the value is rewritten in its own format as you pick (hex keeps its case and length unless the colour needs more digits), and everything picked in one go is one undo step. Escape or a click elsewhere closes it.
+
 ## Screenshots without the screen
 
 The app can save its own window, which works even when the desktop is locked:
@@ -37,15 +57,15 @@ The app can save its own window, which works even when the desktop is locked:
 $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OPEN="PLAN.md"; $env:CODECRAFT_CAPTURE="shot.png"; cargo run -p codecraft
 ```
 
-`CODECRAFT_OPEN` takes several files separated by `;` (the last one is active), and `CODECRAFT_BOTTOM` picks the bottom tool window (`Run`, `Terminal`, `Problems` or `Git`). `CODECRAFT_CAPTURE_MS` sets how long to wait before saving (2000 by default).
+`CODECRAFT_OPEN` takes several files separated by `;` (the last one is active), and `CODECRAFT_BOTTOM` picks the bottom tool window (`Run`, `Terminal`, `Problems` or `Git`). `CODECRAFT_CAPTURE_MS` sets how long to wait before saving (2000 by default). `CODECRAFT_SCRIPT` plays editor input first, for example `goto:3:0|type:hello|key:Enter|key:ctrl+S` (see `crates/codecraft/src/script.rs`).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `crates/codecraft-text` | Text buffer: rope, edits, undo/redo, load/save |
+| `crates/codecraft-text` | Text buffer (rope, grouped undo/redo, load/save), caret movement (`cursor.rs`) and editing commands (`ops.rs`) |
 | `crates/codecraft-theme` | Theme and corner tokens, egui style |
-| `crates/codecraft` | The desktop app: window layout, project tree, Git status (`git.rs`), interim syntax colours (`syntax.rs`) |
+| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), interim syntax colours (`syntax.rs`) |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence) |
 | `assets/icon` | App icon (tile, full-bleed, transparent) |
 | `design/` | HTML sketch and screenshots |

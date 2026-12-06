@@ -138,6 +138,7 @@ pub fn file_badge(ui: &Ui, p: &Palette, path: &Path, center: egui::Pos2) {
         "md" | "markdown" => ("M", Color32::TRANSPARENT, p.muted),
         "toml" | "yaml" | "yml" | "lock" => ("T", Color32::TRANSPARENT, p.muted),
         "html" | "htm" | "svg" | "xml" => ("<>", Color32::TRANSPARENT, p.syntax.keyword),
+        "css" | "scss" | "less" => ("#", Color32::TRANSPARENT, p.syntax.number),
         "png" | "jpg" | "jpeg" | "gif" | "ico" | "webp" => ("◩", Color32::TRANSPARENT, p.muted),
         _ => ("·", Color32::TRANSPARENT, p.faint),
     };

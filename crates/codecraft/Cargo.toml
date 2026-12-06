@@ -16,6 +16,7 @@ codecraft-text.workspace = true
 codecraft-theme.workspace = true
 egui.workspace = true
 eframe.workspace = true
+similar = "2"
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 

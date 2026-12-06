@@ -36,7 +36,7 @@ The editor is a custom widget, not `egui::TextEdit`: it lays out only visible li
 
 ## Milestones
 
-1. **M0 Skeleton:** window with the full layout, the three themes and corner styles, project tree, tabs, a basic editor (typing, selection, undo, scrolling) and save. *Started: layout, themes, tree, tabs and a read-only file view.*
+1. **M0 Skeleton:** window with the full layout, the three themes and corner styles, project tree, tabs, a basic editor (typing, selection, undo, scrolling) and save. *Done: layout, themes, tree with Git colours, tabs, editing (caret, selection, clipboard, bracket pairs, auto-indent, grouped undo/redo, line commands), save with unsaved-change prompts, live change bars. Still open: reloading files changed on disk, and opening a folder from inside the app.*
 2. **M1 Editor quality:** tree-sitter highlighting, multiple cursors, find/replace, split views, bracket matching, auto-indent, large-file speed.
 3. **M2 Search:** command registry, double-Shift "Find anything" over files, symbols, actions and settings, recent files, find in files.
 4. **M3 Language smarts:** diagnostics, completion, hover, go to definition, find usages, rename, Alt+Enter quick fixes, formatting, Problems tool window.

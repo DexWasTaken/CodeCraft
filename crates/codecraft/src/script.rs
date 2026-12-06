@@ -1,0 +1,112 @@
+//! Developer input script for checking the editor without touching the real keyboard:
+//! `CODECRAFT_SCRIPT="goto:3:0|type:hello|key:Enter|key:ctrl+z"` plays one step per frame
+//! once the window has settled. Steps: `type:TEXT`, `key:[ctrl+][shift+][alt+]NAME` (egui key
+//! names such as Enter, Tab, ArrowLeft, Z), `paste:TEXT`, `copy`, `cut`, `goto:LINE:COL` and
+//! `sel:LINE:COL:LINE:COL` (lines and columns from 0), and `click:X:Y` (a left click at window
+//! point X, Y; press and release play on separate steps).
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use egui::{Event, Key, Modifiers};
+
+pub enum Step {
+    Events(Vec<Event>),
+    Select(usize, usize, usize, usize),
+}
+
+pub struct Script {
+    steps: VecDeque<Step>,
+    start: Instant,
+    /// Events reach the app a frame after they are queued, so every other frame is left empty
+    /// to keep caret jumps from overtaking the keys before them.
+    rest: bool,
+}
+
+impl Script {
+    pub fn from_env() -> Option<Script> {
+        let text = std::env::var("CODECRAFT_SCRIPT").ok()?;
+        let steps = text.split('|').filter(|s| !s.is_empty()).flat_map(parse).collect();
+        Some(Script {
+            steps,
+            start: Instant::now() + Duration::from_millis(600),
+            rest: false,
+        })
+    }
+
+    /// The next step, once the window has had time to settle.
+    pub fn next(&mut self) -> Option<Step> {
+        if Instant::now() < self.start {
+            return None;
+        }
+        self.rest = !self.rest;
+        if !self.rest {
+            return None;
+        }
+        self.steps.pop_front()
+    }
+}
+
+fn parse(step: &str) -> Vec<Step> {
+    one(step).map_or_else(|| click(step).unwrap_or_default(), |s| vec![s])
+}
+
+/// `click:X:Y` as a move-and-press step and a release step.
+fn click(step: &str) -> Option<Vec<Step>> {
+    let (x, y) = step.strip_prefix("click:")?.split_once(':')?;
+    let pos = egui::pos2(x.parse().ok()?, y.parse().ok()?);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    Some(vec![
+        Step::Events(vec![Event::PointerMoved(pos), button(true)]),
+        Step::Events(vec![button(false)]),
+    ])
+}
+
+fn one(step: &str) -> Option<Step> {
+    let (verb, arg) = step.split_once(':').unwrap_or((step, ""));
+    let nums = || arg.split(':').map(|n| n.parse::<usize>().unwrap_or(0)).collect::<Vec<_>>();
+    match verb {
+        "type" => Some(Step::Events(vec![Event::Text(arg.to_owned())])),
+        "paste" => Some(Step::Events(vec![Event::Paste(arg.to_owned())])),
+        "copy" => Some(Step::Events(vec![Event::Copy])),
+        "cut" => Some(Step::Events(vec![Event::Cut])),
+        "goto" => {
+            let n = nums();
+            let (l, c) = (n.first().copied().unwrap_or(0), n.get(1).copied().unwrap_or(0));
+            Some(Step::Select(l, c, l, c))
+        }
+        "sel" => {
+            let n = nums();
+            let at = |i: usize| n.get(i).copied().unwrap_or(0);
+            Some(Step::Select(at(0), at(1), at(2), at(3)))
+        }
+        "key" => {
+            let mut modifiers = Modifiers::NONE;
+            let mut name = arg;
+            while let Some((m, rest)) = name.split_once('+') {
+                match m {
+                    "ctrl" => modifiers |= Modifiers::COMMAND,
+                    "shift" => modifiers |= Modifiers::SHIFT,
+                    "alt" => modifiers |= Modifiers::ALT,
+                    _ => {}
+                }
+                name = rest;
+            }
+            let key = Key::from_name(name)?;
+            let press = |pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            Some(Step::Events(vec![press(true), press(false)]))
+        }
+        _ => None,
+    }
+}

@@ -105,50 +105,35 @@ pub enum LineMark {
     RemovedBelow,
 }
 
-/// Per-line marks for one file against HEAD. Empty for untracked files or outside a repository.
-pub fn line_marks(file: &Path, lines: usize) -> Vec<Option<LineMark>> {
-    let mut marks = vec![None; lines];
-    let Some(dir) = file.parent() else { return marks };
-    let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
-        return marks;
-    };
-    let Some(diff) = git(dir, &["diff", "--no-color", "--no-ext-diff", "-U0", "HEAD", "--", name]) else {
-        return marks;
-    };
-    for hunk in diff.lines().filter(|l| l.starts_with("@@")) {
-        let Some((old_count, new_start, new_count)) = parse_hunk(hunk) else {
-            continue;
-        };
-        let mark = match (old_count, new_count) {
-            (_, 0) => {
-                // Removed lines sit after `new_start`; mark the line above the gap.
-                if let Some(m) = new_start.checked_sub(1).and_then(|i| marks.get_mut(i)) {
-                    *m = Some(LineMark::RemovedBelow);
-                }
-                continue;
+/// The file as of the last commit, split into lines, or `None` when it isn't tracked
+/// (or there is no commit, or no repository).
+pub fn head_lines(file: &Path) -> Option<Vec<String>> {
+    let dir = file.parent()?;
+    let name = file.file_name()?.to_str()?;
+    let text = git(dir, &["show", &format!("HEAD:./{name}")])?;
+    // Split like the editor does, so a final line break leaves an empty last line in both.
+    Some(text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned()).collect())
+}
+
+/// Per-line marks for `current` against the committed `head` lines.
+pub fn line_marks(head: &[String], current: &[String]) -> Vec<Option<LineMark>> {
+    let mut marks = vec![None; current.len()];
+    let mut mark = |range: std::ops::Range<usize>, m: LineMark| {
+        for i in range {
+            if let Some(slot) = marks.get_mut(i) {
+                *slot = Some(m);
             }
-            (0, _) => LineMark::Added,
-            _ => LineMark::Modified,
-        };
-        for i in new_start.saturating_sub(1)..new_start.saturating_sub(1) + new_count {
-            if let Some(m) = marks.get_mut(i) {
-                *m = Some(mark);
-            }
+        }
+    };
+    for op in similar::capture_diff_slices(similar::Algorithm::Myers, head, current) {
+        match op {
+            similar::DiffOp::Equal { .. } => {}
+            similar::DiffOp::Insert { new_index, new_len, .. } => mark(new_index..new_index + new_len, LineMark::Added),
+            similar::DiffOp::Replace { new_index, new_len, .. } => mark(new_index..new_index + new_len, LineMark::Modified),
+            similar::DiffOp::Delete { new_index, .. } => mark(new_index.saturating_sub(1)..new_index.max(1), LineMark::RemovedBelow),
         }
     }
     marks
-}
-
-/// `@@ -a,b +c,d @@` → (b, c, d). A missing count means 1.
-fn parse_hunk(line: &str) -> Option<(usize, usize, usize)> {
-    let mut parts = line.split_whitespace().skip(1);
-    let range = |s: &str| -> Option<(usize, usize)> {
-        let (start, count) = s.split_once(',').unwrap_or((s, "1"));
-        Some((start.parse().ok()?, count.parse().ok()?))
-    };
-    let (_, old_count) = range(parts.next()?.strip_prefix('-')?)?;
-    let (new_start, new_count) = range(parts.next()?.strip_prefix('+')?)?;
-    Some((old_count, new_start, new_count))
 }
 
 /// Git prints `/` separators; the tree uses the platform's own.
@@ -174,10 +159,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hunks() {
-        assert_eq!(parse_hunk("@@ -3,2 +3,4 @@ fn x"), Some((2, 3, 4)));
-        assert_eq!(parse_hunk("@@ -10 +10 @@"), Some((1, 10, 1)));
-        assert_eq!(parse_hunk("@@ -7,3 +6,0 @@"), Some((3, 6, 0)));
+    fn marks_from_line_diff() {
+        let lines = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let head = lines(&["a", "b", "c", "d"]);
+        let now = lines(&["a", "B", "c", "new", "d"]);
+        assert_eq!(line_marks(&head, &now), [None, Some(LineMark::Modified), None, Some(LineMark::Added), None]);
+        let cut = lines(&["a", "d"]);
+        assert_eq!(line_marks(&head, &cut), [Some(LineMark::RemovedBelow), None]);
     }
 
     #[test]

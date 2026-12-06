@@ -3,12 +3,14 @@
 //! Git status in the tree, tabs, gutter and toolbar.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod colors;
+mod editor;
 mod git;
 mod icons;
+mod script;
 mod syntax;
 mod tree;
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -16,9 +18,8 @@ use codecraft_text::Buffer;
 use codecraft_theme::{Corners, Palette, Theme};
 use egui::{Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 
-use git::{Change, LineMark, Repo};
+use git::{Change, Repo};
 use icons::{ChipStyle, Icon, Part, Tone};
-use syntax::{Kind, Lang};
 
 const TOOLBAR_H: f32 = 40.0;
 const STATUS_H: f32 = 24.0;
@@ -26,16 +27,6 @@ const STRIPE_W: f32 = 40.0;
 const HEAD_H: f32 = 34.0;
 const TABS_H: f32 = 36.0;
 const CRUMBS_H: f32 = 28.0;
-const CODE_LINE_H: f32 = 22.0;
-// Gutter columns, left to right: line number, breakpoint, fold, change bar.
-const NUM_W: f32 = 52.0;
-const MARK_W: f32 = 18.0;
-const FOLD_W: f32 = 14.0;
-const VC_W: f32 = 6.0;
-const GUTTER_W: f32 = NUM_W + MARK_W + FOLD_W + VC_W;
-const TEXT_PAD: f32 = 10.0;
-const BREAKPOINT: Color32 = Color32::from_rgb(0xE5, 0x58, 0x4A);
-
 fn main() -> eframe::Result {
     let root = std::env::args_os()
         .nth(1)
@@ -57,42 +48,11 @@ fn main() -> eframe::Result {
     eframe::run_native("CodeCraft", options, Box::new(move |cc| Ok(Box::new(App::new(cc, root).with_capture_env()))))
 }
 
-struct Tab {
-    name: String,
-    buffer: Buffer,
-    lang: Lang,
-    /// The lexer state each line starts in.
-    states: Vec<syntax::State>,
-    marks: Vec<Option<LineMark>>,
-    breakpoints: BTreeSet<usize>,
-    /// The line the caret is on, counted from 0.
-    line: usize,
-    crlf: bool,
-    indent: String,
-}
-
-impl Tab {
-    fn new(path: &Path, buffer: Buffer) -> Tab {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let lang = Lang::from_path(path);
-        let lines: Vec<String> = (0..buffer.len_lines()).map(|i| expand_tabs(&buffer.line(i).unwrap_or_default())).collect();
-        let states = syntax::line_states(lang, lines.iter().map(String::as_str));
-        let marks = git::line_marks(path, buffer.len_lines());
-        let head: String = buffer.text().chars().take(64 * 1024).collect();
-        let crlf = head.contains("\r\n");
-        let indent = detect_indent(&lines);
-        Tab {
-            name,
-            buffer,
-            lang,
-            states,
-            marks,
-            breakpoints: BTreeSet::new(),
-            line: 0,
-            crlf,
-            indent,
-        }
-    }
+/// A close the user has to confirm because of unsaved changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Close {
+    Tab(usize),
+    Window,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,7 +88,11 @@ impl Bottom {
 struct App {
     root: PathBuf,
     tree: tree::Node,
-    tabs: Vec<Tab>,
+    tabs: Vec<editor::Doc>,
+    clip: editor::LineClip,
+    pending_close: Option<Close>,
+    /// The user chose to discard unsaved changes and quit.
+    allow_close: bool,
     active: Option<usize>,
     theme: Theme,
     corners: Corners,
@@ -143,6 +107,7 @@ struct App {
     mark: egui::TextureHandle,
     error: Option<String>,
     capture: Option<Capture>,
+    script: Option<script::Script>,
 }
 
 /// Developer capture: `CODECRAFT_CAPTURE=out.png` saves the window once it has settled, then quits.
@@ -171,6 +136,9 @@ impl App {
             root,
             tree,
             tabs: Vec::new(),
+            clip: editor::LineClip::default(),
+            pending_close: None,
+            allow_close: false,
             active: None,
             theme: Theme::default(),
             corners: Corners::default(),
@@ -184,6 +152,7 @@ impl App {
             mark,
             error: None,
             capture: None,
+            script: None,
         };
         // The first Git read happens up front so the first frame already shows the branch and colours.
         app.repo = Repo::load(&app.root);
@@ -215,6 +184,7 @@ impl App {
                 self.open(&path);
             }
         }
+        self.script = script::Script::from_env();
         if let Some(path) = std::env::var_os("CODECRAFT_CAPTURE") {
             self.capture = Some(Capture {
                 path: PathBuf::from(path),
@@ -229,11 +199,12 @@ impl App {
     fn open(&mut self, path: &Path) {
         if let Some(i) = self.tabs.iter().position(|t| t.buffer.path() == Some(path)) {
             self.active = Some(i);
+            self.tabs[i].focus = true;
             return;
         }
         match Buffer::open(path) {
             Ok(buffer) => {
-                self.tabs.push(Tab::new(path, buffer));
+                self.tabs.push(editor::Doc::new(path, buffer));
                 self.active = Some(self.tabs.len() - 1);
                 self.error = None;
             }
@@ -241,7 +212,17 @@ impl App {
         }
     }
 
+    /// Close a tab, asking first when it has unsaved changes.
     fn close(&mut self, index: usize) {
+        if self.tabs.get(index).is_some_and(|t| t.buffer.is_modified()) {
+            self.active = Some(index);
+            self.pending_close = Some(Close::Tab(index));
+        } else {
+            self.close_now(index);
+        }
+    }
+
+    fn close_now(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
         }
@@ -267,8 +248,145 @@ impl App {
         });
         self.repo_rx = Some(rx);
         for tab in &mut self.tabs {
-            if let Some(path) = tab.buffer.path() {
-                tab.marks = git::line_marks(path, tab.buffer.len_lines());
+            tab.reload_head();
+        }
+    }
+
+    /// Save one tab. Returns false (and shows why) when it failed.
+    fn save(&mut self, index: usize, ctx: &egui::Context) -> bool {
+        let Some(tab) = self.tabs.get_mut(index) else { return false };
+        match tab.buffer.save() {
+            Ok(()) => {
+                self.error = None;
+                self.refresh_git(ctx);
+                true
+            }
+            Err(e) => {
+                self.error = Some(format!("Couldn't save {}: {e}", tab.name));
+                false
+            }
+        }
+    }
+
+    fn save_all(&mut self, ctx: &egui::Context) -> bool {
+        let mut ok = true;
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].buffer.is_modified() {
+                ok &= self.save(i, ctx);
+            }
+        }
+        ok
+    }
+
+    /// Ctrl+S, Ctrl+Shift+S and Ctrl+F4 work wherever the focus is.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        let save_all = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)));
+        let save = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)));
+        let close = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F4)));
+        if save_all {
+            self.save_all(ctx);
+        } else if save && let Some(i) = self.active {
+            self.save(i, ctx);
+        }
+        if close && let Some(i) = self.active {
+            self.close(i);
+        }
+    }
+
+    /// Keep the window open while files have unsaved changes, and ask.
+    fn guard_close(&mut self, ctx: &egui::Context) {
+        // A developer capture closes the window itself and must not stop at the dialog.
+        let capturing = self.capture.as_ref().is_some_and(|c| c.requested);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && !capturing && self.tabs.iter().any(|t| t.buffer.is_modified()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_close = Some(Close::Window);
+        }
+    }
+
+    /// The "save changes?" dialog for a tab or the whole window.
+    fn close_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_close else { return };
+        let p = self.theme.palette();
+        let (title, body) = match pending {
+            Close::Tab(i) => match self.tabs.get(i) {
+                Some(tab) => (
+                    format!("Save changes to {}?", tab.name),
+                    "Your changes will be lost if you don't save them.".to_owned(),
+                ),
+                None => {
+                    self.pending_close = None;
+                    return;
+                }
+            },
+            Close::Window => {
+                let names: Vec<&str> = self.tabs.iter().filter(|t| t.buffer.is_modified()).map(|t| t.name.as_str()).collect();
+                let title = if names.len() == 1 {
+                    "1 file has unsaved changes".to_owned()
+                } else {
+                    format!("{} files have unsaved changes", names.len())
+                };
+                (title, names.join(", "))
+            }
+        };
+        #[derive(PartialEq)]
+        enum Choice {
+            Save,
+            Discard,
+            Cancel,
+        }
+        let mut choice = None;
+        let frame = Frame::new()
+            .fill(p.raised)
+            .stroke(Stroke::new(1.0, p.line))
+            .corner_radius(self.radii().popup)
+            .inner_margin(Margin::same(18));
+        let modal = egui::Modal::new(egui::Id::unique("unsaved-changes")).frame(frame).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(egui::RichText::new(title).font(icons::semibold(15.0)).color(p.text));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(body).color(p.muted));
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let save_label = if pending == Close::Window { "Save all" } else { "Save" };
+                let save = ui.add(
+                    egui::Button::new(egui::RichText::new(save_label).color(Color32::WHITE))
+                        .fill(p.select)
+                        .min_size(vec2(84.0, 30.0)),
+                );
+                if ui.add(egui::Button::new("Don't save").min_size(vec2(84.0, 30.0))).clicked() {
+                    choice = Some(Choice::Discard);
+                }
+                if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 30.0))).clicked() {
+                    choice = Some(Choice::Cancel);
+                }
+                if save.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    choice = Some(Choice::Save);
+                }
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(Choice::Cancel);
+        }
+        let Some(choice) = choice else { return };
+        self.pending_close = None;
+        match (pending, choice) {
+            (_, Choice::Cancel) => {}
+            (Close::Tab(i), Choice::Save) => {
+                if self.save(i, ctx) {
+                    self.close_now(i);
+                }
+            }
+            (Close::Tab(i), Choice::Discard) => self.close_now(i),
+            (Close::Window, Choice::Save) => {
+                if self.save_all(ctx) {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            (Close::Window, Choice::Discard) => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
@@ -311,6 +429,23 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some(step) = self.script.as_mut().and_then(script::Script::next) else {
+            return;
+        };
+        match step {
+            script::Step::Events(events) => raw.events.extend(events),
+            script::Step::Select(l1, c1, l2, c2) => {
+                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+                    let anchor = codecraft_text::cursor::pos(&doc.buffer, l1, c1);
+                    let head = codecraft_text::cursor::pos(&doc.buffer, l2, c2);
+                    doc.sel = codecraft_text::Selection::new(anchor, head);
+                    doc.focus = true;
+                }
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.tick_capture(ui);
         if self.applied != Some((self.theme, self.corners)) {
@@ -322,6 +457,8 @@ impl eframe::App for App {
             self.refresh_git(ui.ctx());
         }
         self.focused = focused;
+        self.shortcuts(ui.ctx());
+        self.guard_close(ui.ctx());
         if let Some(rx) = &self.repo_rx
             && let Ok(repo) = rx.try_recv()
         {
@@ -366,6 +503,7 @@ impl eframe::App for App {
                 .size_range(120.0..=600.0)
                 .resizable(true)
                 .frame(self.island(p.panel))
+                .show_separator_line(square)
                 .show(ui, |ui| self.bottom_window(ui));
         }
         if self.show_project {
@@ -374,9 +512,11 @@ impl eframe::App for App {
                 .size_range(160.0..=600.0)
                 .resizable(true)
                 .frame(self.island(p.panel))
+                .show_separator_line(square)
                 .show(ui, |ui| self.project(ui));
         }
         egui::CentralPanel::default().frame(self.island(p.editor)).show(ui, |ui| self.editor(ui));
+        self.close_dialog(ui.ctx());
     }
 }
 
@@ -869,10 +1009,11 @@ impl App {
                         icons::chip(ui, &p, &style, &text, vec![Part::Text(text.clone(), font.clone(), p.muted)]).on_hover_text(tip);
                     };
                     seg(ui, tab.lang.name().to_owned(), "Language. Language servers arrive in M1.");
-                    seg(ui, tab.indent.clone(), "Indentation");
+                    seg(ui, tab.indent_label.clone(), "Indentation");
                     seg(ui, "UTF-8".to_owned(), "File encoding");
-                    seg(ui, if tab.crlf { "CRLF" } else { "LF" }.to_owned(), "Line separator");
-                    seg(ui, format!("{}:1", tab.line + 1), "Line and column");
+                    seg(ui, if tab.buffer.line_ending() == "\r\n" { "CRLF" } else { "LF" }.to_owned(), "Line separator");
+                    let (line, col) = tab.caret_line_col();
+                    seg(ui, format!("{line}:{col}"), "Line and column");
                 }
             });
         });
@@ -914,83 +1055,10 @@ impl App {
         }
         ui.painter().hline(crumbs.x_range(), crumbs.bottom(), Stroke::new(1.0, p.line_soft));
 
-        // Code: only the visible rows are laid out.
-        let lines = tab.buffer.len_lines();
-        let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
-        let area = ui.available_rect_before_wrap();
-        let hovering = ui.rect_contains_pointer(area);
-        let python = tab.lang == Lang::Python;
-        egui::ScrollArea::both().auto_shrink(false).show_rows(ui, CODE_LINE_H, lines, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let clip = ui.clip_rect();
-            for index in range {
-                let text = expand_tabs(&tab.buffer.line(index).unwrap_or_default());
-                let state = tab.states.get(index).copied().unwrap_or_default();
-                let galley = ui.painter().layout_job(highlight(&p, tab.lang, &text, state, &mono));
-                let width = (GUTTER_W + TEXT_PAD + galley.size().x + 24.0).max(ui.available_width());
-                let (row, resp) = ui.allocate_exact_size(vec2(width, CODE_LINE_H), Sense::click());
-                let current = index == tab.line;
-                if current {
-                    ui.painter()
-                        .rect_filled(Rect::from_x_y_ranges(clip.x_range(), row.y_range()), 0.0, p.caret_line);
-                }
-                let y = row.center().y;
-                // Line number
-                ui.painter().text(
-                    pos2(row.left() + NUM_W - 4.0, y),
-                    egui::Align2::RIGHT_CENTER,
-                    (index + 1).to_string(),
-                    mono.clone(),
-                    if current { p.text } else { p.line_number },
-                );
-                // Breakpoint column: click to toggle.
-                let mark = Rect::from_min_size(pos2(row.left() + NUM_W, row.top()), vec2(MARK_W, CODE_LINE_H));
-                let in_mark = resp.hover_pos().is_some_and(|pos| pos.x < mark.right() + FOLD_W && pos.x >= row.left());
-                if tab.breakpoints.contains(&index) {
-                    ui.painter().circle_filled(mark.center(), 8.0, BREAKPOINT.gamma_multiply(0.18));
-                    ui.painter().circle_filled(mark.center(), 6.0, BREAKPOINT);
-                } else if in_mark {
-                    ui.painter().circle_filled(mark.center(), 6.0, BREAKPOINT.gamma_multiply(0.35));
-                }
-                // Fold arrow on block openers, shown while the pointer is over the code.
-                let trimmed = text.trim_end();
-                let opens = trimmed.ends_with('{') || trimmed.ends_with('[') || trimmed.ends_with('(') || (python && trimmed.ends_with(':'));
-                if hovering && opens {
-                    icons::paint(ui, Icon::ChevD, pos2(mark.right() + FOLD_W / 2.0, y), 12.0, p.faint);
-                }
-                // Change bar against the last commit.
-                let vc = mark.right() + FOLD_W;
-                let bar = |color| {
-                    ui.painter()
-                        .rect_filled(Rect::from_min_size(pos2(vc + 1.0, row.top()), vec2(4.0, CODE_LINE_H)), 1.0, color)
-                };
-                match tab.marks.get(index).copied().flatten() {
-                    Some(LineMark::Modified) => {
-                        bar(p.modified);
-                    }
-                    Some(LineMark::Added) => {
-                        bar(p.added);
-                    }
-                    Some(LineMark::RemovedBelow) => {
-                        let b = row.bottom();
-                        let wedge = vec![pos2(vc, b - 5.0), pos2(vc + 9.0, b), pos2(vc, b + 5.0)];
-                        ui.painter().add(egui::Shape::convex_polygon(wedge, p.removed, Stroke::NONE));
-                    }
-                    None => {}
-                }
-                ui.painter()
-                    .galley(pos2(row.left() + GUTTER_W + TEXT_PAD, y - galley.size().y / 2.0), galley, p.text);
-                if resp.clicked() {
-                    if in_mark {
-                        if !tab.breakpoints.remove(&index) {
-                            tab.breakpoints.insert(index);
-                        }
-                    } else {
-                        tab.line = index;
-                    }
-                }
-            }
-        });
+        let outcome = editor::show(ui, tab, &p, &mut self.clip);
+        if outcome.error.is_some() {
+            self.error = outcome.error;
+        }
     }
 
     fn tab_bar(&mut self, ui: &mut Ui) {
@@ -1066,7 +1134,12 @@ impl App {
             if x_resp.hovered() {
                 ui.painter().rect_filled(x_rect, r.small, p.raised);
             }
-            icons::paint(ui, Icon::X, x_rect.center(), 12.0, if x_resp.hovered() { p.text } else { p.faint });
+            if tab.buffer.is_modified() && !x_resp.hovered() {
+                // Unsaved changes: a dot where the close button is, until the pointer reaches it.
+                ui.painter().circle_filled(x_rect.center(), 4.0, p.text);
+            } else {
+                icons::paint(ui, Icon::X, x_rect.center(), 12.0, if x_resp.hovered() { p.text } else { p.faint });
+            }
             if active {
                 let (l, rr) = if square {
                     (rect.left(), rect.right())
@@ -1076,7 +1149,10 @@ impl App {
                 let underline = Rect::from_min_max(pos2(l, rect.bottom() - 2.0), pos2(rr, rect.bottom()));
                 ui.painter().rect_filled(underline, if square { 0.0 } else { 2.0 }, p.indicator);
             }
-            let state = change.map(|c| format!(", {}", c.label())).unwrap_or_default();
+            let mut state = change.map(|c| format!(", {}", c.label())).unwrap_or_default();
+            if tab.buffer.is_modified() {
+                state.push_str(", unsaved changes");
+            }
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, format!("{}{state}", tab.name)));
             if x_resp.clicked() || resp.middle_clicked() {
                 close = Some(i);
@@ -1087,6 +1163,7 @@ impl App {
         }
         if let Some(i) = pick {
             self.active = Some(i);
+            self.tabs[i].focus = true;
         }
         if let Some(i) = close {
             self.close(i);
@@ -1114,65 +1191,6 @@ fn empty_state(ui: &mut Ui, p: &Palette, text: &str) {
         ui.add_space(14.0);
         ui.label(egui::RichText::new(text).color(p.muted));
     });
-}
-
-/// Syntax-coloured layout for one line of code.
-fn highlight(p: &Palette, lang: Lang, text: &str, state: syntax::State, font: &egui::FontId) -> egui::text::LayoutJob {
-    let s = p.syntax;
-    let mut job = egui::text::LayoutJob::default();
-    let (runs, _) = syntax::line(lang, text, state);
-    for (range, kind) in runs {
-        let color = match kind {
-            Kind::Text => p.text,
-            Kind::Keyword => s.keyword,
-            Kind::String => s.string,
-            Kind::Type => s.type_name,
-            Kind::Number => s.number,
-            Kind::Comment => s.comment,
-            Kind::Function => s.function,
-            Kind::Constant => s.constant,
-            Kind::Punct => p.muted,
-        };
-        let mut format = egui::TextFormat::simple(font.clone(), color);
-        format.italics = kind == Kind::Comment;
-        if let Some(piece) = text.get(range) {
-            job.append(piece, 0.0, format);
-        }
-    }
-    job
-}
-
-fn expand_tabs(line: &str) -> String {
-    line.replace('\t', "    ")
-}
-
-/// "2 spaces", "4 spaces" or "Tab", from the first indented lines.
-fn detect_indent(lines: &[String]) -> String {
-    let mut tabs = 0;
-    let mut widths = [0usize; 9];
-    for line in lines.iter().take(2000) {
-        if line.starts_with('\t') {
-            tabs += 1;
-            continue;
-        }
-        let n = line.len() - line.trim_start_matches(' ').len();
-        if n > 0 && n < line.len() && n <= 8 {
-            widths[n] += 1;
-        }
-    }
-    let spaces: usize = widths.iter().sum();
-    if tabs > spaces {
-        return "Tab".into();
-    }
-    // The smallest step most lines are a multiple of.
-    let unit = [2, 4, 3, 8].into_iter().find(|u| {
-        let fit: usize = widths.iter().enumerate().filter(|(w, _)| *w % u == 0).map(|(_, c)| c).sum();
-        spaces > 0 && widths[*u] > 0 && fit * 10 >= spaces * 9
-    });
-    match unit {
-        Some(u) => format!("{u} spaces"),
-        None => "4 spaces".into(),
-    }
 }
 
 /// Two letters for the project badge: the first letters of the first two words, or the first two letters.
@@ -1243,13 +1261,5 @@ mod tests {
         assert_eq!(initials("CodeCraft"), "CC");
         assert_eq!(initials("my-app"), "MA");
         assert_eq!(initials(""), "?");
-    }
-
-    #[test]
-    fn indent_detection() {
-        let two: Vec<String> = ["a {", "  b", "    c", "  d", "}"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(detect_indent(&two), "2 spaces");
-        let four: Vec<String> = ["def f():", "    x", "        y"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(detect_indent(&four), "4 spaces");
     }
 }
