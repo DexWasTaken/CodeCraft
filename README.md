@@ -15,7 +15,7 @@ cargo run -p codecraft -- C:\path\to\a\project
 
 With no path it opens the current folder. To switch folders, use **Open folder…** under the project name in the toolbar (Ctrl+Shift+O). The **Theme** menu in the toolbar (the paint roller) switches between the main themes (keys 1–3 while it is open) and corner styles (4–6).
 
-**More…** in that menu, or the settings cog, opens the **Appearance** page: corner sliders, 11 themes, text colours that go with any theme, and your own of both (**Make my own from this** copies the current one, then you can name it and change every colour). Changes show at once and are kept in `%APPDATA%\CodeCraft\appearance.toml`; your own are files in the `themes` and `text-colours` folders next to it.
+**More…** in that menu, or the settings cog, opens the **Settings** tab, with the pages **Appearance** and **Languages** (error checking, see below). Appearance has corner sliders, 11 themes, text colours that go with any theme, and your own of both (**Make my own from this** copies the current one, then you can name it and change every colour). Changes show at once and are kept in `%APPDATA%\CodeCraft\appearance.toml`; your own are files in the `themes` and `text-colours` folders next to it.
 
 ## Checks
 
@@ -43,6 +43,7 @@ JetBrains-style defaults on Windows:
 | Ctrl+B, Ctrl+click | Go to the definition of a name, in any file. On the definition itself, Ctrl+B lists its usages |
 | Alt+F7 | Find usages |
 | Ctrl+Alt+Left / Ctrl+Alt+Right, mouse side buttons | Go back to where you were before a jump / forward again |
+| F2 / Shift+F2 | Go to the next / previous problem in the file |
 | Ctrl+Shift+F | Find in files; arrows and Enter open a result, Escape goes back to the code |
 | Ctrl+K, or Shift twice | Find anything: files, symbols, actions, themes, text in files, or `:12` for a line. Also the search button in the toolbar |
 | Ctrl+F | Find in the file (starts with the selected text); Enter / Shift+Enter or F3 / Shift+F3 step through matches, Escape closes |
@@ -68,7 +69,13 @@ Files changed by other programs reload by themselves, as one undo step. If the t
 
 The split button at the right of the tab bar has the layouts (keys 1–5 while it is open): one view, left and right, left and right with a wide one on top or at the bottom, and one in each corner. Three and four views fill up with files that are open but not on screen. A tab you click opens in the view with the keyboard; drag the dividers to resize. Closing a file closes its views, and what is next to them grows.
 
-**Definitions and usages** work for TypeScript, JavaScript, Python and Rust. They go by names, scopes and imports, not types, so after `a.` a name can be any member called that: Ctrl+B then lets you pick, and such usages are marked "possible". Names from packages outside the project have no definition to go to. The index is built in the background (the status bar shows how far it is), follows changes on disk, uses unsaved text, and is kept in `%APPDATA%\CodeCraft\index`. Files over 1 MB are left out.
+**Definitions and usages** work for TypeScript, JavaScript, Python, Rust, HTML, CSS and JSON. They go by names, scopes and imports, not types, so after `a.` a name can be any member called that: Ctrl+B then lets you pick, and such usages are marked "possible". Names from packages outside the project have no definition to go to. The index is built in the background (the status bar shows how far it is), follows changes on disk, uses unsaved text, and is kept in `%APPDATA%\CodeCraft\index`. Files over 1 MB are left out.
+
+In HTML, CSS and JSON they cover classes, ids, `--custom-properties`, `@keyframes`, the files in `src`, `href` and `@import`, and `$ref` in JSON. They work across files and from scripts too: `className="card"`, `styles.card`, `getElementById("menu")`. These go by name alone. Scripts and styles inside HTML count as JavaScript and CSS. SCSS and Less only have colours, folding and errors.
+
+**Errors as you type** work for TypeScript, JavaScript, Python, Rust, HTML, CSS, SCSS, Less and JSON: wavy underlines (red for errors, orange for warnings), marks in the gutter and on the right edge, faded code where it isn't used, and the **Problems** window. Hover an underline for the message. Files that aren't open are only listed for Rust, whose compiler also runs on every save.
+
+They come from language servers. **Languages** in the settings (or a click on the language in the status bar) shows which are installed, with buttons to install and remove them. When one is missing, a bar above the code offers to install it too: [vtsls](https://github.com/yioneko/vtsls) and [basedpyright](https://github.com/DetachHead/basedpyright) go into `%APPDATA%\CodeCraft\servers` in a fixed, checked version and need Node.js; so does our own small server for HTML, CSS and JSON, which uses [html-validate](https://html-validate.org) and VS Code's CSS and JSON checkers and needs Node.js 22.22 or 24.8 and up; rust-analyzer is added to your Rust by `rustup`. Nothing is installed without a click, and a server you already have is used. The JSON checker looks up what belongs in `package.json`, `tsconfig.json` and files with a `$schema` online. HTML files with template code (`{{ }}`, `<% %>`, PHP) aren't checked. Checking code can run parts of it (build scripts, macros, plugins), so CodeCraft first asks once per folder whether you trust it; folders inside a trusted one count too. A server starts with the first open file in its language and stops 5 minutes after the last one closes. Rust checks use `target\rust-analyzer`, so they don't hold up your own builds. **Restart language support** in Find anything starts them again and brings back bars you dismissed. The answers are kept in `%APPDATA%\CodeCraft\languages.txt`.
 
 The dots next to the branch in the toolbar count files with changes that aren't committed yet: yellow is modified, green is added, grey is removed. A click lists them.
 
@@ -93,10 +100,12 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 | Path | What |
 |---|---|
 | `crates/codecraft-text` | Text buffer (rope, grouped undo/redo, load/save), caret movement (`cursor.rs`), editing commands (`ops.rs`) and several carets at once (`multi.rs`) |
-| `crates/codecraft-syntax` | Colours, folds and the outline: tree-sitter for TS, TSX, JS, Python and Rust (`tree.rs`), a line lexer for other languages (`lexer.rs`), and the names in a file (`names.rs`) |
+| `crates/codecraft-syntax` | Colours, folds and the outline: tree-sitter for TS, TSX, JS, Python, Rust, HTML, CSS and JSON (`tree.rs`), a line lexer for other languages (`lexer.rs`), and the names in a file (`names.rs`) |
 | `crates/codecraft-model` | The project index: follows names to their definitions and usages across files (`resolve.rs`), finds modules (`modules.rs`, `config.rs`) and saves it all (`store.rs`) |
+| `crates/codecraft-lsp` | Talks to a language server: starts it, tells it about open files and reads what it finds |
 | `crates/codecraft-theme` | Theme and corner tokens, egui style, the built-in themes and text colours (`presets.rs`) |
-| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
+| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), language servers (`servers.rs`), finding and installing them (`setup.rs`), the Problems window and install bar (`problems.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the Languages page (`languages.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
+| `crates/codecraft/servers` | The npm lock files of the language servers CodeCraft installs, and our own server for HTML, CSS and JSON (`web/server.js`; raise the version in its `package.json`, the lock file and `setup.rs` with every change) |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence) |
 | `assets/icon` | App icon (tile, full-bleed, transparent) |
 | `design/` | HTML sketch and screenshots |

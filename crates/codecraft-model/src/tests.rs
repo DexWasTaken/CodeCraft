@@ -15,10 +15,10 @@ fn project(files: &[(&str, &str)]) -> Project {
             marks.extend(cols.map(|(before, (col, _))| ((*path).to_owned(), n, col - before)));
         }
         let text = text.replace('‹', "");
-        match File::parse((*path).to_owned(), 0, 0, &text) {
-            Some(file) => code.push(Arc::new(file)),
-            None => config.push(((*path).to_owned(), text)),
+        if Config::is_config(path.rsplit('/').next().unwrap()) {
+            config.push(((*path).to_owned(), text.clone()));
         }
+        code.extend(File::parse((*path).to_owned(), 0, 0, &text).map(Arc::new));
     }
     Project {
         model: Model::new(code, Arc::new(Config::new(&config))),
@@ -382,4 +382,89 @@ fn timing() {
         }
     }
     println!("slowest usages {slowest:?}");
+}
+
+#[test]
+fn html_css_and_json_definitions() {
+    let p = project(&[
+        (
+            "web/index.html",
+            "<link href=\"‹css/site.css?v=1\"><a href=\"‹/about\">a</a><a href=\"#‹top\">b</a><a href=\"https://x.y\">c</a>
+<div id=\"‹top\" class=\"card ‹nav-bar ‹local\" style=\"color: var(‹--ink)\" onclick=\"‹go()\"></div>
+<style>.local { animation: ‹spin 1s infinite }</style>
+<script src=\"‹./app.js\"></script>
+<script>function go() { document.getElementById('‹top'); ‹go(); }</script>",
+        ),
+        ("web/public/about.html", "<p id=\"top\"></p>"),
+        (
+            "web/css/site.css",
+            "@import '‹base.css';\n.nav-bar:hover { }\n.‹nav-bar { color: var(‹--ink) }\n@media print { .‹nav-bar { } }\n@keyframes spin { }\n#‹lone { }",
+        ),
+        (
+            "web/css/base.css",
+            ":root { ‹--ink: red }\n[data-dark] { ‹--ink: blue }\n.a .only { }\n.two-b { }",
+        ),
+        (
+            "web/app.jsx",
+            "import s from './css/base.css';\nconst x = <b className={on ? '‹nav-bar' : `x`} id=\"k\">{s.‹only}</b>;\nel.classList.add('‹two-b'); el.querySelector('p.‹nav-bar[a=\".b\"] > #‹k');\nif (x === 'nav-bar') {}",
+        ),
+        ("web/app.js", ""),
+        (
+            "api.json",
+            "{\"$defs\": {\n\"‹User\": {\"next\": {\"$ref\": \"#/$defs/‹User\"}}\n}, \"x\": \"‹./web/app.js\", \"$ref\": \"‹./b.json#/a\"}",
+        ),
+        ("b.json", "{}"),
+    ]);
+    let want = [
+        "web/css/site.css:1",
+        "web/public/about.html:1",
+        "web/index.html:2",
+        "here",
+        "web/css/site.css:3",
+        "web/index.html:3",
+        "web/css/base.css:1",
+        "web/index.html:5",
+        "web/css/site.css:5",
+        "web/app.js:1",
+        "web/index.html:2",
+        "web/index.html:5",
+        "web/css/base.css:1",
+        "here",
+        "web/css/base.css:1",
+        "web/css/site.css:3",
+        "here",
+        "here",
+        "web/css/base.css:1",
+        "web/css/site.css:3",
+        "web/css/base.css:3",
+        "web/css/base.css:4",
+        "web/css/site.css:3",
+        "web/app.jsx:2",
+        "here",
+        "api.json:2",
+        "web/app.js:1",
+        "b.json:1",
+    ];
+    assert_eq!(p.definitions(), want);
+}
+
+#[test]
+fn style_usages() {
+    let css = ".‹box { }\n.box:hover { }\n.a .box { }";
+    let files = |css| {
+        [
+            ("a.css", css),
+            ("b.html", "<p class=\"x box\" id=\"box\"></p>"),
+            ("c.js", "import s from './a.css';\nconst box = s.box;\nuse(box);"),
+        ]
+    };
+    assert_eq!(project(&files(css)).usages(), ["a.css:2", "a.css:3", "b.html:1", "c.js:2"]);
+    let p = project(&[
+        ("a.html", "<p id=\"‹x\"></p><a href=\"#x\"></a>"),
+        ("b.html", "<p id=\"x\"></p><a href=\"#x\"></a>"),
+        ("c.css", "#x { }"),
+    ]);
+    assert_eq!(p.usages(), ["a.html:1", "c.css:1"]);
+    let p = project(&[("a.json", "{\"d\": {\"‹T\": 1}, \"$ref\":\n\"#/d/T\"}")]);
+    assert_eq!(p.usages(), ["a.json:2"]);
 }

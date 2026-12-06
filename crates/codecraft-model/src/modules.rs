@@ -64,7 +64,17 @@ impl Model {
     fn js(&self, from: &File, path: &str) -> Option<Look> {
         let dir = folder(&from.path);
         if path.starts_with('.') {
-            return self.js_at(&join(dir, path)?);
+            let path = join(dir, path)?;
+            return self.js_at(&path).or_else(|| self.page_at(&path));
+        }
+        // From the top of a website, which can be any folder above.
+        if let Some(rest) = path.strip_prefix('/') {
+            return upwards(dir).find_map(|up| {
+                ["", "public", "static"].iter().find_map(|top| {
+                    let path = join(up, &format!("{top}/{rest}"))?;
+                    self.js_at(&path).or_else(|| self.page_at(&path))
+                })
+            });
         }
         for up in upwards(dir) {
             if let Some(found) = self.config.aliases(up, path).find_map(|p| self.js_at(&p)) {
@@ -77,6 +87,12 @@ impl Model {
         // What `@/` and `~/` usually mean, when no settings say so.
         let rest = path.strip_prefix("@/").or_else(|| path.strip_prefix("~/"))?;
         upwards(dir).find_map(|up| self.js_at(&join(up, &format!("src/{rest}"))?).or_else(|| self.js_at(&join(up, rest)?)))
+    }
+
+    /// A page without its ending, or that of a folder.
+    fn page_at(&self, path: &str) -> Option<Look> {
+        let index = join(path, "index.html")?;
+        self.is_file(&format!("{path}.html")).or_else(|| self.is_file(&index))
     }
 
     fn js_at(&self, path: &str) -> Option<Look> {

@@ -1,5 +1,6 @@
 //! A parsed file: kept in step with edits, and walked for colours, folds and the outline.
 
+use std::cell::RefCell;
 use std::ops::{ControlFlow, Range};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -16,6 +17,8 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// longer moves to another thread.
 const OPEN_LIMIT: Duration = Duration::from_millis(30);
 const EDIT_LIMIT: Duration = Duration::from_millis(3);
+/// Larger scripts in an HTML file have no colours.
+const MAX_INNER: usize = 512 * 1024;
 
 pub struct Parsed {
     parser: Parser,
@@ -24,6 +27,17 @@ pub struct Parsed {
     tree: Option<Tree>,
     job: Option<Job>,
     lang: Lang,
+    /// The scripts and styles of an HTML file that were looked at.
+    inner: RefCell<Vec<Inner>>,
+}
+
+/// A script or style in an HTML file.
+struct Inner {
+    lang: Lang,
+    bytes: Range<usize>,
+    tree: Tree,
+    /// It was edited since it was parsed.
+    stale: bool,
 }
 
 /// A parse running on another thread, and the edits made since it started.
@@ -52,6 +66,12 @@ pub enum SymbolKind {
     Function,
     Method,
     Variable,
+    /// An HTML element.
+    Element,
+    /// A CSS rule.
+    Rule,
+    /// A JSON key.
+    Key,
 }
 
 /// An entry in the outline.
@@ -89,6 +109,7 @@ impl Parsed {
             tree: None,
             job: None,
             lang,
+            inner: RefCell::default(),
         };
         parsed.parse(text, OPEN_LIMIT);
         Some(parsed)
@@ -99,6 +120,14 @@ impl Parsed {
     pub fn edit(&mut self, edits: &[TextEdit], text: &Rope) {
         if let Some(tree) = &mut self.tree {
             move_along(tree, edits);
+        }
+        for inner in self.inner.get_mut() {
+            move_along(&mut inner.tree, edits);
+            for e in edits {
+                inner.stale |= e.start <= inner.bytes.end && e.old_end >= inner.bytes.start;
+                let moved = |at: usize| if at >= e.old_end { at - e.old_end + e.new_end } else { at.min(e.start) };
+                inner.bytes = moved(inner.bytes.start)..moved(inner.bytes.end);
+            }
         }
         match &mut self.job {
             Some(job) => job.later.extend_from_slice(edits),
@@ -149,8 +178,10 @@ impl Parsed {
     }
 
     /// The bracket that pairs with the one at `byte`, by its position.
-    pub fn bracket(&self, byte: usize) -> Option<usize> {
-        let node = self.tree.as_ref()?.root_node().descendant_for_byte_range(byte, byte + 1)?;
+    pub fn bracket(&self, text: &Rope, byte: usize) -> Option<usize> {
+        let inner = self.inside(text, byte);
+        let tree = inner.as_ref().map_or(self.tree.as_ref(), |i| i.tree.as_ref());
+        let node = tree?.root_node().descendant_for_byte_range(byte, byte + 1)?;
         let (open, close) = match node.kind() {
             "(" | ")" => (["(", "("], ")"),
             "[" | "]" => (["[", "["], "]"),
@@ -181,22 +212,55 @@ impl Parsed {
         None
     }
 
+    /// The language at `byte`: that of the script or style it is in, for HTML.
+    pub fn lang_at(&self, text: &Rope, byte: usize) -> Lang {
+        self.inside(text, byte).map_or(self.lang, |i| i.lang)
+    }
+
+    /// The script or style around `byte`.
+    fn inside(&self, text: &Rope, byte: usize) -> Option<Snapshot> {
+        if self.lang != Lang::Html {
+            return None;
+        }
+        let node = self.tree.as_ref()?.root_node().descendant_for_byte_range(byte, byte)?;
+        self.part(text, node, node.parent()?)
+    }
+
+    /// The tree of a script or style, parsed again when it changed.
+    fn part(&self, text: &Rope, node: Node, parent: Node) -> Option<Snapshot> {
+        let lang = embedded(node, parent, |n| slice(text, n))?;
+        let bytes = node.byte_range();
+        if bytes.len() > MAX_INNER {
+            return None;
+        }
+        let mut all = self.inner.borrow_mut();
+        let known = all.iter().position(|i| i.bytes == bytes && i.lang == lang);
+        let snapshot = |tree: &Tree| Snapshot {
+            tree: Some(tree.clone()),
+            lang,
+        };
+        if let Some(inner) = known.and_then(|i| all.get(i)).filter(|i| !i.stale) {
+            return Some(snapshot(&inner.tree));
+        }
+        let mut parser = inner_parser(lang, node)?;
+        let old = known.map(|i| all.swap_remove(i).tree);
+        let tree = parse(&mut parser, text, old.as_ref(), None)?;
+        let found = snapshot(&tree);
+        all.retain(|i| i.bytes.end <= bytes.start || i.bytes.start >= bytes.end);
+        all.push(Inner {
+            lang,
+            bytes,
+            tree,
+            stale: false,
+        });
+        Some(found)
+    }
+
     /// Colour runs covering `range` (bytes of `text`) without gaps, relative to its start.
     pub fn runs(&self, text: &Rope, range: Range<usize>) -> Vec<(Range<usize>, Kind)> {
-        // Outer nodes paint first and inner ones over them, so `${…}` shows as code inside its string.
         let mut kinds = vec![Kind::Text; range.len()];
-        walk(self.tree.as_ref(), range.clone(), |node, above| {
-            if node.end_byte() <= range.start || node.start_byte() >= range.end {
-                return false;
-            }
-            let (kind, inside) = self.kind(node, above, text);
-            if let Some(kind) = kind {
-                let start = node.start_byte().max(range.start) - range.start;
-                let end = node.end_byte().min(range.end) - range.start;
-                kinds[start..end].fill(kind);
-            }
-            inside
-        });
+        self.snapshot()
+            .paint(text, &range, &mut kinds, &|node, above| self.part(text, node, *above.last()?));
         let mut runs: Vec<(Range<usize>, Kind)> = Vec::new();
         for (i, kind) in kinds.into_iter().enumerate() {
             match runs.last_mut() {
@@ -207,9 +271,46 @@ impl Parsed {
         runs
     }
 
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            tree: self.tree.clone(),
+            lang: self.lang,
+        }
+    }
+}
+
+impl Snapshot {
+    /// Set the colour of every byte in `range`. `part` gives the scripts and styles of an HTML file.
+    fn paint(&self, text: &Rope, range: &Range<usize>, kinds: &mut [Kind], part: &dyn Fn(Node, &[Node]) -> Option<Snapshot>) {
+        // Outer nodes paint first and inner ones over them, so `${…}` shows as code inside its string.
+        walk(self.tree.as_ref(), range.clone(), |node, above| {
+            if node.end_byte() <= range.start || node.start_byte() >= range.end {
+                return false;
+            }
+            if node.kind() == "raw_text" {
+                if let Some(inner) = part(node, above) {
+                    inner.paint(text, range, kinds, &|_, _| None);
+                }
+                return false;
+            }
+            let (kind, inside) = self.kind(node, above, text);
+            if let Some(kind) = kind {
+                let start = node.start_byte().max(range.start) - range.start;
+                let end = node.end_byte().min(range.end) - range.start;
+                kinds[start..end].fill(kind);
+            }
+            inside
+        });
+    }
+
     /// The colour for a node, if it has one, and whether to look inside it.
     fn kind(&self, node: Node, above: &[Node], text: &Rope) -> (Option<Kind>, bool) {
         let name = node.kind();
+        if matches!(self.lang, Lang::Html | Lang::Css | Lang::Json)
+            && let Some(kind) = web_kind(node, above.last().map_or("", |p| p.kind()), text)
+        {
+            return kind;
+        }
         if !node.is_named() {
             let word = name == "macro_rules!" || name.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ');
             // Quotes keep the string's colour.
@@ -324,20 +425,17 @@ impl Parsed {
         None
     }
 
-    pub fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            tree: self.tree.clone(),
-            lang: self.lang,
-        }
-    }
-}
-
-impl Snapshot {
     /// Foldable lines and the outline; `text` is what the tree was parsed from. Takes tens of
     /// milliseconds on very long files.
     pub fn structure(&self, text: &Rope) -> Structure {
         let mut out = Structure::default();
-        let mut fold = |start: usize, end: usize| {
+        self.collect(text, 0, &mut out);
+        out
+    }
+
+    /// Add to `out` what is in here. `outer` definitions are around all of it.
+    fn collect(&self, text: &Rope, outer: usize, out: &mut Structure) {
+        let fold = |out: &mut Structure, start: usize, end: usize| {
             if end > start {
                 let last = out.folds.entry(start).or_insert(end);
                 *last = end.max(*last);
@@ -351,13 +449,28 @@ impl Snapshot {
                 return false;
             }
             around.retain(|e| *e > node.start_byte());
-            if let Some((kind, name)) = symbol(node, above, around.len()) {
+            if node.kind() == "raw_text" && start < end {
+                let parent = above.last().copied();
+                if let Some(lang) = parent.and_then(|p| embedded(node, p, |n| slice(text, n)))
+                    && let Some(tree) = inner_parser(lang, node).and_then(|mut p| parse(&mut p, text, None, None))
+                {
+                    Snapshot { tree: Some(tree), lang }.collect(text, outer + around.len(), out);
+                }
+                return false;
+            }
+            if let Some((kind, name)) = symbol(node, above, around.len()).or_else(|| web_symbol(self.lang, node, text)) {
                 let row = name.start_position().row;
                 let byte = text.line_to_byte(row)..name.start_byte();
                 out.symbols.push(Symbol {
-                    name: if kind == SymbolKind::Impl { impl_name(text, node) } else { slice(text, name) },
+                    name: match kind {
+                        SymbolKind::Impl => impl_name(text, node),
+                        SymbolKind::Element => element_name(text, node),
+                        SymbolKind::Rule => rule_name(text, node),
+                        SymbolKind::Key => slice(text, name).trim_matches('"').to_owned(),
+                        _ => slice(text, name),
+                    },
                     kind,
-                    depth: around.len(),
+                    depth: outer + around.len(),
                     line: row,
                     col: text.byte_slice(byte).len_chars(),
                     lines: (start, end),
@@ -374,9 +487,18 @@ impl Snapshot {
             }
             if matches!(
                 node.kind(),
-                "comment" | "block_comment" | "jsx_element" | "string" | "string_literal" | "raw_string_literal" | "template_string"
+                "comment"
+                    | "block_comment"
+                    | "jsx_element"
+                    | "string"
+                    | "string_literal"
+                    | "raw_string_literal"
+                    | "template_string"
+                    | "element"
+                    | "script_element"
+                    | "style_element"
             ) {
-                fold(start, end - 1);
+                fold(out, start, end - 1);
             }
             // Brackets fold what is between them; the closing line stays.
             let mut open = Vec::new();
@@ -386,11 +508,11 @@ impl Snapshot {
                 match child.kind() {
                     // A Python block has no closing line: everything under its header folds.
                     ":" => header = child.start_position().row,
-                    "block" if self.lang == Lang::Python => fold(header, child.end_position().row),
+                    "block" if self.lang == Lang::Python => fold(out, header, child.end_position().row),
                     "{" | "[" | "(" | "${" => open.push(child.start_position().row),
                     "}" | "]" | ")" => {
                         if let Some(row) = open.pop() {
-                            fold(row, child.start_position().row.saturating_sub(1));
+                            fold(out, row, child.start_position().row.saturating_sub(1));
                         }
                     }
                     _ => {}
@@ -398,8 +520,137 @@ impl Snapshot {
             }
             true
         });
-        out
     }
+}
+
+/// The language of a script or style in HTML. `read` gives the text of a node.
+pub(crate) fn embedded(node: Node, parent: Node, read: impl Fn(Node) -> String) -> Option<Lang> {
+    if node.kind() != "raw_text" {
+        return None;
+    }
+    if parent.kind() == "style_element" {
+        return Some(Lang::Css);
+    }
+    let tag = parent.named_child(0)?;
+    let mut lang = Lang::JavaScript;
+    for attribute in tag.named_children(&mut tag.walk()).filter(|a| a.kind() == "attribute") {
+        let Some((name, value)) = attribute.named_child(0).zip(attribute.named_child(1)) else {
+            continue;
+        };
+        let value = read(value).trim_matches(['"', '\'']).to_ascii_lowercase();
+        lang = match (read(name).to_ascii_lowercase().as_str(), value.as_str()) {
+            ("lang", "ts") => Lang::TypeScript,
+            ("type", "" | "module") => lang,
+            ("type", "importmap" | "speculationrules") => Lang::Json,
+            ("type", t) if t.ends_with("json") => Lang::Json,
+            ("type", t) if t.ends_with("javascript") || t.ends_with("babel") || t.ends_with("jsx") => lang,
+            // A template or something else that isn't run.
+            ("type", _) => return None,
+            _ => lang,
+        };
+    }
+    Some(lang)
+}
+
+/// A parser for the text of `node` alone. What it finds has its place in the whole file.
+pub(crate) fn inner_parser(lang: Lang, node: Node) -> Option<Parser> {
+    let mut parser = Parser::new();
+    parser.set_language(&grammar(lang)?).ok()?;
+    parser.set_included_ranges(&[node.range()]).ok()?;
+    Some(parser)
+}
+
+/// Colours in HTML, CSS and JSON. `None` leaves it to the general rules.
+fn web_kind(node: Node, parent: &str, text: &Rope) -> Option<(Option<Kind>, bool)> {
+    let custom = || text.get_byte_slice(node.byte_range()).is_some_and(|s| s.chars().take(2).eq("--".chars()));
+    let kind = match node.kind() {
+        name if !node.is_named() => {
+            if parent == "color_value" {
+                Kind::Number
+            } else if name.starts_with('@') {
+                Kind::Keyword
+            } else {
+                return None;
+            }
+        }
+        "string" if parent == "pair" && node.prev_sibling().is_none() => Kind::Type,
+        "string" | "string_value" | "quoted_attribute_value" | "attribute_value" => return Some((Some(Kind::String), true)),
+        "tag_name" if parent == "pseudo_element_selector" && node.prev_sibling().is_some_and(|p| p.kind() == "::") => Kind::Function,
+        "tag_name" | "erroneous_end_tag_name" | "at_keyword" | "important" | "from" | "to" | "nesting_selector" | "universal_selector" => Kind::Keyword,
+        "class_name" if parent != "class_selector" => Kind::Function,
+        "class_name" | "keyframes_name" | "function_name" => Kind::Function,
+        "id_name" | "entity" | "doctype" => Kind::Constant,
+        "property_name" | "plain_value" if custom() => Kind::Constant,
+        "property_name" | "attribute_name" | "feature_name" => Kind::Type,
+        "integer_value" | "float_value" | "color_value" => Kind::Number,
+        "js_comment" => Kind::Comment,
+        _ => return None,
+    };
+    Some((Some(kind), false))
+}
+
+/// Elements that say how a page is built.
+const PARTS: [&str; 21] = [
+    "html", "head", "body", "header", "nav", "main", "section", "article", "aside", "footer", "form", "dialog", "template", "table", "script", "style", "h1",
+    "h2", "h3", "h4", "h5",
+];
+
+/// What `node` is in the outline of an HTML, CSS or JSON file.
+fn web_symbol<'t>(lang: Lang, node: Node<'t>, text: &Rope) -> Option<(SymbolKind, Node<'t>)> {
+    match (lang, node.kind()) {
+        (Lang::Html, "element" | "script_element" | "style_element") => {
+            let tag = node.named_child(0)?;
+            let name = tag.named_child(0)?;
+            let part = PARTS.contains(&slice(text, name).to_ascii_lowercase().as_str());
+            (part || attribute(text, tag, "id").is_some()).then_some((SymbolKind::Element, name))
+        }
+        (Lang::Css, "rule_set" | "keyframes_statement" | "media_statement" | "supports_statement" | "at_rule") => Some((SymbolKind::Rule, node.child(0)?)),
+        (Lang::Json, "pair") => Some((SymbolKind::Key, node.child_by_field_name("key")?)),
+        _ => None,
+    }
+}
+
+/// What an attribute of an HTML tag is set to.
+fn attribute(text: &Rope, tag: Node, name: &str) -> Option<String> {
+    let mut cursor = tag.walk();
+    let mut all = tag.named_children(&mut cursor).filter(|a| a.kind() == "attribute");
+    let found = all.find(|a| a.named_child(0).is_some_and(|n| slice(text, n).eq_ignore_ascii_case(name)))?;
+    let value = slice(text, found.named_child(1)?).trim_matches(['"', '\'']).trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+/// `main#app`, and for a heading its text.
+fn element_name(text: &Rope, node: Node) -> String {
+    let Some(tag) = node.named_child(0) else { return String::new() };
+    let name = tag.named_child(0).map(|n| slice(text, n)).unwrap_or_default();
+    let heading = name.len() == 2 && name.starts_with(['h', 'H']) && name.ends_with(|c: char| c.is_ascii_digit());
+    let id = attribute(text, tag, "id").map(|id| format!("#{id}"));
+    let title = node
+        .named_children(&mut node.walk())
+        .find(|c| heading && c.kind() == "text")
+        .map(|t| short(&slice(text, t)));
+    match title {
+        Some(title) => format!("{name}{} {title}", id.unwrap_or_default()),
+        None => {
+            name + &id
+                .or_else(|| attribute(text, tag, "class").map(|c| format!(".{}", short(&c).replace(' ', "."))))
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// What comes before the `{` of a CSS rule.
+fn rule_name(text: &Rope, node: Node) -> String {
+    let block = node
+        .children(&mut node.walk())
+        .find(|c| matches!(c.kind(), "block" | "keyframe_block_list" | ";"));
+    let end = block.map_or(node.end_byte(), |b| b.start_byte());
+    short(&text.get_byte_slice(node.start_byte()..end).map(|s| s.to_string()).unwrap_or_default())
+}
+
+/// On one line, and not too long.
+fn short(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect()
 }
 
 pub(crate) fn grammar(lang: Lang) -> Option<Language> {
@@ -409,6 +660,9 @@ pub(crate) fn grammar(lang: Lang) -> Option<Language> {
         Lang::JavaScript => tree_sitter_javascript::LANGUAGE,
         Lang::Python => tree_sitter_python::LANGUAGE,
         Lang::Rust => tree_sitter_rust::LANGUAGE,
+        Lang::Html => tree_sitter_html::LANGUAGE,
+        Lang::Css => tree_sitter_css::LANGUAGE,
+        Lang::Json => tree_sitter_json::LANGUAGE,
         _ => return None,
     };
     Some(grammar.into())
@@ -791,8 +1045,28 @@ mod tests {
 
     #[test]
     fn broken_code_still_parses() {
-        for lang in [Lang::TypeScript, Lang::Tsx, Lang::JavaScript, Lang::Python, Lang::Rust] {
-            for text in ["", "\n", "def f(:\n  '''", "class { ` ${ <a", "é › 😀 \t )}]", "if x:\n"] {
+        for lang in [
+            Lang::TypeScript,
+            Lang::Tsx,
+            Lang::JavaScript,
+            Lang::Python,
+            Lang::Rust,
+            Lang::Html,
+            Lang::Css,
+            Lang::Json,
+        ] {
+            for text in [
+                "",
+                "\n",
+                "def f(:\n  '''",
+                "class { ` ${ <a",
+                "é › 😀 \t )}]",
+                "if x:\n",
+                "<script>é",
+                "<a id=><style></p",
+                "@media {{\n\n",
+                "{\"a\n\":",
+            ] {
                 let rope = Rope::from_str(text);
                 let parsed = parsed(lang, &rope);
                 parsed.snapshot().structure(&rope);
@@ -825,10 +1099,11 @@ mod tests {
     #[test]
     fn brackets_pair_up_outside_strings_and_comments() {
         let check = |lang, text: &str, pairs: &[(usize, usize)]| {
-            let parsed = parsed(lang, &Rope::from_str(text));
+            let rope = Rope::from_str(text);
+            let parsed = parsed(lang, &rope);
             for (i, _) in text.match_indices(['(', ')', '[', ']', '{', '}']) {
                 let want = pairs.iter().find_map(|&(a, b)| if a == i { Some(b) } else { (b == i).then_some(a) });
-                assert_eq!(parsed.bracket(i), want, "{text:?} at {i}");
+                assert_eq!(parsed.bracket(&rope, i), want, "{text:?} at {i}");
             }
         };
         check(Lang::TypeScript, "f(a[0], `(${b}`); // (", &[(1, 15), (3, 5), (11, 13)]);
@@ -836,6 +1111,107 @@ mod tests {
         check(Lang::Python, "x = {1: (2, [')'])}", &[(4, 18), (8, 17), (12, 16)]);
         check(Lang::Python, "def f(a): # )", &[(5, 7)]);
         check(Lang::Rust, "fn f() { m!(a[0], ')') }", &[(4, 5), (7, 23), (11, 21), (13, 15)]);
+        check(Lang::Json, "{\"a\": [1, \"]\"]}", &[(0, 14), (6, 13)]);
+        check(Lang::Html, "<p>(</p><script>f(')')</script>", &[(17, 21)]);
+    }
+
+    #[test]
+    fn html_css_and_json_colours() {
+        let got = kinds(
+            Lang::Html,
+            "<!doctype html>\n<a class=\"b\" hidden>T &amp; U</a><!-- c -->\n<style>.x { color: #fff }</style>\n<script>const n = 1;</script><script type=\"text/x\">if</script>",
+        );
+        has(
+            &got,
+            &[
+                ("a", Kind::Keyword),
+                ("class", Kind::Type),
+                ("\"b\"", Kind::String),
+                ("&amp;", Kind::Constant),
+                ("<!-- c -->", Kind::Comment),
+                ("x", Kind::Function),
+                ("color", Kind::Type),
+                ("#fff", Kind::Number),
+                ("const", Kind::Keyword),
+                ("1", Kind::Number),
+            ],
+        );
+        assert!(!got.contains(&("if", Kind::Keyword)));
+        let got = kinds(
+            Lang::Css,
+            "@media (min-width: 10px) { a:hover { --b: var(--c) !important; margin: 1.5em } } /* d */",
+        );
+        has(
+            &got,
+            &[
+                ("@media", Kind::Keyword),
+                ("min-width", Kind::Type),
+                ("10px", Kind::Number),
+                ("hover", Kind::Function),
+                ("--b", Kind::Constant),
+                ("var", Kind::Function),
+                ("--c", Kind::Constant),
+                ("1.5em", Kind::Number),
+                ("/* d */", Kind::Comment),
+            ],
+        );
+        let got = kinds(Lang::Json, "{\"a\": \"b\", \"c\": [1, true, null]} // d");
+        has(
+            &got,
+            &[("\"a\"", Kind::Type), ("\"b\"", Kind::String), ("1", Kind::Number), ("// d", Kind::Comment)],
+        );
+    }
+
+    #[test]
+    fn html_css_and_json_structure() {
+        let s = structure(
+            Lang::Html,
+            "<html>\n<body>\n  <h1>Hello\n  you</h1>\n  <div>\n    <p id=\"a\">x</p>\n  </div>\n  <style>\n  .b {\n    top: 0;\n  }\n  </style>\n  <script>\n  function go() {\n  }\n  </script>\n</body>\n</html>\n",
+        );
+        assert_eq!(
+            outline(&s),
+            [
+                (0, "html", SymbolKind::Element),
+                (1, "body", SymbolKind::Element),
+                (2, "h1 Hello you", SymbolKind::Element),
+                (2, "p#a", SymbolKind::Element),
+                (2, "style", SymbolKind::Element),
+                (3, ".b", SymbolKind::Rule),
+                (2, "script", SymbolKind::Element),
+                (3, "go", SymbolKind::Function),
+            ]
+        );
+        assert_eq!(s.folds.get(&4), Some(&5));
+        assert_eq!(s.folds.get(&7), Some(&10));
+        assert_eq!(s.folds.get(&8), Some(&9));
+
+        let s = structure(
+            Lang::Css,
+            "a,\n.b > i {\n  top: 0;\n}\n@media print {\n  .c { top: 0 }\n}\n@keyframes k {\n  from { top: 0 }\n}\n",
+        );
+        let names: Vec<_> = s.symbols.iter().map(|s| (s.depth, s.name.as_str())).collect();
+        assert_eq!(names, [(0, "a, .b > i"), (0, "@media print"), (1, ".c"), (0, "@keyframes k")]);
+        let s = structure(Lang::Json, "{\n  \"a\": {\n    \"b c\": 1\n  },\n  \"d\": []\n}\n");
+        assert_eq!(outline(&s), [(0, "a", SymbolKind::Key), (1, "b c", SymbolKind::Key), (0, "d", SymbolKind::Key)]);
+    }
+
+    #[test]
+    fn scripts_in_html_follow_edits() {
+        let mut b = Buffer::from_text("<p>é</p>\n<script>\nlet a = 1;\n</script>\n<style>a { top: 0 }</style>\n");
+        let mut parsed = parsed(Lang::Html, b.rope());
+        let steps = [(0, 0, "<b></b>\n"), (28, 0, "/* x */ \"q\" "), (29, 3, ""), (3, 1, "<script>"), (5, 20, "")];
+        for (at, gone, add) in steps {
+            let all = 0..b.rope().len_bytes();
+            parsed.runs(b.rope(), all);
+            b.take_edits();
+            b.remove(at..at + gone).ok();
+            b.insert(at, add).ok();
+            parsed.edit(&b.take_edits(), b.rope());
+            finish(&mut parsed, b.rope());
+            let fresh = self::parsed(Lang::Html, b.rope());
+            let all = 0..b.rope().len_bytes();
+            assert_eq!(parsed.runs(b.rope(), all.clone()), fresh.runs(b.rope(), all), "{}", b.rope());
+        }
     }
 
     /// `cargo test --release -p codecraft-syntax -- --ignored --nocapture`

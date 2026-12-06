@@ -252,6 +252,8 @@ impl Walker<'_> {
         if source && !path.is_empty() {
             let entry = self.add_text(path, node.start_byte() + 1, node.start_position().row, Role::Module, NONE, ANY);
             self.name(entry).to = self.path(path);
+        } else {
+            self.js_styles(node, above);
         }
     }
 

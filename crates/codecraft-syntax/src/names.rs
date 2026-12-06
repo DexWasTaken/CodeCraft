@@ -5,6 +5,7 @@
 mod js;
 mod python;
 mod rust;
+mod web;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -13,7 +14,7 @@ use ropey::Rope;
 use tree_sitter::{Node, Parser};
 
 use crate::Lang;
-use crate::tree::{self, Snapshot, Symbol};
+use crate::tree::{self, Snapshot, Symbol, SymbolKind};
 
 /// No name, import or path.
 pub const NONE: u32 = u32::MAX;
@@ -40,10 +41,14 @@ pub enum Role {
     Import,
     /// A module, by the path `to`.
     Module,
+    /// A class, id, custom property or animation where it gets its meaning; see [`style`] for the bits.
+    StyleDef,
+    /// The same where it is used.
+    StyleUse,
 }
 
 impl Role {
-    const ALL: [Role; 9] = [
+    const ALL: [Role; 11] = [
         Role::Top,
         Role::Member,
         Role::Key,
@@ -53,6 +58,8 @@ impl Role {
         Role::Path,
         Role::Import,
         Role::Module,
+        Role::StyleDef,
+        Role::StyleUse,
     ];
 
     pub fn from_u8(n: u8) -> Option<Role> {
@@ -63,6 +70,21 @@ impl Role {
     pub fn defines(self) -> bool {
         matches!(self, Role::Top | Role::Member | Role::Local)
     }
+
+    pub fn is_style(self) -> bool {
+        matches!(self, Role::StyleDef | Role::StyleUse)
+    }
+}
+
+/// Bits of [`Name::bits`] for style names: which of the four it is.
+pub mod style {
+    pub const CLASS: u8 = 1;
+    pub const ID: u8 = 2;
+    pub const PROPERTY: u8 = 4;
+    pub const ANIMATION: u8 = 8;
+    pub const KIND: u8 = 15;
+    /// The place to go to, rather than one that adds to it: `.a` and not `.a:hover`.
+    pub const MAIN: u8 = 16;
 }
 
 /// Bits of [`Name::bits`]. In Rust a type, a value and a macro can share a name; the first three say
@@ -134,18 +156,31 @@ pub fn facts(lang: Lang, text: &str) -> Option<Facts> {
     parser.set_language(&tree::grammar(lang)?).ok()?;
     let tree = parser.parse(text, None)?;
     let mut w = Walker::new(lang, text);
-    tree::walk(Some(&tree), 0..usize::MAX, |node, above| {
-        w.close(node.start_byte());
-        match lang {
-            Lang::Rust => w.rust(node, above),
-            Lang::Python => w.python(node, above),
-            _ => w.js(node, above),
-        }
-    });
+    if lang == Lang::Json {
+        w.json(&tree);
+    } else {
+        tree::walk(Some(&tree), 0..usize::MAX, |node, above| {
+            w.close(node.start_byte());
+            match lang {
+                Lang::Rust => w.rust(node, above),
+                Lang::Python => w.python(node, above),
+                Lang::Html => w.html(node, above),
+                Lang::Css => w.css(node, above),
+                _ => w.js(node, above),
+            }
+        });
+    }
     let mut facts = w.finish();
-    let rope = Rope::from_str(text);
-    let snapshot = Snapshot { tree: Some(tree), lang };
-    facts.symbols = snapshot.structure(&rope).symbols;
+    // Every key in every JSON file would be too much to search in, and so would every `<section>`.
+    if lang != Lang::Json {
+        let snapshot = Snapshot { tree: Some(tree), lang };
+        facts.symbols = snapshot.structure(&Rope::from_str(text)).symbols;
+        facts.symbols.retain(|s| match s.kind {
+            SymbolKind::Element => s.name.contains('#'),
+            SymbolKind::Key => false,
+            _ => true,
+        });
+    }
     Some(facts)
 }
 

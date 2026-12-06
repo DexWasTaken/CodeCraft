@@ -1,0 +1,556 @@
+//! The language servers of the project. One starts when a file in its language is open and the folder is
+//! trusted, hears about every change, and stops once its last file has been closed for a while.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use codecraft_lsp::{Client, Event, Problem, Setup, Severity};
+
+use crate::editor::Doc;
+use crate::setup::{Kind, Launch, Missing};
+
+/// A server without open files stops after this long.
+const IDLE: Duration = Duration::from_secs(5 * 60);
+/// A server that keeps stopping is started again at most this often in `CRASH_TIME`.
+const MAX_CRASHES: usize = 3;
+const CRASH_TIME: Duration = Duration::from_secs(3 * 60);
+const SETTINGS: &str = "languages.txt";
+
+enum State {
+    /// Not looked for yet.
+    New,
+    Looking(mpsc::Receiver<Result<Launch, Missing>>),
+    Missing(Missing),
+    Installing(mpsc::Receiver<Result<(), String>>),
+    Removing(mpsc::Receiver<Result<(), String>>),
+    Found(Launch),
+    Running(Launch, Client, mpsc::Receiver<Event>),
+}
+
+struct Server {
+    kind: Kind,
+    state: State,
+    /// The revision of each open file it knows.
+    open: HashMap<PathBuf, u64>,
+    problems: BTreeMap<PathBuf, Vec<Problem>>,
+    busy: Option<String>,
+    crashes: Vec<Instant>,
+    /// Why it isn't used until the user says so.
+    failed: Option<String>,
+    /// Since when no file needs it.
+    unused: Option<Instant>,
+}
+
+/// What the bar above the code says.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Bar {
+    Install(Kind),
+    Installing(Kind),
+    /// Something to install first, and where to get it.
+    Tool(Kind, &'static str, &'static str),
+    Failed(Kind, String),
+    Trust,
+}
+
+/// How far a language is, for the Languages page.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Status {
+    Looking,
+    Missing,
+    /// Something to install first, and where to get it.
+    Tool(&'static str, &'static str),
+    Installing,
+    Removing,
+    Installed {
+        /// By CodeCraft.
+        own: bool,
+        running: bool,
+    },
+    /// Why, and what to do about it.
+    Failed(String, Answer),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Install(Kind),
+    Remove(Kind),
+    Retry(Kind),
+    Trust,
+    NotNow,
+    Never(Kind),
+}
+
+pub struct Servers {
+    root: PathBuf,
+    /// The settings folder. `None` keeps everything in memory.
+    dir: Option<PathBuf>,
+    list: [Server; 4],
+    trusted: Vec<String>,
+    /// Languages to never ask about, by name.
+    skipped: Vec<String>,
+    /// Not asked about again until the app starts again.
+    later: Vec<Kind>,
+    trust_later: bool,
+    /// Look for every server, also without files for it: the Languages page is open.
+    pub look: bool,
+}
+
+impl Servers {
+    pub fn new(root: &Path, dir: Option<PathBuf>) -> Servers {
+        let text = dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(SETTINGS)).ok()).unwrap_or_default();
+        let all = |key: &str| {
+            text.lines()
+                .filter_map(|l| l.strip_prefix(key))
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        Servers {
+            root: root.to_path_buf(),
+            list: Kind::ALL.map(|kind| Server {
+                kind,
+                state: State::New,
+                open: HashMap::new(),
+                problems: BTreeMap::new(),
+                busy: None,
+                crashes: Vec::new(),
+                failed: None,
+                unused: None,
+            }),
+            trusted: all("trust "),
+            skipped: all("skip "),
+            later: Vec::new(),
+            trust_later: false,
+            look: false,
+            dir,
+        }
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        std::fs::create_dir_all(dir)?;
+        let trusted = self.trusted.iter().map(|t| format!("trust {t}\n"));
+        let skipped = self.skipped.iter().map(|s| format!("skip {s}\n"));
+        std::fs::write(dir.join(SETTINGS), trusted.chain(skipped).collect::<String>())
+    }
+
+    pub fn is_trusted(&self) -> bool {
+        self.trusted.iter().any(|t| self.root.starts_with(t))
+    }
+
+    /// Every language and how far it is.
+    pub fn status(&self) -> impl Iterator<Item = (Kind, Status)> {
+        self.list.iter().map(|s| {
+            let status = match (&s.state, &s.failed) {
+                (State::Installing(_), _) => Status::Installing,
+                (State::Removing(_), _) => Status::Removing,
+                (State::Missing(Missing::Server), Some(why)) => Status::Failed(why.clone(), Answer::Install(s.kind)),
+                (_, Some(why)) => Status::Failed(why.clone(), Answer::Retry(s.kind)),
+                (State::New | State::Looking(_), _) => Status::Looking,
+                (State::Missing(Missing::Server), _) => Status::Missing,
+                (State::Missing(Missing::Tool(name, url)), _) => Status::Tool(name, url),
+                (State::Found(launch), _) => Status::Installed {
+                    own: launch.own,
+                    running: false,
+                },
+                (State::Running(launch, ..), _) => Status::Installed {
+                    own: launch.own,
+                    running: true,
+                },
+            };
+            (s.kind, status)
+        })
+    }
+
+    /// Where the servers from npm go.
+    fn folder(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join("servers"))
+    }
+
+    /// What to ask or say above a file in `kind`.
+    pub fn bar(&self, kind: Kind, path: &Path) -> Option<Bar> {
+        let server = self.list.iter().find(|s| s.kind == kind)?;
+        if !path.starts_with(&self.root) {
+            return None;
+        }
+        let quiet = self.later.contains(&kind) || self.skipped.iter().any(|s| s == kind.name());
+        match (&server.state, &server.failed) {
+            (State::Installing(_), _) => Some(Bar::Installing(kind)),
+            _ if quiet => None,
+            (_, Some(why)) => Some(Bar::Failed(kind, why.clone())),
+            (State::Missing(Missing::Server), _) => Some(Bar::Install(kind)),
+            (State::Missing(Missing::Tool(name, url)), _) => Some(Bar::Tool(kind, name, url)),
+            (State::Found(_), _) if !self.is_trusted() && !self.trust_later => Some(Bar::Trust),
+            _ => None,
+        }
+    }
+
+    /// Do what was picked in the bar of a file in `kind`.
+    pub fn answer(&mut self, kind: Kind, answer: Answer, ctx: &egui::Context) -> std::io::Result<()> {
+        let folder = self.folder();
+        let trust = matches!(self.bar(kind, &self.root), Some(Bar::Trust));
+        let Some(server) = self.list.iter_mut().find(|s| s.kind == kind) else {
+            return Ok(());
+        };
+        match answer {
+            Answer::Install(kind) => {
+                server.failed = None;
+                server.state = State::Installing(later(ctx, move || kind.install(folder.as_deref())));
+                self.later.retain(|k| *k != kind);
+                if self.skipped.iter().any(|s| s == kind.name()) {
+                    self.skipped.retain(|s| s != kind.name());
+                    return self.save();
+                }
+            }
+            Answer::Remove(kind) => {
+                server.failed = None;
+                // This stops it when it runs.
+                server.state = State::Removing(later(ctx, move || kind.remove(folder.as_deref())));
+                // No need to offer it again right away.
+                if !self.skipped.iter().any(|s| s == kind.name()) {
+                    self.skipped.push(kind.name().to_owned());
+                }
+                return self.save();
+            }
+            Answer::Retry(_) => server.reset(),
+            Answer::NotNow if trust => self.trust_later = true,
+            Answer::NotNow => self.later.push(kind),
+            Answer::Trust => {
+                self.trusted.push(self.root.to_string_lossy().into_owned());
+                return self.save();
+            }
+            Answer::Never(kind) => {
+                self.skipped.push(kind.name().to_owned());
+                return self.save();
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask everything again and start over.
+    pub fn restart(&mut self) -> std::io::Result<()> {
+        self.later.clear();
+        self.trust_later = false;
+        self.list.iter_mut().for_each(Server::reset);
+        let skipped = !std::mem::take(&mut self.skipped).is_empty();
+        if skipped { self.save() } else { Ok(()) }
+    }
+
+    /// Tell the servers about the open files and hear what they found. Returns files whose problems
+    /// changed, and something to tell the user.
+    pub fn tick(&mut self, tabs: &[Doc], ctx: &egui::Context) -> (BTreeSet<PathBuf>, Option<String>) {
+        let mut changed = BTreeSet::new();
+        let mut note = None;
+        let (folder, trusted, look) = (self.folder(), self.is_trusted(), self.look);
+        for server in &mut self.list {
+            if look && matches!(server.state, State::New) {
+                server.find(&folder, ctx);
+            }
+            let ours = tabs.iter().filter(|t| Kind::of(t.lang) == Some(server.kind));
+            let ours: Vec<(&Path, &Doc)> = ours.filter_map(|t| Some((t.path()?, t))).filter(|t| t.0.starts_with(&self.root)).collect();
+            server.step(&folder, &self.root, trusted && server.failed.is_none(), !ours.is_empty(), &mut changed, ctx);
+            server.hear(&self.root, &mut changed, &mut note);
+            server.tell(&ours);
+        }
+        (changed, note)
+    }
+
+    /// A file was written by the app.
+    pub fn saved(&self, path: &Path) {
+        for server in &self.list {
+            if let State::Running(_, client, _) = &server.state
+                && server.open.contains_key(path)
+            {
+                client.saved(path);
+            }
+        }
+    }
+
+    /// Files changed on disk.
+    pub fn files_changed(&self, paths: &BTreeSet<PathBuf>) {
+        for server in &self.list {
+            let State::Running(_, client, _) = &server.state else { continue };
+            client.files_changed(paths);
+            // Rust is only checked again after a save, and other programs save files too. A check can write
+            // files itself, which must not start the next one.
+            let rust = |p: &PathBuf| p.extension().is_some_and(|e| e == "rs" || e == "toml");
+            if server.kind == Kind::Rust
+                && server.busy.is_none()
+                && paths.iter().any(rust)
+                && let Some(open) = server.open.keys().next()
+            {
+                client.saved(open);
+            }
+        }
+    }
+
+    /// Everything known to be wrong with a file.
+    pub fn problems(&self, path: &Path) -> Vec<Problem> {
+        self.list.iter().filter_map(|s| s.problems.get(path)).flatten().cloned().collect()
+    }
+
+    /// Every file with problems.
+    pub fn all(&self) -> BTreeMap<&Path, Vec<&Problem>> {
+        let mut all: BTreeMap<&Path, Vec<&Problem>> = BTreeMap::new();
+        for (path, list) in self.list.iter().flat_map(|s| &s.problems) {
+            all.entry(path).or_default().extend(list);
+        }
+        all
+    }
+
+    /// How many errors and warnings there are.
+    pub fn count(&self) -> (usize, usize) {
+        let all = || self.list.iter().flat_map(|s| s.problems.values().flatten());
+        let of = |severity| all().filter(|p| p.severity == severity).count();
+        (of(Severity::Error), of(Severity::Warning))
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.list.iter().any(|s| matches!(s.state, State::Running(..)))
+    }
+
+    /// What a server is busy with.
+    pub fn busy(&self) -> Option<String> {
+        let busy = self.list.iter().find_map(|s| Some((s.kind, s.busy.as_ref()?)));
+        busy.map(|(kind, text)| format!("{}: {text}", kind.name()))
+    }
+}
+
+/// Run something on another thread.
+fn later<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+        ctx.request_repaint();
+    });
+    rx
+}
+
+impl Server {
+    /// Forget everything and look for the server again. An install that is running carries on.
+    fn reset(&mut self) {
+        if !matches!(self.state, State::Installing(_) | State::Removing(_)) {
+            self.state = State::New;
+        }
+        self.failed = None;
+        self.crashes.clear();
+    }
+
+    fn find(&mut self, folder: &Option<PathBuf>, ctx: &egui::Context) {
+        let (kind, folder) = (self.kind, folder.clone());
+        self.state = State::Looking(later(ctx, move || kind.find(folder.as_deref())));
+    }
+
+    /// Get closer to running when it is needed, and stop when it isn't.
+    fn step(&mut self, folder: &Option<PathBuf>, root: &Path, allowed: bool, needed: bool, changed: &mut BTreeSet<PathBuf>, ctx: &egui::Context) {
+        if needed {
+            self.unused = None;
+        } else if !self.problems.is_empty() || matches!(self.state, State::Running(..)) {
+            let since = *self.unused.get_or_insert_with(Instant::now);
+            ctx.request_repaint_after(IDLE.saturating_sub(since.elapsed()));
+            if since.elapsed() >= IDLE {
+                self.state = State::New;
+            }
+        }
+        if needed && matches!(self.state, State::New) {
+            self.find(folder, ctx);
+        }
+        self.state = match std::mem::replace(&mut self.state, State::New) {
+            State::Looking(rx) => match rx.try_recv() {
+                Ok(Ok(launch)) => State::Found(launch),
+                Ok(Err(missing)) => State::Missing(missing),
+                Err(mpsc::TryRecvError::Empty) => State::Looking(rx),
+                Err(mpsc::TryRecvError::Disconnected) => State::Missing(Missing::Server),
+            },
+            State::Installing(rx) => match rx.try_recv() {
+                Ok(Ok(())) => State::New,
+                Ok(Err(why)) => {
+                    self.failed = Some(format!("couldn't be installed: {why}"));
+                    State::Missing(Missing::Server)
+                }
+                Err(mpsc::TryRecvError::Empty) => State::Installing(rx),
+                Err(mpsc::TryRecvError::Disconnected) => State::New,
+            },
+            State::Removing(rx) => match rx.try_recv() {
+                Ok(Err(why)) => {
+                    self.failed = Some(format!("couldn't be removed: {why}"));
+                    State::New
+                }
+                Err(mpsc::TryRecvError::Empty) => State::Removing(rx),
+                _ => State::New,
+            },
+            State::Found(launch) if needed && allowed => self.start(launch, root, ctx),
+            state => state,
+        };
+        if !matches!(self.state, State::Running(..)) {
+            changed.extend(std::mem::take(&mut self.problems).into_keys());
+            self.open.clear();
+            self.busy = None;
+        }
+    }
+
+    fn start(&mut self, launch: Launch, root: &Path, ctx: &egui::Context) -> State {
+        let setup = Setup {
+            command: launch.command(root),
+            root: root.to_path_buf(),
+            options: self.kind.options(),
+            settings: self.kind.settings(&launch, root),
+        };
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let started = Client::start(setup, move |event| {
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        });
+        match started {
+            Ok(client) => State::Running(launch, client, rx),
+            Err(e) => {
+                self.failed = Some(format!("couldn't be started: {e}"));
+                State::Found(launch)
+            }
+        }
+    }
+
+    fn hear(&mut self, root: &Path, changed: &mut BTreeSet<PathBuf>, note: &mut Option<String>) {
+        let State::Running(launch, _, events) = &self.state else { return };
+        let mut stopped = None;
+        for event in events.try_iter() {
+            match event {
+                Event::Ready => {}
+                Event::Busy(busy) => self.busy = busy,
+                Event::Message(text) => *note = Some(text.lines().next().unwrap_or_default().chars().take(200).collect()),
+                Event::Problems(path, mut list) => {
+                    let Some(path) = under(root, &path) else { continue };
+                    list.retain(|p| p.severity != Severity::Hint || p.unused);
+                    // rust-analyzer comes before rustc, whose first line says less.
+                    list.sort_by(|a, b| (a.start, a.severity, &a.source).cmp(&(b.start, b.severity, &b.source)));
+                    list.dedup_by(|b, a| same(a, b));
+                    if list.is_empty() {
+                        self.problems.remove(&path);
+                    } else {
+                        self.problems.insert(path.clone(), list);
+                    }
+                    changed.insert(path);
+                }
+                Event::Stopped(why) => stopped = Some((launch.clone(), why)),
+            }
+        }
+        let Some((launch, why)) = stopped else { return };
+        // Started again on the next frame, unless it keeps happening.
+        self.state = State::Found(launch);
+        self.open.clear();
+        self.busy = None;
+        changed.extend(std::mem::take(&mut self.problems).into_keys());
+        self.crashes.retain(|c| c.elapsed() < CRASH_TIME);
+        self.crashes.push(Instant::now());
+        if self.crashes.len() > MAX_CRASHES {
+            self.failed = Some(format!("keeps stopping. {why}").trim().to_owned());
+        }
+    }
+
+    fn tell(&mut self, tabs: &[(&Path, &Doc)]) {
+        let State::Running(_, client, _) = &self.state else { return };
+        for (path, doc) in tabs {
+            let (revision, text) = (doc.buffer.revision(), doc.buffer.rope());
+            match self.open.insert(path.to_path_buf(), revision) {
+                None => client.open(path, self.kind.language(path), revision, text.clone()),
+                Some(known) if known != revision => client.change(path, revision, text.clone()),
+                Some(_) => {}
+            }
+        }
+        if self.open.len() > tabs.len() {
+            let closed: Vec<PathBuf> = self.open.keys().filter(|p| tabs.iter().all(|t| t.0 != *p)).cloned().collect();
+            for path in closed {
+                self.open.remove(&path);
+                client.close(&path);
+            }
+        }
+    }
+}
+
+/// Whether the compiler and the language server both found this one: `rustc E0308` and `rust-analyzer E0308`.
+fn same(a: &Problem, b: &Problem) -> bool {
+    let (Some(x), Some(y)) = (a.source.split_once(' '), b.source.split_once(' ')) else {
+        return false;
+    };
+    a.start == b.start && x.1 == y.1 && x.0 != y.0
+}
+
+/// `path` written the way `root` is, when it is in there. Servers may change the case of the drive letter.
+fn under(root: &Path, path: &Path) -> Option<PathBuf> {
+    if let Ok(rest) = path.strip_prefix(root) {
+        return Some(root.join(rest));
+    }
+    let mut parts = path.components();
+    for part in root.components() {
+        if !parts.next()?.as_os_str().eq_ignore_ascii_case(part.as_os_str()) || !cfg!(windows) {
+            return None;
+        }
+    }
+    Some(root.join(parts.as_path()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_are_remembered() {
+        let dir = std::env::temp_dir().join(format!("codecraft-languages-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let root = dir.join("my project");
+        let open = |root: &Path| Servers::new(root, Some(dir.clone()));
+        let mut servers = open(&root);
+        servers.list[1].state = State::Missing(Missing::Server);
+        let file = root.join("a.py");
+        assert_eq!(servers.bar(Kind::Python, &file), Some(Bar::Install(Kind::Python)));
+        assert_eq!(servers.bar(Kind::Python, &dir.join("b.py")), None, "not in the project");
+        assert!(!servers.is_trusted());
+        servers.answer(Kind::Python, Answer::Trust, &ctx).unwrap();
+        servers.answer(Kind::Python, Answer::Never(Kind::Python), &ctx).unwrap();
+        assert_eq!(servers.bar(Kind::Python, &file), None);
+        servers = open(&root.join("part"));
+        assert!(servers.is_trusted());
+        assert_eq!(servers.skipped, ["Python"]);
+        servers.answer(Kind::Python, Answer::Remove(Kind::Python), &ctx).unwrap();
+        assert_eq!(servers.status().nth(1).unwrap().1, Status::Removing);
+        assert_eq!(servers.skipped, ["Python"], "not offered again");
+        servers.restart().unwrap();
+        assert!(open(&dir.join("my project 2")).skipped.is_empty());
+        assert!(!open(&dir.join("my project 2")).is_trusted());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_same_problem_from_two_places_is_one() {
+        let problem = |line: u32, source: &str| Problem {
+            start: (line, 0),
+            end: (line, 1),
+            severity: Severity::Error,
+            message: String::new(),
+            source: source.to_owned(),
+            unused: false,
+        };
+        let first = problem(1, "rust-analyzer E0308");
+        let others = [
+            problem(1, "rustc E0308"),
+            problem(2, "rustc E0308"),
+            problem(1, "rustc E0001"),
+            first.clone(),
+            problem(1, "ts"),
+        ];
+        assert_eq!(others.map(|o| same(&first, &o)), [true, false, false, false, false]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_get_the_case_of_the_project() {
+        let under = |path: &str| under(Path::new(r"c:\Dev\App"), Path::new(path));
+        assert_eq!(under(r"C:\dev\app\Src\a.rs"), Some(PathBuf::from(r"c:\Dev\App\Src\a.rs")));
+        assert_eq!(under(r"C:\dev\other\a.rs"), None);
+        assert_eq!(under(r"C:\dev"), None);
+    }
+}

@@ -139,6 +139,9 @@ Restrained: neutral (or icon-tinted) planes, with brand green carrying only mean
 ### Secondary
 - **Dot Yellow** (#FFD54A; #C08A00 marks and #8F5E00 text on light): modified files and lines, the caret, the quick-fix bulb.
 
+### Problems
+- **Error:** the theme's `error`. **Warning Orange** (#E88B35, made darker or lighter until it clears 4.5:1 on the editor): warnings, because yellow means modified. Each also has its own icon (a crossed circle, a triangle), so colour is never the only signal.
+
 ### Neutral
 - **Planes:** three steps per theme, shell (toolbar, stripes, status bar), panel (tool windows, tabs bar) and editor. On Dark the shell is the lightest plane; on Forest it is the darkest. The steps must stay visibly different. The all-black themes (Black, Contrast) use outlines instead.
 - **Hairlines:** `line` for structural borders, `line-soft` for dividers inside panels.
@@ -185,10 +188,14 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 
 - **Tabs:** file-type badge, name coloured by change state, close button. The active tab takes the editor background and a 2px indicator underline.
 - **Gutter:** line number, marker column (breakpoint, quick-fix bulb), fold arrow, then a 4px change bar (yellow modified, green added) or a grey wedge for removed lines.
+- **Problems:** a wavy underline, the line number in the problem's colour with its icon at the gutter's left edge, and a 6x3px mark on the right edge of the editor. Unused code is faded, except on the caret's line.
+- **Language bar:** a `raised` strip under the breadcrumbs that says what is missing and from where it comes, with the main answer in `select` and the others plain. It never covers code and never takes the keyboard.
 - **Quick-fix popup:** the reason on top, then options with icons; the selected option uses `select`; a key-hint footer.
 - **Tool-window stripes:** 30px icon buttons; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour.
 - **Theme menu:** "Theme" and "Corners" groups of radio items, with swatches or a corner preview on each row, then **More…**.
-- **Appearance page:** a tab in the editor area with corners, theme cards, text colour cards and a live code preview.
+- **Settings tab:** a tab in the editor area with two pages, picked with the buttons at its top.
+- **Languages page:** one `panel` card per language with what it finds, its state and one button. Only Install is filled with `select`.
+- **Appearance page:** corners, theme cards, text colour cards and a live code preview.
 
 ## Do's and Don'ts
 

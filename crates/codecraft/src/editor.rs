@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use codecraft_lsp::{Problem, Severity};
 use codecraft_syntax::{self as syntax, Folds, Kind, Lang, Parsed, Structure, Symbol};
 use codecraft_text::{Buffer, DiskCheck, DiskVersion, EditKind, Selection, TextError, cursor, multi, ops};
 use codecraft_theme::Palette;
@@ -18,6 +19,7 @@ use crate::colors;
 use crate::commands::{self, Command, Edit};
 use crate::git::{self, LineMark};
 use crate::icons::{self, Icon};
+use crate::problems;
 
 pub const LINE_H: f32 = 22.0;
 // Gutter columns, left to right: line number, breakpoint, fold, change bar.
@@ -157,6 +159,8 @@ pub struct Doc {
     head: Option<Arc<Vec<String>>>,
     new_head: Later<Option<Vec<String>>>,
     breakpoints: BTreeSet<usize>,
+    /// What is wrong, in order, and where that is by now.
+    problems: Vec<(Range<usize>, Problem)>,
     /// The view the fields from `sel` to `picker` are for, and those of the other views the file was in.
     side: usize,
     away: Vec<(usize, Side)>,
@@ -226,6 +230,7 @@ impl Doc {
             head: None,
             new_head: Later::at(Some(Instant::now())),
             breakpoints: BTreeSet::new(),
+            problems: Vec::new(),
             side: 0,
             away: Vec::new(),
             sel: Selection::caret(0),
@@ -421,6 +426,7 @@ impl Doc {
         if changes.is_empty() {
             return;
         }
+        self.move_problems(&edits);
         for (_, away) in &mut self.away {
             for edit in &edits {
                 away.sel = edit.moved_selection(away.sel, false);
@@ -735,7 +741,7 @@ impl Doc {
         let outside = [before.filter(|b| !opens(b)), after.filter(opens)];
         let inside = [before.filter(opens), after.filter(|b| !opens(b))];
         outside.into_iter().chain(inside).flatten().find_map(|(at, (open, close, forward))| {
-            let by_tree = self.tree.as_ref().and_then(|t| t.bracket(rope.char_to_byte(at)));
+            let by_tree = self.tree.as_ref().and_then(|t| t.bracket(rope, rope.char_to_byte(at)));
             // The tree can be behind the text for a moment.
             let by_tree = by_tree
                 .and_then(|b| rope.try_byte_to_char(b).ok())
@@ -795,6 +801,64 @@ impl Doc {
             self.move_to(if other > at { other + 1 } else { other }, false);
             self.jump = true;
         }
+    }
+
+    /// A language server's position: a line, and a column in UTF-16 units.
+    fn place(&self, (line, col): (u32, u32)) -> usize {
+        let Some(text) = self.buffer.rope().get_line(line as usize) else {
+            return self.buffer.len_chars();
+        };
+        let mut left = col as usize;
+        let chars = text.chars().take_while(|c| {
+            let fits = left >= c.len_utf16();
+            left = left.saturating_sub(c.len_utf16());
+            fits
+        });
+        cursor::pos(&self.buffer, line as usize, chars.count())
+    }
+
+    pub fn set_problems(&mut self, list: Vec<Problem>) {
+        let placed = list.into_iter().map(|q| {
+            let start = self.place(q.start);
+            (start..self.place(q.end).max(start), q)
+        });
+        self.problems = placed.collect();
+        self.problems.sort_by_key(|q| q.0.start);
+    }
+
+    /// Keep problems with their text until the next ones come. Those whose text is gone go too.
+    fn move_problems(&mut self, edits: &[codecraft_text::TextEdit]) {
+        for edit in edits {
+            self.problems.retain_mut(|(at, _)| {
+                let start = edit.moved(at.start, true);
+                let next = start..edit.moved(at.end, false).max(start);
+                let gone = next.start == next.end && at.start < at.end;
+                *at = next;
+                !gone
+            });
+        }
+    }
+
+    pub fn go_to_problem(&mut self, problem: &Problem) {
+        let at = self.problems.iter().find(|q| q.1 == *problem).map(|q| q.0.start);
+        let at = at.unwrap_or_else(|| self.place(problem.start));
+        self.select(at..at);
+        self.focus = true;
+    }
+
+    /// Go to the next or previous problem, around the end of the file. Returns its message.
+    pub fn step_problem(&mut self, back: bool) -> Option<String> {
+        let here = self.sel.head;
+        let all = || self.problems.iter().filter(|q| q.1.severity != Severity::Hint);
+        let found = if back {
+            all().rfind(|q| q.0.start < here).or(all().next_back())
+        } else {
+            all().find(|q| q.0.start > here).or(all().next())
+        };
+        let (at, message) = found.map(|q| (q.0.start, q.1.message.lines().next().unwrap_or_default().to_owned()))?;
+        self.select(at..at);
+        self.focus = true;
+        Some(message)
     }
 
     /// Put the caret at a line and column, in view and with the keyboard.
@@ -881,10 +945,16 @@ impl Doc {
     /// Like `edit`; with `by_line`, a line with several carets is edited once.
     fn edit_each(&mut self, by_line: bool, mut f: impl FnMut(&mut Buffer, &mut Selection, &ops::Options) -> Result<(), TextError>) -> Option<String> {
         let indent = self.indent_unit.clone();
+        // A script or style in HTML has its own comments. Lines start with white space that can be outside of it.
+        let rope = self.buffer.rope();
+        let line = rope.char_to_line(self.sel.range().start);
+        let start = rope.line_to_char(line) + rope.line(line).chars().take_while(|c| *c == ' ' || *c == '\t').count();
+        let lang = self.tree.as_ref().map_or(self.lang, |t| t.lang_at(rope, rope.char_to_byte(start)));
         let options = ops::Options {
             indent: &indent,
             colon_opens_block: self.lang == Lang::Python,
-            line_comment: self.lang.line_comment(),
+            line_comment: lang.line_comment(),
+            block_comment: lang.block_comment(),
         };
         let result = if self.more.is_empty() {
             f(&mut self.buffer, &mut self.sel, &options)
@@ -1014,9 +1084,19 @@ impl Doc {
 
     /// The name around `at`, in languages where its definition can be looked up.
     fn name_at(&self, at: usize) -> Option<Range<usize>> {
-        let word = cursor::word_at(&self.buffer, at);
+        let mut word = cursor::word_at(&self.buffer, at);
+        if matches!(self.lang, Lang::Html | Lang::Css) {
+            // `nav-bar` is one name there.
+            let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+            while word.start > 0 && part(self.buffer.char(word.start - 1)) {
+                word.start -= 1;
+            }
+            while part(self.buffer.char(word.end)) {
+                word.end += 1;
+            }
+        }
         let name = self.buffer.slice(word.clone());
-        let named = name.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'));
+        let named = name.trim_start_matches('-').starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'));
         (named && codecraft_model::File::is_code(self.lang)).then_some(word)
     }
 
@@ -1297,6 +1377,8 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         let sel_range = doc.sel.range();
         let more: Vec<Selection> = doc.more.clone();
         doc.update_pair();
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let mut under_pointer: Vec<&Problem> = Vec::new();
         for (row, index) in range.clone().zip(shown_lines) {
             let row = Rect::from_min_size(pos2(rows.left(), line0_y + row as f32 * LINE_H), vec2(width, LINE_H));
             let y = row.center().y;
@@ -1341,6 +1423,37 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                 painter.rect_stroke(cell, 2.0, Stroke::new(1.0, p.muted), egui::StrokeKind::Outside);
             }
             painter.galley(pos2(text_left + view.left, y - galley.size().y / 2.0), galley.clone(), p.text);
+            let on_line = |at: &Range<usize>| (start..next).contains(&at.start) || (at.start < start && at.end > start);
+            let mut waves = Vec::new();
+            for (at, problem) in doc.problems.iter().filter(|q| on_line(&q.0)) {
+                // Not under the indentation of a problem's later lines.
+                let from = if at.start < start {
+                    start + cursor::first_non_blank(&doc.buffer, index)
+                } else {
+                    at.start
+                };
+                let mut place = span(&(from..at.end.min(start + len).max(from)));
+                place.max.x = place.max.x.max(place.left() + 7.0);
+                if problem.unused && !current {
+                    painter.rect_filled(place, 0.0, p.editor.gamma_multiply(0.45));
+                }
+                if problem.severity != Severity::Hint {
+                    waves.push((place, problems::mark(p, problem.severity).1));
+                }
+                if pointer.is_some_and(|pos| place.contains(pos) && pos.x > gutter_x + GUTTER_W) {
+                    under_pointer.push(problem);
+                }
+            }
+            // On top of what is faded.
+            for (place, color) in waves {
+                wave(&painter, place, y + 8.0, color);
+            }
+            // The worst problem that starts here.
+            let starts = doc
+                .problems
+                .iter()
+                .filter(|q| q.1.severity != Severity::Hint && (start..next).contains(&q.0.start));
+            let worst = starts.clone().map(|q| q.1.severity).min().map(|s| problems::mark(p, s));
             if let Some(name) = link.as_ref().filter(|l| (start..next).contains(&l.start)) {
                 painter.hline(span(name).x_range(), y + 8.0, Stroke::new(1.0, p.text));
             }
@@ -1382,10 +1495,22 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                 egui::Align2::RIGHT_CENTER,
                 (index + 1).to_string(),
                 mono.clone(),
-                if current { p.text } else { p.line_number },
+                match worst {
+                    Some((_, color)) => color,
+                    None if current => p.text,
+                    None => p.line_number,
+                },
             );
+            if let Some((icon, color)) = worst {
+                // Longer numbers need the room.
+                if index < 9_999 {
+                    icons::paint(ui, icon, pos2(gutter_x + 8.0, y), 12.0, color);
+                }
+                if pointer.is_some_and(|pos| row.y_range().contains(pos.y) && pos.x < gutter_x + NUM_W) {
+                    under_pointer.extend(starts.map(|q| &q.1));
+                }
+            }
             let mark = Rect::from_min_size(pos2(gutter_x + NUM_W, row.top()), vec2(MARK_W, LINE_H));
-            let pointer = ui.input(|i| i.pointer.hover_pos());
             let mark_hover = pointer.is_some_and(|pos| row.y_range().contains(pos.y) && pos.x >= mark.left() && pos.x < mark.right());
             if doc.breakpoints.contains(&index) {
                 painter.circle_filled(mark.center(), 8.0, BREAKPOINT.gamma_multiply(0.18));
@@ -1416,12 +1541,45 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
             // Room for the widest line so horizontal scrolling reaches it.
             ui.allocate_space(vec2(TEXT_X + view.width + 40.0, LINE_H));
         }
+        if !under_pointer.is_empty() {
+            resp.on_hover_ui_at_pointer(|ui| problems::details(ui, p, &under_pointer));
+        }
     });
     doc.scroll = output.state.clamped_offset();
     doc.view = output.inner_rect.size();
+    problem_strip(ui, doc, p, output.inner_rect);
     color_picker(ui, doc, id, &mut out);
     out.focused = ui.memory(|m| m.has_focus(id));
     out
+}
+
+/// A wavy line under `place`, as far as that is on screen.
+fn wave(painter: &egui::Painter, place: Rect, y: f32, color: Color32) {
+    let shown = painter.clip_rect();
+    let last = ((place.right().min(shown.right()) - place.left()) / 2.0).ceil().max(0.0) as usize;
+    let first = ((shown.left() - place.left()) / 2.0).floor().max(0.0) as usize;
+    let point = |i: usize| pos2(place.left() + i as f32 * 2.0, y + if i.is_multiple_of(2) { 1.0 } else { -1.0 });
+    if first < last {
+        painter.add(egui::Shape::line((first..=last).map(point).collect(), Stroke::new(1.2, color)));
+    }
+}
+
+/// Marks on the right edge for the problems of the whole file, errors on top.
+fn problem_strip(ui: &Ui, doc: &Doc, p: &Palette, area: Rect) {
+    let scale = (area.height() / (doc.rows() as f32 * LINE_H)).min(1.0);
+    for severity in [Severity::Info, Severity::Warning, Severity::Error] {
+        let color = problems::mark(p, severity).1;
+        let mut last = None;
+        for (at, _) in doc.problems.iter().filter(|q| q.1.severity == severity) {
+            let row = doc.row_of(doc.buffer.char_to_line(at.start));
+            let y = (area.top() + (row as f32 + 0.5) * LINE_H * scale).round();
+            // Many can end up on the same spot.
+            if last.replace(y) != Some(y) {
+                let mark = Rect::from_center_size(pos2(area.right() - 3.0, y), vec2(6.0, 3.0));
+                ui.painter().rect_filled(mark, 0.0, color);
+            }
+        }
+    }
 }
 
 /// The "…" after a folded line whose text ends at `x`, on the row around `y`.
@@ -1838,7 +1996,7 @@ mod tests {
 
     #[test]
     fn caches_follow_edits() {
-        let path = std::env::temp_dir().join(format!("codecraft-doc-{}.css", std::process::id()));
+        let path = std::env::temp_dir().join(format!("codecraft-doc-{}.scss", std::process::id()));
         std::fs::write(&path, "a\n/* x\ny */\nb").unwrap();
         let mut doc = Doc::new(&path, Buffer::open(&path).unwrap());
         assert_eq!(doc.states[2], syntax::State::BlockComment);
@@ -1905,6 +2063,34 @@ mod tests {
     }
 
     #[test]
+    fn problems_stay_with_their_text() {
+        let mut doc = doc("a.rs", "// 😀 bad\nlet x = 1;\n");
+        let problem = |start, end, message: &str| Problem {
+            start,
+            end,
+            severity: Severity::Error,
+            message: message.to_owned(),
+            source: String::new(),
+            unused: false,
+        };
+        let (x, bad) = (problem((1, 4), (1, 5), "x"), problem((0, 6), (0, 9), "bad"));
+        doc.set_problems(vec![x.clone(), bad, problem((9, 0), (9, 4), "past the end")]);
+        let texts = |doc: &Doc| doc.problems.iter().map(|q| doc.buffer.slice(q.0.clone())).collect::<Vec<_>>();
+        assert_eq!(texts(&doc), ["bad", "x", ""]);
+        assert_eq!(doc.step_problem(false).as_deref(), Some("bad"));
+        assert_eq!(doc.step_problem(false).as_deref(), Some("x"));
+        assert_eq!(doc.step_problem(true).as_deref(), Some("bad"));
+        assert_eq!(doc.step_problem(true).as_deref(), Some("past the end"));
+        doc.sel = Selection::caret(0);
+        doc.edit(|b, s, _| ops::type_text(b, s, "new "));
+        assert_eq!(texts(&doc), ["bad", "x", ""]);
+        doc.go_to_problem(&x);
+        assert_eq!(cursor::line_col(&doc.buffer, doc.sel.head), (1, 4));
+        doc.edit(|b, s, _| ops::delete(b, s, false));
+        assert_eq!(texts(&doc), ["bad", ""], "its text is gone");
+    }
+
+    #[test]
     fn brackets_at_the_caret_find_their_partner() {
         // `|` is the caret; positions are in the text without it.
         let check = |name: &str, text: &str, want: Option<[usize; 2]>| {
@@ -1917,8 +2103,8 @@ mod tests {
         check("/none/a.rs", "é {\n\t// }\n\tx\n}|", Some([13, 2]));
         check("/none/a.rs", "\"|(a)\"", None);
         // Without a tree.
-        check("/none/a.css", "a |{\n\tb: c(\"}\"); /* } */\n}", Some([2, 24]));
-        check("/none/a.css", "/* |(a) */", None);
+        check("/none/a.scss", "a |{\n\tb: c(\"}\"); /* } */\n}", Some([2, 24]));
+        check("/none/a.scss", "/* |(a) */", None);
         check("/none/a.rs", "f|(a", None);
         // Outside of one pair and inside another.
         check("/none/a.rs", "(|(a))", Some([1, 3]));
@@ -1942,7 +2128,7 @@ mod tests {
                 d.lex(Duration::ZERO);
             }
         };
-        let mut d = doc("/none/a.css", &"a\n/* b\nc */ d\n\"e\nf\" /*\n*/\n".repeat(60));
+        let mut d = doc("/none/a.scss", &"a\n/* b\nc */ d\n\"e\nf\" /*\n*/\n".repeat(60));
         let mut random = 7usize;
         for round in 0..300 {
             random = (random * 1_103_515_245 + 12_345) % (1 << 31);
@@ -1956,7 +2142,7 @@ mod tests {
             d.lex(Duration::ZERO);
             if round % 7 == 0 {
                 finish(&mut d);
-                let mut fresh = doc("/none/a.css", &d.buffer.text());
+                let mut fresh = doc("/none/a.scss", &d.buffer.text());
                 finish(&mut fresh);
                 assert_eq!(d.states, fresh.states, "round {round}");
             }
@@ -2005,7 +2191,7 @@ mod tests {
             ("50k lines of Rust", "/none/a.rs", rs.repeat(10_000)),
             (
                 "50k lines of CSS",
-                "/none/a.css",
+                "/none/a.scss",
                 "a {\n  color: #fff;\n  /* b */\n  margin: 0 1px;\n}\n".repeat(10_000),
             ),
             (

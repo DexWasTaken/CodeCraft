@@ -24,6 +24,7 @@ pub enum Icon {
     Struct,
     Term,
     Alert,
+    Check,
     Bell,
     Db,
     X,
@@ -61,6 +62,7 @@ impl Icon {
             Icon::Struct => egui::include_image!("../icons/struct.svg"),
             Icon::Term => egui::include_image!("../icons/term.svg"),
             Icon::Alert => egui::include_image!("../icons/alert.svg"),
+            Icon::Check => egui::include_image!("../icons/check.svg"),
             Icon::Bell => egui::include_image!("../icons/bell.svg"),
             Icon::Db => egui::include_image!("../icons/db.svg"),
             Icon::X => egui::include_image!("../icons/x.svg"),
@@ -190,6 +192,9 @@ pub fn symbol_badge(ui: &Ui, p: &Palette, kind: SymbolKind, center: egui::Pos2) 
         SymbolKind::Function => ("F", p.syntax.keyword),
         SymbolKind::Method => ("M", p.syntax.keyword),
         SymbolKind::Variable => ("V", p.syntax.constant),
+        SymbolKind::Element => ("<>", p.syntax.keyword),
+        SymbolKind::Rule => ("#", p.syntax.function),
+        SymbolKind::Key => ("K", p.syntax.type_name),
     };
     let rect = Rect::from_center_size(center, Vec2::splat(16.0));
     ui.painter()

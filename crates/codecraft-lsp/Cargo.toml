@@ -1,0 +1,15 @@
+[package]
+name = "codecraft-lsp"
+description = "CodeCraft's language server client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+codecraft-text.workspace = true
+serde_json = "1"
+
+[lints]
+workspace = true

@@ -12,11 +12,15 @@ mod git;
 mod history;
 mod icons;
 mod index;
+mod languages;
 mod layout;
 mod look;
+mod problems;
 mod results;
 mod script;
 mod search;
+mod servers;
+mod setup;
 mod tree;
 mod watch;
 
@@ -131,6 +135,8 @@ struct App {
     search: search::Search,
     index: index::Index,
     results: results::Results,
+    servers: servers::Servers,
+    problems: problems::Window,
     /// A question about a name, with the file, revision and caret it was asked at.
     asked: Option<(mpsc::Receiver<index::Answer>, (PathBuf, u64, usize))>,
     /// Places left by a jump, the latest last, and those gone back from.
@@ -172,8 +178,10 @@ struct App {
     applied: Option<(Palette, Corners)>,
     /// Around panels. Held while the mouse is down, so a corner slider stays under the pointer.
     gap: i8,
-    /// The Appearance tab, after the files. It shows while no file is active.
+    /// The Settings tab, after the files. It shows while no file is active.
     page: Option<appearance::Page>,
+    /// It is at Languages, not at Appearance.
+    languages: bool,
     show_project: bool,
     show_outline: bool,
     show_bottom: bool,
@@ -222,6 +230,8 @@ impl App {
         let mut app = App {
             index: index::Index::new(&root, store.dir().map(|d| d.join("index")), &cc.egui_ctx),
             results: results::Results::default(),
+            servers: servers::Servers::new(&root, store.dir().map(Path::to_path_buf)),
+            problems: problems::Window::default(),
             asked: None,
             back: Vec::new(),
             forward: Vec::new(),
@@ -254,6 +264,7 @@ impl App {
             look,
             store,
             page: None,
+            languages: false,
             applied: None,
             gap: 0,
             show_project: true,
@@ -381,7 +392,7 @@ impl App {
             return;
         };
         if !codecraft_model::File::is_code(doc.lang) {
-            return self.say("Definitions and usages work for TypeScript, JavaScript, Python and Rust.");
+            return self.say("Definitions and usages work for TypeScript, JavaScript, Python, Rust, HTML, CSS and JSON.");
         }
         let place = (path.clone(), doc.buffer.revision(), doc.sel.head);
         let question = index::Question {
@@ -453,7 +464,8 @@ impl App {
         }
         match Buffer::open(path) {
             Ok(buffer) => {
-                let doc = editor::Doc::new(path, buffer);
+                let mut doc = editor::Doc::new(path, buffer);
+                doc.set_problems(self.servers.problems(path));
                 self.history.keep(&doc);
                 self.tabs.push(doc);
                 self.show_tab(self.tabs.len() - 1);
@@ -563,6 +575,16 @@ impl App {
             }
             Command::Definition => self.ask(false, ctx),
             Command::Usages => self.ask(true, ctx),
+            Command::NextProblem | Command::PreviousProblem => {
+                if let Some(doc) = doc {
+                    let message = doc.step_problem(command == Command::PreviousProblem);
+                    self.say(message.unwrap_or_else(|| "No problems in this file.".to_owned()));
+                }
+            }
+            Command::RestartServers => {
+                let saved = self.servers.restart();
+                self.languages_saved(saved);
+            }
             Command::Back => self.retrace(false),
             Command::Forward => self.retrace(true),
             Command::Split => self.toggle_split(),
@@ -576,7 +598,8 @@ impl App {
             Command::Problems => self.show_window(Bottom::Problems),
             Command::Git => self.show_window(Bottom::Git),
             Command::History => self.show_window(Bottom::History),
-            Command::Appearance => self.open_page(),
+            Command::Appearance => self.open_page(false),
+            Command::Languages => self.open_page(true),
             Command::ZoomIn => egui::gui_zoom::zoom_in(ctx),
             Command::ZoomOut => egui::gui_zoom::zoom_out(ctx),
             Command::ZoomReset => ctx.set_zoom_factor(1.0),
@@ -585,6 +608,31 @@ impl App {
                     self.error = Some(error);
                 }
             }
+        }
+    }
+
+    fn languages_saved(&mut self, saved: std::io::Result<()>) {
+        if let Err(e) = saved {
+            self.error = Some(format!("Couldn't save the language settings: {e}"));
+        }
+    }
+
+    /// Keep the language servers in step, and show what they found.
+    fn tick_servers(&mut self, ctx: &egui::Context) {
+        let look = self.languages && self.page.is_some() && self.active.is_none();
+        if look && !self.servers.look {
+            // The page has just been drawn without knowing anything.
+            ctx.request_repaint();
+        }
+        self.servers.look = look;
+        let (changed, note) = self.servers.tick(&self.tabs, ctx);
+        for tab in &mut self.tabs {
+            if let Some(path) = tab.path().filter(|p| changed.contains(*p)) {
+                tab.set_problems(self.servers.problems(path));
+            }
+        }
+        if let Some(note) = note {
+            self.say(note);
         }
     }
 
@@ -637,8 +685,9 @@ impl App {
         }
     }
 
-    fn open_page(&mut self) {
+    fn open_page(&mut self, languages: bool) {
         self.page.get_or_insert_default();
+        self.languages = languages;
         self.active = None;
     }
 
@@ -755,6 +804,7 @@ impl App {
         while let Some(batch) = self.watch.as_ref().and_then(watch::Watch::next) {
             changed = true;
             self.index.changed(&batch);
+            self.servers.files_changed(&batch.files);
             if batch.rescan {
                 self.tree.refresh(None);
             } else if !batch.dirs.is_empty() {
@@ -871,6 +921,8 @@ impl App {
         self.search = search::Search::default();
         self.index = index::Index::new(&root, self.store.dir().map(|d| d.join("index")), ctx);
         self.results = results::Results::default();
+        self.servers = servers::Servers::new(&root, self.store.dir().map(Path::to_path_buf));
+        self.problems = problems::Window::default();
         self.asked = None;
         self.back.clear();
         self.forward.clear();
@@ -942,6 +994,9 @@ impl App {
         match tab.buffer.save() {
             Ok(()) => {
                 self.history.keep(tab);
+                if let Some(path) = tab.path() {
+                    self.servers.saved(path);
+                }
                 self.error = None;
                 self.refresh_git(ctx);
                 true
@@ -1206,6 +1261,7 @@ impl eframe::App for App {
         if let Some(wait) = self.history.tick(&self.tabs) {
             ui.ctx().request_repaint_after(wait);
         }
+        self.tick_servers(ui.ctx());
         self.shortcuts(ui.ctx());
         self.tick_answer();
 
@@ -1402,8 +1458,8 @@ impl App {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings: Appearance", Tone::Normal).clicked() {
-                    self.open_page();
+                if icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings: appearance and languages", Tone::Normal).clicked() {
+                    self.open_page(self.languages);
                 }
                 let tip = commands::tip("Find anything", Command::FindAnything);
                 if icons::icon_button(ui, &p, r, 30.0, Icon::Search, &tip, Tone::Normal).clicked() {
@@ -1498,7 +1554,7 @@ impl App {
         if self.menu_row(ui, None, "More…", false, |ui, right, y| {
             icons::paint(ui, Icon::ChevR, pos2(right - 7.0, y), 14.0, p.muted)
         }) {
-            self.open_page();
+            self.open_page(false);
             ui.close();
         }
     }
@@ -1687,11 +1743,10 @@ impl App {
             return;
         };
         if doc.symbols.is_empty() {
-            let text = match doc.lang {
-                syntax::Lang::TypeScript | syntax::Lang::Tsx | syntax::Lang::JavaScript | syntax::Lang::Python | syntax::Lang::Rust => {
-                    "Nothing to list in this file."
-                }
-                _ => "Outlines work for TypeScript, JavaScript, Python and Rust.",
+            let text = if codecraft_model::File::is_code(doc.lang) {
+                "Nothing to list in this file."
+            } else {
+                "Outlines work for TypeScript, JavaScript, Python, Rust, HTML, CSS and JSON."
             };
             empty_state(ui, &p, text);
             return;
@@ -1737,6 +1792,7 @@ impl App {
     fn bottom_window(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let changes = self.repo.as_ref().map_or(0, |r| r.files.len());
+        let (errors, warnings) = self.servers.count();
         let mut hide = false;
         ui.allocate_ui_with_layout(vec2(ui.available_width(), HEAD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.add_space(6.0);
@@ -1748,8 +1804,13 @@ impl App {
                     Part::Icon(tool.icon(), 16.0, color),
                     Part::Text(tool.name().into(), icons::ui_font(13.0), color),
                 ];
-                if tool == Bottom::Git && changes > 0 {
-                    parts.push(Part::Text(changes.to_string(), icons::ui_font(11.0), p.muted));
+                let count = match tool {
+                    Bottom::Git => changes,
+                    Bottom::Problems => errors + warnings,
+                    _ => 0,
+                };
+                if count > 0 {
+                    parts.push(Part::Text(count.to_string(), icons::ui_font(11.0), p.muted));
                 }
                 let style = ChipStyle {
                     pad: 10.0,
@@ -1781,11 +1842,7 @@ impl App {
             Bottom::Find => self.find_body(&mut child),
             Bottom::Run => self.run_body(&mut child),
             Bottom::Terminal => empty_state(&mut child, &p, "The terminal arrives in milestone M5 (see PLAN.md), with run configurations."),
-            Bottom::Problems => empty_state(
-                &mut child,
-                &p,
-                "Inspections and quick fixes arrive in milestone M3 (see PLAN.md). Problems will be listed here.",
-            ),
+            Bottom::Problems => self.problems_body(&mut child),
             Bottom::Git => self.git_body(&mut child),
             Bottom::History => {
                 let doc = self.active.and_then(|i| self.tabs.get_mut(i));
@@ -1813,6 +1870,29 @@ impl App {
                 }
             }
             Some(results::Go::Editor) => {
+                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+                    doc.focus = true;
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn problems_body(&mut self, ui: &mut Ui) {
+        let empty = match () {
+            () if self.servers.busy().is_some() => "Checking the code…",
+            () if self.servers.is_running() => "No problems found.",
+            () => "Open a file in a language with error checking to see its problems here. Languages in the settings shows what is installed.",
+        };
+        match self.problems.show(ui, &self.palette, &self.root, &self.servers.all(), empty) {
+            Some(problems::Go::Problem(path, problem)) => {
+                self.leave();
+                self.show_file(&path);
+                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)).filter(|t| t.path() == Some(&path)) {
+                    doc.go_to_problem(&problem);
+                }
+            }
+            Some(problems::Go::Editor) => {
                 if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
                     doc.focus = true;
                 }
@@ -1899,6 +1979,8 @@ impl App {
             hover: p.hover,
         };
         let font = icons::ui_font(12.0);
+        let mut show_problems = false;
+        let mut show_languages = false;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let tab = self.active.and_then(|i| self.tabs.get(i));
@@ -1945,6 +2027,26 @@ impl App {
                     icons::chip(ui, &p, &style, &text, vec![Part::Text(text.clone(), font.clone(), p.muted)]);
                     ui.ctx().request_repaint_after(Duration::from_millis(200));
                 }
+                let busy = self.servers.busy();
+                if let Some(busy) = &busy {
+                    let text: String = busy.chars().take(48).collect();
+                    icons::chip(ui, &p, &style, busy, vec![Part::Text(text, font.clone(), p.muted)]).on_hover_text(busy);
+                }
+                let count = self.servers.count();
+                if count != (0, 0) || (self.servers.is_running() && busy.is_none()) {
+                    let text = problems::summary(count);
+                    let (icon, color) = match count {
+                        (0, 0) => (Icon::Check, p.ok),
+                        (0, _) => problems::mark(&p, codecraft_lsp::Severity::Warning),
+                        _ => problems::mark(&p, codecraft_lsp::Severity::Error),
+                    };
+                    let parts = vec![Part::Icon(icon, 12.0, color), Part::Text(text.clone(), font.clone(), p.muted)];
+                    let tip = format!(
+                        "Show the Problems window. {} goes to the next one in the file.",
+                        commands::keys(Command::NextProblem)
+                    );
+                    show_problems = icons::chip(ui, &p, &style, &text, parts).on_hover_text(tip).clicked();
+                }
                 if let Some(repo) = &self.repo {
                     icons::chip(
                         ui,
@@ -1956,9 +2058,9 @@ impl App {
                 }
                 if let Some(tab) = tab {
                     let seg = |ui: &mut Ui, text: String, tip: &str| {
-                        icons::chip(ui, &p, &style, &text, vec![Part::Text(text.clone(), font.clone(), p.muted)]).on_hover_text(tip);
+                        icons::chip(ui, &p, &style, &text, vec![Part::Text(text.clone(), font.clone(), p.muted)]).on_hover_text(tip)
                     };
-                    seg(ui, tab.lang.name().to_owned(), "Language. Language servers arrive in M3.");
+                    show_languages = seg(ui, tab.lang.name().to_owned(), "Language. Click for error checking.").clicked();
                     seg(ui, tab.indent_label.clone(), "Indentation");
                     seg(ui, "UTF-8".to_owned(), "File encoding");
                     seg(ui, if tab.buffer.line_ending() == "\r\n" { "CRLF" } else { "LF" }.to_owned(), "Line separator");
@@ -1970,6 +2072,48 @@ impl App {
                 }
             });
         });
+        if show_problems {
+            self.show_window(Bottom::Problems);
+        }
+        if show_languages {
+            self.leave();
+            self.open_page(true);
+        }
+    }
+
+    /// The Settings tab: its two pages, and buttons to switch between them.
+    fn settings(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        Frame::new()
+            .inner_margin(Margin {
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (name, languages) in [("Appearance", false), ("Languages", true)] {
+                        let fill = if self.languages == languages { p.select } else { p.panel };
+                        let button = ui.add(appearance::plain_button(&p, name).fill(fill));
+                        button.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, self.languages == languages, name));
+                        if button.clicked() {
+                            self.languages = languages;
+                        }
+                    }
+                });
+            });
+        if self.languages {
+            let folder = self.root.file_name().unwrap_or_default().to_string_lossy();
+            if let Some((kind, answer)) = languages::show(ui, &p, &self.servers, &folder, self.radii().control) {
+                let saved = self.servers.answer(kind, answer, ui.ctx());
+                self.languages_saved(saved);
+                ui.ctx().request_repaint();
+            }
+        } else if let Some(page) = &mut self.page {
+            page.show(ui, &mut self.look, &p, self.store.dir());
+        }
     }
 
     fn editor(&mut self, ui: &mut Ui) {
@@ -1977,8 +2121,8 @@ impl App {
         self.tab_bar(ui);
 
         let Some(active) = self.active else {
-            if let Some(page) = &mut self.page {
-                page.show(ui, &mut self.look, &p, self.store.dir());
+            if self.page.is_some() {
+                self.settings(ui);
                 return;
             }
             ui.centered_and_justified(|ui| {
@@ -2070,6 +2214,18 @@ impl App {
         }
         ui.painter().hline(crumbs.x_range(), crumbs.bottom(), Stroke::new(1.0, p.line_soft));
 
+        let kind = setup::Kind::of(tab.lang);
+        let notice = kind.zip(tab.path()).and_then(|(kind, path)| Some((kind, self.servers.bar(kind, path)?)));
+        let mut saved = Ok(());
+        if let Some((kind, notice)) = notice {
+            let folder = root.file_name().unwrap_or_default().to_string_lossy();
+            if let Some(answer) = problems::bar(ui, &p, &notice, &folder) {
+                saved = self.servers.answer(kind, answer, ui.ctx());
+                tab.focus = main;
+                ui.ctx().request_repaint();
+            }
+        }
+
         if self.find.open && main {
             self.find.bar(ui, tab, &p, small);
             if let Some(error) = self.find.error.take() {
@@ -2087,6 +2243,7 @@ impl App {
         if outcome.definition {
             self.ask(false, ui.ctx());
         }
+        self.languages_saved(saved);
     }
 
     fn tab_bar(&mut self, ui: &mut Ui) {
@@ -2123,7 +2280,7 @@ impl App {
             let button = icons::icon_button(&mut ui, &p, r.small, 26.0, Icon::Split, "Split the editor", tone);
             egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_END).show(|ui| self.layout_menu(ui));
         }
-        let page = self.page.as_ref().map(|_| "Appearance");
+        let page = self.page.as_ref().map(|_| "Settings");
         let names: Vec<_> = self
             .tabs
             .iter()
@@ -2153,11 +2310,11 @@ impl App {
         let top = bar.top() + inset;
         let mut close = None;
         let mut pick = None;
-        // The last one without a file is the Appearance page.
+        // The last one without a file is the Settings tab.
         let tabs = self.tabs.iter().map(Some).chain(page.map(|_| None));
         for (i, ((tab, g), w)) in tabs.zip(names).zip(widths).enumerate() {
             let active = current == Some(i);
-            let name = tab.map_or("Appearance", |t| t.name.as_str());
+            let name = tab.map_or("Settings", |t| t.name.as_str());
             let modified = tab.is_some_and(|t| t.buffer.is_modified());
             let missing = tab.is_some_and(|t| t.buffer.is_missing());
             let path = tab.and_then(|t| t.buffer.path()).map(Path::to_path_buf).unwrap_or_default();
@@ -2259,7 +2416,7 @@ impl App {
                 }
                 self.show_tab(i);
             }
-            Some(_) => self.open_page(),
+            Some(_) => self.open_page(self.languages),
             None => {}
         }
         match close {

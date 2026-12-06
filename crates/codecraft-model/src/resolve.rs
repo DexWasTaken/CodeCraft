@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use codecraft_syntax::{NONE, Name, Role, bits};
+use codecraft_syntax::{Lang, NONE, Name, Role, bits, style};
 
 use crate::{Family, File, Model};
 
@@ -82,6 +82,8 @@ impl Model {
             Role::Key if name.on == NONE => Look::Any,
             Role::Key => self.argument(c, file, f.word(entry), name.on),
             Role::Attr | Role::Path => self.part(c, file, f, entry, name, bits),
+            // Those go by name only; see `styles`.
+            Role::StyleDef | Role::StyleUse => Look::Nothing,
         }
     }
 
@@ -246,6 +248,11 @@ impl Model {
         let f = self.file(module.file)?;
         let js = f.family() == Family::Js;
         let whole = module.name == NONE;
+        // `styles.box`, with `styles` from a CSS file.
+        if f.lang == Lang::Css && word != "default" {
+            let found = self.defined(f, module.file, word, style::CLASS);
+            return (!found.is_empty()).then_some(Look::Is(found));
+        }
         if let Some((_, entry)) = f.facts.exports.iter().find(|e| whole && e.0 == word) {
             return Some(self.look(c, module.file, *entry, bits));
         }

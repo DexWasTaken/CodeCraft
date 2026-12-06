@@ -6,6 +6,7 @@ mod config;
 mod modules;
 mod resolve;
 mod store;
+mod styles;
 
 pub use config::Config;
 pub use store::{load, save};
@@ -29,7 +30,7 @@ pub struct File {
     order: Vec<u32>,
 }
 
-/// Languages that can refer to each other's names.
+/// Languages that can refer to each other's names. HTML, CSS and JSON go with JavaScript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
     Js,
@@ -59,7 +60,10 @@ impl File {
 
     /// Whether files in this language are indexed.
     pub fn is_code(lang: Lang) -> bool {
-        matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Python | Lang::Rust)
+        matches!(
+            lang,
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Python | Lang::Rust | Lang::Html | Lang::Css | Lang::Json
+        )
     }
 
     fn family(&self) -> Family {
@@ -273,6 +277,9 @@ impl Model {
 
     /// Where the name at a line and column (from 0) is defined.
     pub fn definition(&self, path: &str, line: usize, col: usize) -> Definition {
+        if let Some(found) = self.style_definition(path, line, col) {
+            return found;
+        }
         let mut out = Definition::default();
         let Some((&index, file)) = self.by_path.get(path).zip(self.get(path)) else {
             return out;
@@ -306,6 +313,9 @@ impl Model {
 
     /// Where the thing named at a line and column (from 0) is used, without its definition.
     pub fn usages(&self, path: &str, line: usize, col: usize) -> Usages {
+        if let Some(found) = self.style_usages(path, line, col) {
+            return found;
+        }
         let mut out = Usages::default();
         let Some((&index, file)) = self.by_path.get(path).zip(self.get(path)) else {
             return out;
@@ -350,7 +360,7 @@ impl Model {
             entries.dedup();
             for entry in entries {
                 let own = Target { file: i, name: entry };
-                if targets.contains(&own) {
+                if targets.contains(&own) || other.name(entry).is_some_and(|n| n.role.is_style()) {
                     continue;
                 }
                 let possible = match self.look_at(own) {

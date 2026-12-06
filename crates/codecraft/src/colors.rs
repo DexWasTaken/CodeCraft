@@ -38,7 +38,7 @@ pub fn in_runs(lang: Lang, line: &str, runs: &[(Range<usize>, Kind)]) -> Vec<Swa
     if lang == Lang::Plain || !(line.contains('#') || line.contains("rgb")) {
         return Vec::new();
     }
-    let markup = matches!(lang, Lang::Css | Lang::Html);
+    let markup = matches!(lang, Lang::Css | Lang::Scss | Lang::Less | Lang::Html | Lang::Xml);
     // (bytes, strict): strings on their own, other code merged so `rgb(1, 2, 3)` stays whole.
     let mut spans: Vec<(Range<usize>, bool)> = Vec::new();
     for (range, kind) in runs {

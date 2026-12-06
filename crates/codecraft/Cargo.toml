@@ -12,6 +12,7 @@ name = "codecraft"
 path = "src/main.rs"
 
 [dependencies]
+codecraft-lsp.workspace = true
 codecraft-model.workspace = true
 codecraft-syntax.workspace = true
 codecraft-text.workspace = true
@@ -24,6 +25,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 notify = "8"
 rfd = "0.17"
 regex = "1"
+serde_json = "1"
 
 [lints]
 workspace = true

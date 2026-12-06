@@ -475,7 +475,15 @@ impl Results {
                 let quiet = if i == list.picked { p.text } else { p.muted };
                 let label = match h.and_then(|h| group.hits.get(h)) {
                     Some(hit) => hit_row(ui, p, rect, hit, quiet),
-                    None => file_row(ui, p, rect, group, quiet),
+                    None => {
+                        let file = FileRow {
+                            path: &group.path,
+                            rel: &group.rel,
+                            count: group.hits.len(),
+                            closed: group.closed,
+                        };
+                        file.draw(ui, p, rect, quiet)
+                    }
                 };
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, i == list.picked, &label));
                 if resp.clicked() {
@@ -494,22 +502,33 @@ impl Results {
     }
 }
 
-fn file_row(ui: &Ui, p: &Palette, rect: egui::Rect, group: &Group, quiet: egui::Color32) -> String {
-    let y = rect.center().y;
-    let chev = if group.closed { Icon::ChevR } else { Icon::ChevD };
-    icons::paint(ui, chev, pos2(rect.left() + 16.0, y), 12.0, quiet);
-    icons::file_badge(ui, p, &group.path, pos2(rect.left() + 34.0, y));
-    let name = Path::new(&group.rel).file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let folder = group.rel.strip_suffix(&name).unwrap_or_default().trim_end_matches('/');
-    let mut job = egui::text::LayoutJob::default();
-    job.append(&name, 0.0, egui::TextFormat::simple(icons::semibold(13.0), p.text));
-    let small = egui::TextFormat::simple(icons::ui_font(12.0), quiet);
-    if !folder.is_empty() {
-        job.append(folder, 10.0, small.clone());
+/// A file above its results.
+pub struct FileRow<'a> {
+    pub path: &'a Path,
+    pub rel: &'a str,
+    pub count: usize,
+    pub closed: bool,
+}
+
+impl FileRow<'_> {
+    pub fn draw(&self, ui: &Ui, p: &Palette, rect: egui::Rect, quiet: egui::Color32) -> String {
+        let FileRow { path, rel, count, closed } = *self;
+        let y = rect.center().y;
+        let chev = if closed { Icon::ChevR } else { Icon::ChevD };
+        icons::paint(ui, chev, pos2(rect.left() + 16.0, y), 12.0, quiet);
+        icons::file_badge(ui, p, path, pos2(rect.left() + 34.0, y));
+        let name = Path::new(rel).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let folder = rel.strip_suffix(&name).unwrap_or_default().trim_end_matches('/');
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&name, 0.0, egui::TextFormat::simple(icons::semibold(13.0), p.text));
+        let small = egui::TextFormat::simple(icons::ui_font(12.0), quiet);
+        if !folder.is_empty() {
+            job.append(folder, 10.0, small.clone());
+        }
+        job.append(&count.to_string(), 10.0, small);
+        line(ui, rect, 50.0, 12.0, job);
+        format!("{rel}, {count} results")
     }
-    job.append(&group.hits.len().to_string(), 10.0, small);
-    line(ui, rect, 50.0, 12.0, job);
-    format!("{}, {} results", group.rel, group.hits.len())
 }
 
 fn hit_row(ui: &Ui, p: &Palette, rect: egui::Rect, hit: &Hit, quiet: egui::Color32) -> String {
@@ -538,7 +557,7 @@ fn hit_row(ui: &Ui, p: &Palette, rect: egui::Rect, hit: &Hit, quiet: egui::Color
 }
 
 /// Draw `job` on one line between `left` and `right` of the row's edges, cut short when it is longer.
-fn line(ui: &Ui, rect: egui::Rect, left: f32, right: f32, mut job: egui::text::LayoutJob) {
+pub fn line(ui: &Ui, rect: egui::Rect, left: f32, right: f32, mut job: egui::text::LayoutJob) {
     job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - left - right).max(0.0));
     let galley = ui.painter().layout_job(job);
     let at = pos2(rect.left() + left, rect.center().y - galley.size().y / 2.0);

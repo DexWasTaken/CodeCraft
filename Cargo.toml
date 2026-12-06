@@ -10,6 +10,7 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
+codecraft-lsp = { path = "crates/codecraft-lsp" }
 codecraft-model = { path = "crates/codecraft-model" }
 codecraft-syntax = { path = "crates/codecraft-syntax" }
 codecraft-text = { path = "crates/codecraft-text" }

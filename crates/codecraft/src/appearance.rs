@@ -258,21 +258,21 @@ fn corners(ui: &mut Ui, look: &mut Look, p: &Palette) {
     }
 }
 
-fn section(ui: &mut Ui, p: &Palette, title: &str, about: &str) {
+pub fn section(ui: &mut Ui, p: &Palette, title: &str, about: &str) {
     ui.add_space(24.0);
     ui.label(RichText::new(title).font(icons::semibold(15.0)).color(p.text));
     ui.label(RichText::new(about).color(p.muted));
     ui.add_space(10.0);
 }
 
-fn plain_button(p: &Palette, label: &str) -> egui::Button<'static> {
+pub fn plain_button(p: &Palette, label: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label).color(p.text))
         .fill(p.panel)
         .stroke(Stroke::new(1.0, p.line))
         .min_size(vec2(0.0, 28.0))
 }
 
-fn button(ui: &mut Ui, p: &Palette, label: &str) -> egui::Response {
+pub fn button(ui: &mut Ui, p: &Palette, label: &str) -> egui::Response {
     ui.add(plain_button(p, label))
 }
 

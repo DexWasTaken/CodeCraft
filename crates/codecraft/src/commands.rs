@@ -21,6 +21,9 @@ pub enum Command {
     FindInFiles,
     Definition,
     Usages,
+    NextProblem,
+    PreviousProblem,
+    RestartServers,
     Back,
     Forward,
     Split,
@@ -35,6 +38,7 @@ pub enum Command {
     Git,
     History,
     Appearance,
+    Languages,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -95,11 +99,15 @@ pub const ALL: &[Entry] = &[
     entry(Command::Split, "Split the editor, or go back to one view", &[(CTRL, Key::Backslash)]),
     entry(Command::OpenFolder, "Open folder…", &[(CTRL_SHIFT, Key::O)]),
     entry(Command::Appearance, "Appearance: themes, text colours and corners", &[]),
+    entry(Command::Languages, "Languages: install or remove error checking", &[]),
     entry(Command::FindAnything, "Find anything", &[(CTRL, Key::K)]),
     entry(Command::Back, "Go back", &[(CTRL_ALT, Key::ArrowLeft)]),
     entry(Command::Forward, "Go forward", &[(CTRL_ALT, Key::ArrowRight)]),
     entry(Command::FindNext, "Next match in file", &[(NONE, Key::F3)]),
     entry(Command::FindPrevious, "Previous match in file", &[(SHIFT, Key::F3)]),
+    entry(Command::NextProblem, "Next problem in file", &[(NONE, Key::F2)]),
+    entry(Command::PreviousProblem, "Previous problem in file", &[(SHIFT, Key::F2)]),
+    entry(Command::RestartServers, "Restart language support, and ask again what to install", &[]),
     entry(Command::History, "Local history", &[]),
     entry(Command::SwitchSide, "Switch to the next view", &[(NONE, Key::F6)]),
     entry(Command::CloseTab, "Close tab", &[(CTRL, Key::F4)]),
@@ -143,7 +151,7 @@ pub const ALL: &[Entry] = &[
 ];
 
 /// How many of `ALL` to suggest.
-pub const SUGGESTED: usize = 10;
+pub const SUGGESTED: usize = 11;
 
 impl Entry {
     /// Its keys as text, or nothing when it has none.

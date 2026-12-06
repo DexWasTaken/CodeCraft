@@ -15,6 +15,10 @@ pub enum Lang {
     Markdown,
     Html,
     Css,
+    /// These three have colours by line only.
+    Scss,
+    Less,
+    Xml,
     Plain,
 }
 
@@ -30,8 +34,11 @@ impl Lang {
             "toml" | "lock" => Lang::Toml,
             "json" | "jsonc" => Lang::Json,
             "md" | "markdown" => Lang::Markdown,
-            "html" | "htm" | "svg" | "xml" => Lang::Html,
-            "css" | "scss" | "less" => Lang::Css,
+            "html" | "htm" => Lang::Html,
+            "svg" | "xml" => Lang::Xml,
+            "css" => Lang::Css,
+            "scss" => Lang::Scss,
+            "less" => Lang::Less,
             _ => Lang::Plain,
         }
     }
@@ -48,14 +55,26 @@ impl Lang {
             Lang::Markdown => "Markdown",
             Lang::Html => "HTML",
             Lang::Css => "CSS",
+            Lang::Scss => "SCSS",
+            Lang::Less => "Less",
+            Lang::Xml => "XML",
             Lang::Plain => "Plain text",
         }
     }
 
     pub fn line_comment(self) -> Option<&'static str> {
         match self {
-            Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::Json => Some("//"),
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::Json | Lang::Scss | Lang::Less => Some("//"),
             Lang::Python | Lang::Toml => Some("#"),
+            _ => None,
+        }
+    }
+
+    /// What goes around a comment, for languages without line comments.
+    pub fn block_comment(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Lang::Css => Some(("/*", "*/")),
+            Lang::Html | Lang::Xml | Lang::Markdown => Some(("<!--", "-->")),
             _ => None,
         }
     }
@@ -255,8 +274,8 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
     }
 
     let comment = lang.line_comment();
-    let block = matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::Json | Lang::Css);
-    let css = lang == Lang::Css;
+    let css = matches!(lang, Lang::Css | Lang::Scss | Lang::Less);
+    let block = css || matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::Json);
     let mut prev_word: &str = "";
     while i < b.len() {
         let rest = &text[i..];
@@ -280,7 +299,7 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
                 }
             }
         }
-        if lang == Lang::Html && rest.starts_with("<!--") {
+        if matches!(lang, Lang::Html | Lang::Xml) && rest.starts_with("<!--") {
             let end = rest.find("-->").map_or(b.len(), |e| i + e + 3);
             push(i..end, Kind::Comment);
             i = end;
@@ -357,7 +376,7 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
                 } else {
                     Kind::Text
                 }
-            } else if lang == Lang::Html {
+            } else if matches!(lang, Lang::Html | Lang::Xml) {
                 if prev_word == "<" || prev_word == "</" { Kind::Keyword } else { Kind::Text }
             } else if lang.keywords().contains(&word) {
                 Kind::Keyword

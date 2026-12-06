@@ -14,6 +14,8 @@ pub struct Options<'a> {
     pub colon_opens_block: bool,
     /// The line-comment token (`//`, `#`), if the language has one.
     pub line_comment: Option<&'a str>,
+    /// What goes around a comment otherwise (`/*` and `*/`).
+    pub block_comment: Option<(&'a str, &'a str)>,
 }
 
 impl Default for Options<'_> {
@@ -22,6 +24,7 @@ impl Default for Options<'_> {
             indent: "    ",
             colon_opens_block: false,
             line_comment: None,
+            block_comment: None,
         }
     }
 }
@@ -244,14 +247,20 @@ pub fn outdent(b: &mut Buffer, sel: &mut Selection, o: &Options) -> Result {
 /// Ctrl+/: comment or uncomment the selected lines (the caret's line when nothing is selected).
 /// With no selection the caret then moves down a line, ready for the next.
 pub fn toggle_comment(b: &mut Buffer, sel: &mut Selection, o: &Options) -> Result {
-    let Some(token) = o.line_comment else { return Ok(()) };
+    let (token, close) = match (o.line_comment, o.block_comment) {
+        (Some(token), _) => (token, ""),
+        (None, Some(around)) => around,
+        (None, None) => return Ok(()),
+    };
+    // A comment inside the line would end the one around it, so its end is written with a space.
+    let hidden = close.char_indices().next_back().map_or(String::new(), |(i, c)| format!("{} {c}", &close[..i]));
     let (first, last) = selected_lines(b, *sel);
     let lines: Vec<String> = (first..=last).map(|l| b.line(l).unwrap_or_default()).collect();
     let filled: Vec<&String> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
     if filled.is_empty() {
         return Ok(());
     }
-    let commented = filled.iter().all(|l| l.trim_start().starts_with(token));
+    let commented = filled.iter().all(|l| l.trim_start().starts_with(token) && l.trim_end().ends_with(close));
     let min_indent = filled.iter().map(|l| l.chars().take_while(|c| c.is_whitespace()).count()).min().unwrap_or(0);
     let was_empty = sel.is_empty();
     let (caret_line, caret_col) = line_col(b, sel.head);
@@ -264,11 +273,19 @@ pub fn toggle_comment(b: &mut Buffer, sel: &mut Selection, o: &Options) -> Resul
             let rest = &line[indent.len()..];
             let rest = rest.strip_prefix(token).unwrap_or(rest);
             let rest = rest.strip_prefix(' ').unwrap_or(rest);
-            format!("{indent}{rest}")
+            if close.is_empty() {
+                return format!("{indent}{rest}");
+            }
+            let rest = rest.trim_end();
+            let rest = rest.strip_suffix(close).unwrap_or(rest);
+            format!("{indent}{}", rest.strip_suffix(' ').unwrap_or(rest).replace(&hidden, close))
         } else {
             let head: String = line.chars().take(min_indent).collect();
             let rest: String = line.chars().skip(min_indent).collect();
-            format!("{head}{token} {rest}")
+            if close.is_empty() {
+                return format!("{head}{token} {rest}");
+            }
+            format!("{head}{token} {} {close}", rest.replace(close, &hidden))
         }
     })?;
     if was_empty {
@@ -444,6 +461,20 @@ mod tests {
         assert_eq!(b.text(), "  a\n    b\nc");
         let (t, at) = run("x\ny", 0, |b, s| toggle_comment(b, s, &o).unwrap());
         assert_eq!((t.as_str(), at), ("// x\ny", 5), "caret moves to the next line");
+    }
+
+    #[test]
+    fn block_comments_toggle() {
+        let o = Options {
+            block_comment: Some(("/*", "*/")),
+            ..Options::default()
+        };
+        let mut b = Buffer::from_text("a {\n  b /* x */\n}");
+        let mut s = Selection::new(0, 10);
+        toggle_comment(&mut b, &mut s, &o).unwrap();
+        assert_eq!(b.text(), "/* a { */\n/*   b /* x * / */\n}");
+        toggle_comment(&mut b, &mut s, &o).unwrap();
+        assert_eq!(b.text(), "a {\n  b /* x */\n}");
     }
 
     #[test]

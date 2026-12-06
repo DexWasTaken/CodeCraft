@@ -1,0 +1,556 @@
+//! Talks to a language server: a program that is told what is in the open files and says what is wrong
+//! with them. One thread writes to it and one reads from it, so nothing here makes the caller wait.
+
+mod text;
+mod uri;
+
+pub use uri::{from_uri, to_uri};
+
+use std::collections::{BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
+
+use codecraft_text::Rope;
+use serde_json::{Value, json};
+
+/// Larger messages than this can only be a mistake.
+const MAX_MESSAGE: usize = 256 * 1024 * 1024;
+/// How long a server gets to stop by itself.
+const STOP_TIME: Duration = Duration::from_secs(3);
+/// How much of what a server writes to its error output is kept, to say why it stopped.
+const MAX_ERROR: usize = 4000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+    /// Too small to list, such as code that isn't used.
+    Hint,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    /// Lines, and columns in UTF-16 units, both from 0.
+    pub start: (u32, u32),
+    pub end: (u32, u32),
+    pub severity: Severity,
+    pub message: String,
+    /// Who found it and what they call it, such as `ts 2304`.
+    pub source: String,
+    /// The code there isn't used.
+    pub unused: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Ready,
+    /// Everything wrong with a file, in place of what was known before.
+    Problems(PathBuf, Vec<Problem>),
+    /// What the server is busy with.
+    Busy(Option<String>),
+    /// Something the user should know.
+    Message(String),
+    /// It is gone without being asked to, and why.
+    Stopped(String),
+}
+
+type Events = Arc<dyn Fn(Event) + Send + Sync>;
+
+pub struct Setup {
+    pub command: Command,
+    pub root: PathBuf,
+    /// For the first message.
+    pub options: Value,
+    /// What the server gets when it asks for its settings.
+    pub settings: Value,
+}
+
+enum Out {
+    /// Goes out at once.
+    Message(Value),
+    /// The server is ready for everything else. Says whether it takes only whole texts.
+    Ready(bool),
+    Open(PathBuf, &'static str, u64, Rope),
+    Change(PathBuf, u64, Rope),
+    Save(PathBuf),
+    Close(PathBuf),
+    Files(BTreeSet<PathBuf>),
+    Stop,
+}
+
+/// A running server. It is asked to stop when this is dropped.
+pub struct Client {
+    out: mpsc::Sender<Out>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        self.send(Out::Stop);
+    }
+}
+
+impl Client {
+    pub fn start(mut setup: Setup, events: impl Fn(Event) + Send + Sync + 'static) -> std::io::Result<Client> {
+        let command = setup.command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let missing = || std::io::Error::other("no connection to the server");
+        let stdin = child.stdin.take().ok_or_else(missing)?;
+        let stdout = child.stdout.take().ok_or_else(missing)?;
+        let stderr = child.stderr.take().ok_or_else(missing)?;
+        let child = Arc::new(Mutex::new(child));
+        let (out, queue) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let errors = Arc::new(Mutex::new(String::new()));
+
+        let uri = to_uri(&setup.root);
+        let name = setup.root.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let folders = json!([{ "uri": uri, "name": name }]);
+        let first = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                // It stops by itself when the app is gone.
+                "processId": std::process::id(),
+                "clientInfo": { "name": "CodeCraft" },
+                "rootUri": uri,
+                "workspaceFolders": folders,
+                "initializationOptions": setup.options,
+                "capabilities": {
+                    "general": { "positionEncodings": ["utf-16"] },
+                    "workspace": {
+                        "configuration": true,
+                        "workspaceFolders": true,
+                        "didChangeConfiguration": { "dynamicRegistration": true },
+                        "didChangeWatchedFiles": { "dynamicRegistration": true }
+                    },
+                    "textDocument": {
+                        "synchronization": { "didSave": true },
+                        "publishDiagnostics": { "relatedInformation": true, "versionSupport": true, "tagSupport": { "valueSet": [1, 2] } }
+                    },
+                    "window": { "workDoneProgress": true }
+                }
+            }
+        });
+        let _ = out.send(Out::Message(first));
+        let killer = child.clone();
+        std::thread::spawn(move || {
+            Writer::new(stdin).run(&queue);
+            stop(&killer);
+        });
+        let kept = errors.clone();
+        std::thread::spawn(move || keep_errors(stderr, &kept));
+        let reader = Reader {
+            out: out.clone(),
+            events: Arc::new(events),
+            settings: setup.settings,
+            folders,
+            progress: Vec::new(),
+        };
+        let stopped = stopping.clone();
+        std::thread::spawn(move || {
+            let events = reader.events.clone();
+            let why = reader.run(BufReader::new(stdout));
+            stop(&child);
+            if !stopped.load(Ordering::Relaxed) {
+                let errors = errors.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let last = errors.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default();
+                events(Event::Stopped(why.unwrap_or_else(|| last.trim().chars().take(300).collect())));
+            }
+        });
+        Ok(Client { out, stopping })
+    }
+
+    fn send(&self, out: Out) {
+        // The other end is only gone once the server is.
+        let _ = self.out.send(out);
+    }
+
+    /// `language` is the server's name for it. `revision` goes up with every change.
+    pub fn open(&self, path: &Path, language: &'static str, revision: u64, text: Rope) {
+        self.send(Out::Open(path.to_path_buf(), language, revision, text));
+    }
+
+    pub fn change(&self, path: &Path, revision: u64, text: Rope) {
+        self.send(Out::Change(path.to_path_buf(), revision, text));
+    }
+
+    pub fn saved(&self, path: &Path) {
+        self.send(Out::Save(path.to_path_buf()));
+    }
+
+    pub fn close(&self, path: &Path) {
+        self.send(Out::Close(path.to_path_buf()));
+    }
+
+    /// Files that were made, written or deleted.
+    pub fn files_changed(&self, paths: &BTreeSet<PathBuf>) {
+        if !paths.is_empty() {
+            self.send(Out::Files(paths.clone()));
+        }
+    }
+}
+
+/// Give the server a moment to stop, then make it.
+fn stop(child: &Mutex<Child>) {
+    let gone = || child.lock().unwrap_or_else(PoisonError::into_inner).try_wait().is_ok_and(|s| s.is_some());
+    for _ in 0..STOP_TIME.as_millis() / 50 {
+        if gone() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Read the error output, which would block the server when it is full, and keep the end of it.
+fn keep_errors(mut from: impl Read, kept: &Mutex<String>) {
+    let mut buffer = [0; 4096];
+    while let Ok(len @ 1..) = from.read(&mut buffer) {
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.push_str(&String::from_utf8_lossy(&buffer[..len]));
+        let extra = kept.len().saturating_sub(MAX_ERROR);
+        let extra = (extra..=kept.len()).find(|i| kept.is_char_boundary(*i)).unwrap_or(0);
+        kept.drain(..extra);
+    }
+}
+
+struct Writer<W> {
+    to: W,
+    /// What the server was told is in each open file.
+    open: HashMap<PathBuf, String>,
+    whole: bool,
+}
+
+impl Writer<ChildStdin> {
+    fn new(to: ChildStdin) -> Writer<ChildStdin> {
+        Writer {
+            to,
+            open: HashMap::new(),
+            whole: false,
+        }
+    }
+}
+
+impl<W: Write> Writer<W> {
+    fn run(mut self, queue: &mpsc::Receiver<Out>) {
+        let mut waiting = Some(Vec::new());
+        while let Ok(out) = queue.recv() {
+            let sent = match (out, &mut waiting) {
+                (Out::Message(message), _) => self.write(&message),
+                (Out::Stop, _) => {
+                    let _ = self.write(&json!({ "jsonrpc": "2.0", "id": "stop", "method": "shutdown" }));
+                    let _ = self.write(&json!({ "jsonrpc": "2.0", "method": "exit" }));
+                    return;
+                }
+                (Out::Ready(whole), _) => {
+                    self.whole = whole;
+                    waiting.take().unwrap_or_default().into_iter().try_for_each(|out| self.tell(out))
+                }
+                (out, Some(waiting)) => {
+                    waiting.push(out);
+                    Ok(())
+                }
+                (out, None) => self.tell(out),
+            };
+            if sent.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn write(&mut self, message: &Value) -> std::io::Result<()> {
+        let text = message.to_string();
+        write!(self.to, "Content-Length: {}\r\n\r\n{text}", text.len())?;
+        self.to.flush()
+    }
+
+    fn notify(&mut self, method: &str, params: Value) -> std::io::Result<()> {
+        self.write(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+    }
+
+    fn tell(&mut self, out: Out) -> std::io::Result<()> {
+        match out {
+            Out::Open(path, language, version, text) => {
+                let text = text.to_string();
+                let document = json!({ "uri": to_uri(&path), "languageId": language, "version": version, "text": text });
+                self.open.insert(path, text);
+                self.notify("textDocument/didOpen", json!({ "textDocument": document }))
+            }
+            Out::Change(path, version, text) => {
+                let Some(old) = self.open.get_mut(&path) else { return Ok(()) };
+                let text = text.to_string();
+                let change = if self.whole { json!({ "text": text }) } else { text::change(old, &text) };
+                *old = text;
+                let document = json!({ "uri": to_uri(&path), "version": version });
+                self.notify("textDocument/didChange", json!({ "textDocument": document, "contentChanges": [change] }))
+            }
+            Out::Save(path) => self.notify("textDocument/didSave", json!({ "textDocument": { "uri": to_uri(&path) } })),
+            Out::Close(path) => {
+                self.open.remove(&path);
+                self.notify("textDocument/didClose", json!({ "textDocument": { "uri": to_uri(&path) } }))
+            }
+            Out::Files(paths) => {
+                // A file that is there may be new or not, so it is reported as both.
+                let kinds = |path: &PathBuf| if path.exists() { vec![1, 2] } else { vec![3] };
+                let change = |path: &PathBuf| {
+                    let uri = to_uri(path);
+                    kinds(path).into_iter().map(move |kind| json!({ "uri": uri, "type": kind }))
+                };
+                let changes: Vec<Value> = paths.iter().flat_map(change).collect();
+                self.notify("workspace/didChangeWatchedFiles", json!({ "changes": changes }))
+            }
+            Out::Message(_) | Out::Ready(_) | Out::Stop => Ok(()),
+        }
+    }
+}
+
+struct Reader {
+    out: mpsc::Sender<Out>,
+    events: Events,
+    settings: Value,
+    folders: Value,
+    /// What the server is busy with: its id for it, a title and a detail.
+    progress: Vec<(Value, String, String)>,
+}
+
+impl Reader {
+    /// Returns why, when the server can't be used.
+    fn run(mut self, mut from: impl BufRead) -> Option<String> {
+        while let Some(message) = read(&mut from) {
+            let id = message.get("id").cloned();
+            let params = &message["params"];
+            match (message["method"].as_str(), id) {
+                (Some(method), Some(id)) => {
+                    let answer = match self.answer(method, params) {
+                        Some(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not supported" } }),
+                    };
+                    let _ = self.out.send(Out::Message(answer));
+                }
+                (Some(method), None) => self.hear(method, params),
+                (None, Some(id)) if id == 0 => {
+                    if let Some(error) = message.get("error") {
+                        return Some(text_of(&error["message"]));
+                    }
+                    self.ready(&message["result"]["capabilities"]);
+                }
+                (None, _) => {}
+            }
+        }
+        None
+    }
+
+    fn ready(&self, capabilities: &Value) {
+        let notify = |method: &str, params: Value| {
+            let _ = self.out.send(Out::Message(json!({ "jsonrpc": "2.0", "method": method, "params": params })));
+        };
+        notify("initialized", json!({}));
+        notify("workspace/didChangeConfiguration", json!({ "settings": self.settings }));
+        let sync = &capabilities["textDocumentSync"];
+        let kind = sync.as_u64().or_else(|| sync["change"].as_u64());
+        let _ = self.out.send(Out::Ready(kind == Some(1)));
+        (self.events)(Event::Ready);
+    }
+
+    /// Answer a request. `None` when it isn't a known one.
+    fn answer(&self, method: &str, params: &Value) -> Option<Value> {
+        match method {
+            "workspace/configuration" => {
+                let items = params["items"].as_array().into_iter().flatten();
+                Some(items.map(|i| setting(&self.settings, i["section"].as_str().unwrap_or_default())).collect())
+            }
+            "workspace/workspaceFolders" => Some(self.folders.clone()),
+            "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => Some(Value::Null),
+            "workspace/applyEdit" => Some(json!({ "applied": false })),
+            _ => None,
+        }
+    }
+
+    fn hear(&mut self, method: &str, params: &Value) {
+        match method {
+            "textDocument/publishDiagnostics" => {
+                if let Some(path) = params["uri"].as_str().and_then(from_uri) {
+                    let list = params["diagnostics"].as_array().into_iter().flatten();
+                    (self.events)(Event::Problems(path, list.filter_map(problem).collect()));
+                }
+            }
+            "window/showMessage" if params["type"] == 1 => (self.events)(Event::Message(text_of(&params["message"]))),
+            "$/progress" => {
+                let (token, value) = (&params["token"], &params["value"]);
+                let known = self.progress.iter().position(|p| p.0 == *token);
+                let detail = text_of(&value["message"]);
+                match (value["kind"].as_str(), known) {
+                    (Some("begin"), None) => self.progress.push((token.clone(), text_of(&value["title"]), detail)),
+                    (Some("report"), Some(i)) => self.progress[i].2 = detail,
+                    (Some("end"), Some(i)) => {
+                        self.progress.remove(i);
+                    }
+                    _ => return,
+                }
+                let text = self.progress.last().map(|(_, title, detail)| format!("{title} {detail}").trim().to_owned());
+                (self.events)(Event::Busy(text));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn text_of(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_owned()
+}
+
+/// `a.b` in the settings, or all of them for an empty name.
+fn setting(settings: &Value, section: &str) -> Value {
+    let mut parts = section.split('.').filter(|p| !p.is_empty());
+    parts.try_fold(settings, |at, part| at.get(part)).cloned().unwrap_or(Value::Null)
+}
+
+/// The next message, or `None` at the end or when it makes no sense.
+fn read(from: &mut impl BufRead) -> Option<Value> {
+    let mut len = None;
+    loop {
+        let mut line = String::new();
+        if from.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        match line.trim_end() {
+            "" if len.is_some() => break,
+            line => {
+                // Anything else is another header, or a stray line of output.
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    len = value.trim().parse::<usize>().ok().filter(|l| *l <= MAX_MESSAGE);
+                }
+            }
+        }
+    }
+    let mut body = vec![0; len?];
+    from.read_exact(&mut body).ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+fn problem(value: &Value) -> Option<Problem> {
+    let place = |at: &Value| Some((at["line"].as_u64()? as u32, at["character"].as_u64()? as u32));
+    let code = match &value["code"] {
+        Value::String(code) => code.clone(),
+        Value::Number(code) => code.to_string(),
+        _ => String::new(),
+    };
+    Some(Problem {
+        start: place(&value["range"]["start"])?,
+        end: place(&value["range"]["end"])?,
+        severity: match value["severity"].as_u64() {
+            Some(2) => Severity::Warning,
+            Some(3) => Severity::Info,
+            Some(4) => Severity::Hint,
+            _ => Severity::Error,
+        },
+        message: text_of(&value["message"]).trim().to_owned(),
+        source: format!("{} {code}", text_of(&value["source"])).trim().to_owned(),
+        unused: value["tags"].as_array().is_some_and(|t| t.contains(&json!(1))),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn framed(messages: &[Value]) -> Vec<u8> {
+        let frame = |m: &Value| format!("Content-Length: {}\r\nX: y\r\n\r\n{m}", m.to_string().len());
+        messages.iter().map(frame).collect::<String>().into_bytes()
+    }
+
+    /// What a reader does with some messages: what it answers, and the events.
+    fn hear(messages: &[Value]) -> (Vec<Value>, Vec<Event>, Option<String>) {
+        let (out, answers) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let reader = Reader {
+            out,
+            events: Arc::new(move |e| {
+                let _ = tx.send(e);
+            }),
+            settings: json!({ "a": { "b": 1 } }),
+            folders: json!([]),
+            progress: Vec::new(),
+        };
+        let why = reader.run(framed(messages).as_slice());
+        let answers = answers.iter().filter_map(|o| if let Out::Message(m) = o { Some(m) } else { None });
+        (answers.collect(), events.iter().collect(), why)
+    }
+
+    #[test]
+    fn reads_problems_and_answers_questions() {
+        let range = json!({ "start": { "line": 1, "character": 2 }, "end": { "line": 1, "character": 5 } });
+        let (answers, events, why) = hear(&[
+            json!({ "id": 7, "method": "workspace/configuration", "params": { "items": [{ "section": "a.b" }, { "section": "x" }] } }),
+            json!({ "id": "q", "method": "odd/request" }),
+            json!({ "method": "textDocument/publishDiagnostics", "params": { "uri": "file:///C:/a%20b.ts", "diagnostics": [
+                { "range": range, "severity": 2, "code": 6133, "source": "ts", "message": "Not used.", "tags": [1] },
+                { "message": "no place" }
+            ] } }),
+        ]);
+        assert_eq!(answers[0]["result"], json!([1, null]));
+        assert_eq!((&answers[1]["id"], &answers[1]["error"]["code"]), (&json!("q"), &json!(-32601)));
+        let Event::Problems(path, list) = &events[0] else {
+            unreachable!("{events:?}")
+        };
+        assert!(path.ends_with("a b.ts"));
+        assert_eq!(
+            (list.len(), list[0].start, list[0].end, list[0].severity),
+            (1, (1, 2), (1, 5), Severity::Warning)
+        );
+        assert_eq!((list[0].source.as_str(), list[0].unused), ("ts 6133", true));
+        assert_eq!(why, None);
+    }
+
+    #[test]
+    fn says_what_the_server_is_busy_with() {
+        let progress = |value: Value| json!({ "method": "$/progress", "params": { "token": "t", "value": value } });
+        let (_, events, _) = hear(&[
+            progress(json!({ "kind": "begin", "title": "Indexing" })),
+            progress(json!({ "kind": "report", "message": "3/9" })),
+            progress(json!({ "kind": "end" })),
+        ]);
+        let busy = |text: &str| Event::Busy(Some(text.into()));
+        assert_eq!(events, [busy("Indexing"), busy("Indexing 3/9"), Event::Busy(None)]);
+    }
+
+    #[test]
+    fn a_server_that_cannot_start_says_why() {
+        assert_eq!(hear(&[json!({ "id": 0, "error": { "code": 1, "message": "no" } })]).2, Some("no".into()));
+    }
+
+    #[test]
+    fn files_wait_until_the_server_is_ready() {
+        let (tx, rx) = mpsc::channel();
+        let path = PathBuf::from(if cfg!(windows) { r"C:\a.py" } else { "/a.py" });
+        tx.send(Out::Open(path.clone(), "python", 0, Rope::from_str("a\n"))).unwrap();
+        tx.send(Out::Message(json!({ "method": "initialized" }))).unwrap();
+        tx.send(Out::Ready(false)).unwrap();
+        tx.send(Out::Change(path, 1, Rope::from_str("a\nb"))).unwrap();
+        tx.send(Out::Stop).unwrap();
+        let mut sent = Vec::new();
+        let writer = Writer {
+            to: &mut sent,
+            open: HashMap::new(),
+            whole: false,
+        };
+        writer.run(&rx);
+        let mut from = sent.as_slice();
+        let messages: Vec<Value> = std::iter::from_fn(|| read(&mut from)).collect();
+        let methods: Vec<&str> = messages.iter().filter_map(|m| m["method"].as_str()).collect();
+        assert_eq!(methods, ["initialized", "textDocument/didOpen", "textDocument/didChange", "shutdown", "exit"]);
+        assert_eq!(messages[2]["params"]["contentChanges"][0]["text"], "b");
+    }
+}

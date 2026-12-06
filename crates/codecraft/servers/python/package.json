@@ -1,0 +1,7 @@
+{
+  "name": "codecraft-python-server",
+  "private": true,
+  "dependencies": {
+    "basedpyright": "1.40.2"
+  }
+}

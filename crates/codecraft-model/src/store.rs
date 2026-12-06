@@ -7,9 +7,9 @@ use codecraft_syntax::{Facts, Import, Name, Role, Symbol, SymbolKind};
 use crate::File;
 
 /// Goes up whenever the format or what is collected changes.
-const VERSION: &[u8] = b"CodeCraft index 1\n";
+const VERSION: &[u8] = b"CodeCraft index 2\n";
 
-const KINDS: [SymbolKind; 10] = [
+const KINDS: [SymbolKind; 13] = [
     SymbolKind::Class,
     SymbolKind::Struct,
     SymbolKind::Impl,
@@ -20,6 +20,9 @@ const KINDS: [SymbolKind; 10] = [
     SymbolKind::Function,
     SymbolKind::Method,
     SymbolKind::Variable,
+    SymbolKind::Element,
+    SymbolKind::Rule,
+    SymbolKind::Key,
 ];
 
 /// Write the index of the project in the folder `root`, through a second file so a crash never leaves
