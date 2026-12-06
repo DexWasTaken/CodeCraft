@@ -12,6 +12,7 @@ name = "codecraft"
 path = "src/main.rs"
 
 [dependencies]
+codecraft-syntax.workspace = true
 codecraft-text.workspace = true
 codecraft-theme.workspace = true
 egui.workspace = true

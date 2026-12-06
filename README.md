@@ -39,6 +39,9 @@ JetBrains-style defaults on Windows:
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo (typing and deleting undo a run at a time) |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste; with nothing selected they act on the whole line |
 | Ctrl+F | Find in the file (starts with the selected text); Enter / Shift+Enter or F3 / Shift+F3 step through matches, Escape closes |
+| Ctrl+- / Ctrl+= | Fold / unfold at the caret; with Shift, everything. Or click the arrow in the gutter |
+| Alt+7 | Show or hide the outline |
+| Ctrl+Alt+= / Ctrl+Alt+- / Ctrl+Alt+0 | Zoom the window in, out, back to normal |
 | Ctrl+D / Ctrl+Y | Duplicate / delete line |
 | Ctrl+/ | Comment or uncomment lines |
 | Tab / Shift+Tab | Indent / outdent (whole lines when several are selected) |
@@ -70,8 +73,9 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 | Path | What |
 |---|---|
 | `crates/codecraft-text` | Text buffer (rope, grouped undo/redo, load/save), caret movement (`cursor.rs`) and editing commands (`ops.rs`) |
+| `crates/codecraft-syntax` | Colours, folds and the outline: tree-sitter for TS, TSX, JS and Python (`tree.rs`), a line lexer for other languages (`lexer.rs`) |
 | `crates/codecraft-theme` | Theme and corner tokens, egui style |
-| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), interim syntax colours (`syntax.rs`) |
+| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), find in file (`find.rs`) |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence) |
 | `assets/icon` | App icon (tile, full-bleed, transparent) |
 | `design/` | HTML sketch and screenshots |

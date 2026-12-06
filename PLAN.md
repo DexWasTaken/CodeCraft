@@ -63,7 +63,7 @@ Measured on a reference project of about 100k lines of TS and Python on a mid-ra
 | `codecraft-text` | Text buffer, cursors, selections, undo/redo, line index | `ropey` | started |
 | `codecraft-theme` | Theme and corner tokens → `egui::Style` | `egui` | started |
 | `codecraft` (app) | Window, tool-window layout, editor widget, menus | `eframe` | started |
-| `syntax` | Highlighting, folding, outline, structural selection | `tree-sitter` + TS/TSX/JS/Python grammars | M1 |
+| `codecraft-syntax` | Highlighting, folding, outline, structural selection | `tree-sitter` + TS/TSX/JS/Python grammars, a line lexer for the rest | started |
 | `history` | Local history: file versions outside Git, multi-file undo for refactors | own, on-disk store | M1 |
 | `project` | Project model, file watching, `.gitignore`-aware walking, interpreter and package detection | `notify`, `ignore` | M0–M3 |
 | `model` | The code model: per-file symbols, scopes, imports and references from tree-sitter, project-wide indexes, persisted and incremental | `tree-sitter`, memory-mapped store | M2 |
@@ -83,7 +83,7 @@ The editor is a custom widget, not `egui::TextEdit`: it lays out only visible li
 ## Milestones
 
 1. **M0 Skeleton:** window with the full layout, the three themes and corner styles, project tree, tabs, a basic editor (typing, selection, undo, scrolling) and save. *Done: layout, themes, tree with Git colours that follows the disk, a tab bar that scrolls to the active tab, editing (caret, selection, clipboard, bracket pairs, auto-indent, grouped undo/redo, line commands), save with unsaved-change prompts, reloading files changed on disk (asking first over unsaved changes), opening a folder from inside the app, live change bars, colour boxes with a picker, CSS highlighting.*
-2. **M1 Editor quality:** tree-sitter highlighting, folding and outline, multiple cursors, find/replace, split views, bracket matching, large-file speed, local history.
+2. **M1 Editor quality:** tree-sitter highlighting, folding and outline, multiple cursors, find/replace, split views, bracket matching, large-file speed, local history. *Done: tree-sitter highlighting, folding and outline for TS, TSX, JS and Python (other languages keep the line lexer and fold by indentation), find in file. Still open: replace, multiple cursors, split views, bracket matching, large-file speed (at 50k lines a keypress re-parses in about 12 ms, most of the 16 ms budget), local history.*
 3. **M2 Code model and search:** the `model` index (symbols, references, imports across the project, persisted, incremental, in the background), the command registry, double-Shift "Find anything" over files, symbols, actions and settings, recent files, find in files, go to definition and find usages from the index.
 4. **M3 Language smarts:** language servers (types, completion, hover, signature help, inlay hints), inspections from servers, linters and our own checks, Alt+Enter quick fixes, formatting, the Problems tool window, interpreter and package detection.
 5. **M4 Refactoring:** rename everywhere (with comments, strings and config offered separately), extract variable, function and method, inline, change signature, move file or symbol with import updates. Every refactor with a preview and one undo step across files.

@@ -1,4 +1,4 @@
-//! A small line lexer for syntax colours until tree-sitter arrives in M1.
+//! A small line lexer for languages without a tree-sitter grammar here, and files too large to parse.
 //! Knows comments, strings, numbers, keywords, constants, types and calls for a handful of languages.
 
 use std::ops::Range;
@@ -6,6 +6,7 @@ use std::ops::Range;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
     TypeScript,
+    Tsx,
     JavaScript,
     Python,
     Rust,
@@ -21,7 +22,8 @@ impl Lang {
     pub fn from_path(path: &std::path::Path) -> Lang {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
-            "ts" | "tsx" | "mts" | "cts" => Lang::TypeScript,
+            "ts" | "mts" | "cts" => Lang::TypeScript,
+            "tsx" => Lang::Tsx,
             "js" | "jsx" | "mjs" | "cjs" => Lang::JavaScript,
             "py" | "pyi" => Lang::Python,
             "rs" => Lang::Rust,
@@ -37,6 +39,7 @@ impl Lang {
     pub fn name(self) -> &'static str {
         match self {
             Lang::TypeScript => "TypeScript",
+            Lang::Tsx => "TypeScript JSX",
             Lang::JavaScript => "JavaScript",
             Lang::Python => "Python",
             Lang::Rust => "Rust",
@@ -51,7 +54,7 @@ impl Lang {
 
     pub fn line_comment(self) -> Option<&'static str> {
         match self {
-            Lang::TypeScript | Lang::JavaScript | Lang::Rust | Lang::Json => Some("//"),
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::Json => Some("//"),
             Lang::Python | Lang::Toml => Some("#"),
             _ => None,
         }
@@ -59,7 +62,7 @@ impl Lang {
 
     fn keywords(self) -> &'static [&'static str] {
         match self {
-            Lang::TypeScript | Lang::JavaScript => &[
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript => &[
                 "abstract",
                 "as",
                 "async",
@@ -126,7 +129,7 @@ impl Lang {
 
     fn constants(self) -> &'static [&'static str] {
         match self {
-            Lang::TypeScript | Lang::JavaScript => &["true", "false", "null", "undefined", "this", "super", "NaN", "Infinity"],
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript => &["true", "false", "null", "undefined", "this", "super", "NaN", "Infinity"],
             Lang::Python => &["True", "False", "None", "self", "cls"],
             Lang::Rust => &["true", "false", "self", "Self", "None", "Some", "Ok", "Err"],
             Lang::Toml | Lang::Json => &["true", "false", "null"],
@@ -252,7 +255,7 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
     }
 
     let comment = lang.line_comment();
-    let block = matches!(lang, Lang::TypeScript | Lang::JavaScript | Lang::Rust | Lang::Json | Lang::Css);
+    let block = matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::Json | Lang::Css);
     let css = lang == Lang::Css;
     let mut prev_word: &str = "";
     while i < b.len() {
@@ -285,7 +288,7 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
         }
         if c == b'"' || c == b'\'' || c == b'`' {
             let long = match (lang, c) {
-                (Lang::TypeScript | Lang::JavaScript, b'`') => Some(Quote::Backtick),
+                (Lang::TypeScript | Lang::Tsx | Lang::JavaScript, b'`') => Some(Quote::Backtick),
                 (Lang::Python | Lang::Toml, b'"') if rest.starts_with("\"\"\"") => Some(Quote::TripleDouble),
                 (Lang::Python | Lang::Toml, b'\'') if rest.starts_with("'''") => Some(Quote::TripleSingle),
                 (Lang::Rust, b'"') => Some(Quote::Double),
@@ -450,6 +453,7 @@ mod tests {
     fn every_language_covers_lines_with_any_characters() {
         let langs = [
             Lang::TypeScript,
+            Lang::Tsx,
             Lang::JavaScript,
             Lang::Python,
             Lang::Rust,

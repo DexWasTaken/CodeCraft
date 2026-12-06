@@ -2,10 +2,13 @@
 //! Keyboard, mouse and clipboard go through `codecraft_text`'s cursor and ops modules; this file
 //! draws the text, gutter, selection and caret, and keeps per-line caches in step with edits.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use codecraft_syntax::{self as syntax, Folds, Kind, Lang, Parsed, Structure, Symbol};
 use codecraft_text::{Buffer, DiskCheck, DiskVersion, EditKind, Selection, TextError, cursor, ops};
 use codecraft_theme::Palette;
 use egui::text::{CCursor, LayoutJob};
@@ -14,7 +17,6 @@ use egui::{Color32, Event, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2, pos2, 
 use crate::colors;
 use crate::git::{self, LineMark};
 use crate::icons::{self, Icon};
-use crate::syntax::{self, Kind, Lang};
 
 pub const LINE_H: f32 = 22.0;
 // Gutter columns, left to right: line number, breakpoint, fold, change bar.
@@ -30,6 +32,8 @@ const BLINK: Duration = Duration::from_millis(530);
 const BREAKPOINT: Color32 = Color32::from_rgb(0xE5, 0x58, 0x4A);
 /// Change bars are recomputed this long after the last edit.
 const MARKS_DELAY: Duration = Duration::from_millis(300);
+/// Folds and the outline are recomputed this long after the last edit.
+const STRUCTURE_DELAY: Duration = Duration::from_millis(150);
 /// Files longer than this skip the live comparison with the last commit.
 const MARKS_MAX_LINES: usize = 50_000;
 /// Room left before a colour value for its colour box, and the box's side.
@@ -51,8 +55,21 @@ pub struct Doc {
     pub name: String,
     pub buffer: Buffer,
     pub lang: Lang,
-    /// The lexer state each line starts in.
+    /// The parsed file, for languages with a grammar.
+    tree: Option<Parsed>,
+    /// Colour runs of lines drawn since the last edit, for parsed files.
+    runs: HashMap<usize, Runs>,
+    /// The lexer state each line starts in, for files without a tree.
     states: Vec<syntax::State>,
+    /// The outline.
+    pub symbols: Vec<Symbol>,
+    /// What can fold, and the first lines of what is folded.
+    folds: Folds,
+    folded: BTreeSet<usize>,
+    /// The lines out of sight, as sorted ranges with at least one visible line between them.
+    hidden: Vec<Range<usize>>,
+    structure_due: Option<Instant>,
+    structure_rx: Option<mpsc::Receiver<(u64, Structure)>>,
     marks: Vec<Option<LineMark>>,
     /// The file at the last commit, for change bars.
     head: Option<Vec<String>>,
@@ -80,6 +97,9 @@ pub struct Doc {
     pub conflict: Option<DiskVersion>,
 }
 
+/// Colours for a line, by byte range.
+type Runs = Vec<(Range<usize>, Kind)>;
+
 /// The clipboard text the last whole-line copy put there, so pasting it inserts a line.
 #[derive(Default)]
 pub struct LineClip(pub Option<String>);
@@ -89,13 +109,26 @@ impl Doc {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let lang = Lang::from_path(path);
         let lines = all_lines(&buffer);
-        let states = syntax::line_states(lang, lines.iter().map(|l| expand_tabs(l)).collect::<Vec<_>>().iter().map(String::as_str));
+        let tree = Parsed::new(lang, buffer.rope());
+        let states = if tree.is_some() {
+            Vec::new()
+        } else {
+            syntax::line_states(lang, lines.iter().map(|l| expand_tabs(l)).collect::<Vec<_>>().iter().map(String::as_str))
+        };
         let (indent_label, indent_unit) = detect_indent(&lines);
         let mut doc = Doc {
             name,
             buffer,
             lang,
+            tree,
+            runs: HashMap::new(),
             states,
+            symbols: Vec::new(),
+            folds: Folds::new(),
+            folded: BTreeSet::new(),
+            hidden: Vec::new(),
+            structure_due: Some(Instant::now()),
+            structure_rx: None,
             marks: Vec::new(),
             head: None,
             marks_due: None,
@@ -172,38 +205,48 @@ impl Doc {
 
     /// Bring per-line caches (syntax states, change bars, breakpoints) in step with the buffer.
     fn sync(&mut self) {
+        let edits = self.buffer.take_edits();
         let changes = self.buffer.take_changes();
         if changes.is_empty() {
             return;
         }
+        if let Some(tree) = &mut self.tree {
+            tree.edit(&edits, self.buffer.rope());
+            self.runs.clear();
+        }
+        for c in &changes {
+            self.breakpoints = self.breakpoints.iter().filter_map(|&b| moved(b, c)).collect();
+            if c.added != c.removed {
+                // Keeps folds in place until the next full pass.
+                self.folded = self.folded.iter().filter_map(|&f| moved(f, c)).collect();
+                let end = |e: usize| moved(e, c).unwrap_or(c.first + c.added - 1);
+                self.folds = self.folds.iter().filter_map(|(&s, &e)| Some((moved(s, c)?, end(e)))).collect();
+            }
+            let end = (c.first + c.removed).min(self.marks.len());
+            self.marks.splice(c.first.min(end)..end, std::iter::repeat_n(None, c.added));
+        }
+        self.marks.resize(self.buffer.len_lines(), None);
+        self.marks_due = Some(Instant::now() + MARKS_DELAY);
+        self.structure_due = Some(Instant::now() + STRUCTURE_DELAY);
+        self.update_hidden();
+        if self.tree.is_none() {
+            self.lex(changes);
+        }
+    }
+
+    /// Bring the lexer states in step with `changes`.
+    fn lex(&mut self, changes: Vec<codecraft_text::LineChange>) {
         let mut dirty = usize::MAX;
         let mut touched_end = 0;
         for c in changes {
             let end = (c.first + c.removed).min(self.states.len());
             let first = c.first.min(end);
             self.states.splice(first..end, std::iter::repeat_n(syntax::State::Normal, c.added));
-            let end = (c.first + c.removed).min(self.marks.len());
-            self.marks.splice(c.first.min(end)..end, std::iter::repeat_n(None, c.added));
-            let delta = c.added as isize - c.removed as isize;
-            self.breakpoints = self
-                .breakpoints
-                .iter()
-                .filter_map(|&b| {
-                    if b < c.first + c.added.min(c.removed) {
-                        Some(b)
-                    } else if b < c.first + c.removed {
-                        None
-                    } else {
-                        Some(b.saturating_add_signed(delta))
-                    }
-                })
-                .collect();
             dirty = dirty.min(first);
             touched_end = touched_end.max(c.first + c.added);
         }
         let lines = self.buffer.len_lines();
         self.states.resize(lines, syntax::State::Normal);
-        self.marks.resize(lines, None);
         // Re-lex from the first changed line until the state flowing out matches what was there.
         let mut state = match dirty.checked_sub(1) {
             Some(prev) => syntax::line(self.lang, &expand_tabs(&self.buffer.line(prev).unwrap_or_default()), self.states[prev]).1,
@@ -216,7 +259,209 @@ impl Doc {
             self.states[i] = state;
             state = syntax::line(self.lang, &expand_tabs(&self.buffer.line(i).unwrap_or_default()), state).1;
         }
-        self.marks_due = Some(Instant::now() + MARKS_DELAY);
+    }
+
+    /// Compute folds and the outline in the background when due, and take finished ones.
+    fn tick_structure(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.structure_rx {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                // Results for older text are dropped; a newer pass is already due.
+                Ok((revision, structure)) if revision == self.buffer.revision() => self.set_structure(structure),
+                _ => {}
+            }
+            self.structure_rx = None;
+        }
+        let Some(due) = self.structure_due else { return };
+        let wait = due.saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        self.structure_due = None;
+        let (tx, rx) = mpsc::channel();
+        let (tree, text, lang) = (self.tree.as_ref().map(Parsed::snapshot), self.buffer.rope().clone(), self.lang);
+        let (revision, ctx) = (self.buffer.revision(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send((revision, structure(tree, &text, lang)));
+            ctx.request_repaint();
+        });
+        self.structure_rx = Some(rx);
+    }
+
+    fn set_structure(&mut self, structure: Structure) {
+        self.symbols = structure.symbols;
+        self.folds = structure.folds;
+        self.update_hidden();
+    }
+
+    fn update_hidden(&mut self) {
+        self.folded.retain(|f| self.folds.contains_key(f));
+        self.hidden.clear();
+        let lines = self.buffer.len_lines();
+        for start in &self.folded {
+            let range = start + 1..(self.folds.get(start).map_or(0, |e| e + 1)).min(lines);
+            match self.hidden.last_mut() {
+                // Also joins a fold whose own header is hidden.
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ if range.is_empty() => {}
+                _ => self.hidden.push(range),
+            }
+        }
+    }
+
+    /// Lines on show, and how lines map to the rows they are drawn on. A hidden line maps to the row
+    /// of the line it is folded under.
+    fn rows(&self) -> usize {
+        self.buffer.len_lines() - self.hidden.iter().map(Range::len).sum::<usize>()
+    }
+
+    fn row_of(&self, line: usize) -> usize {
+        let above = self.hidden.iter().take_while(|h| h.start <= line);
+        above.fold(line, |row, h| row - h.len().min(line + 1 - h.start))
+    }
+
+    fn line_at(&self, row: usize) -> usize {
+        let mut line = row;
+        for h in &self.hidden {
+            if line < h.start {
+                break;
+            }
+            line += h.len();
+        }
+        line
+    }
+
+    /// Fold or unfold the region starting on `line`. Returns false when nothing starts there.
+    fn toggle_fold(&mut self, line: usize) -> bool {
+        if !self.folds.contains_key(&line) {
+            return false;
+        }
+        if !self.folded.remove(&line) {
+            self.folded.insert(line);
+        }
+        self.folds_changed();
+        true
+    }
+
+    /// Fold (or unfold) the innermost region around the caret, or with `all` every region.
+    fn fold(&mut self, fold: bool, all: bool) {
+        let line = self.buffer.char_to_line(self.sel.head);
+        match (fold, all) {
+            (true, true) => self.folded = self.folds.keys().copied().collect(),
+            (false, true) => self.folded.clear(),
+            (false, false) => {
+                self.folded.remove(&line);
+            }
+            (true, false) => {
+                // The line after the hidden ones is usually the closing bracket, so it counts as inside.
+                let inner = self
+                    .folds
+                    .iter()
+                    .rev()
+                    .find(|(s, e)| (**s..=**e + 1).contains(&line) && !self.folded.contains(s));
+                self.folded.extend(inner.map(|(s, _)| *s));
+            }
+        }
+        self.folds_changed();
+    }
+
+    /// Redo what is hidden, keeping the caret on a visible line.
+    fn folds_changed(&mut self) {
+        self.update_hidden();
+        let line = self.buffer.char_to_line(self.sel.head);
+        if let Some(h) = self.hidden.iter().find(|h| h.contains(&line)) {
+            self.sel = Selection::caret(cursor::pos(&self.buffer, h.start - 1, usize::MAX));
+            self.buffer.seal();
+        }
+        self.after_move(false);
+    }
+
+    /// Open whatever hides the caret after a jump or an edit.
+    fn unfold_caret(&mut self) {
+        let line = self.buffer.char_to_line(self.sel.head);
+        if self.hidden.iter().any(|h| h.contains(&line)) {
+            let folds = &self.folds;
+            self.folded.retain(|f| !(*f < line && folds.get(f).is_some_and(|e| line <= *e)));
+            self.update_hidden();
+        }
+    }
+
+    /// `cursor::vertical`, stepping over folded lines.
+    fn vertical(&self, rows: isize, column: usize) -> usize {
+        let b = &self.buffer;
+        let row = self.row_of(b.char_to_line(self.sel.head));
+        let last = self.rows().saturating_sub(1);
+        if rows < 0 && row == 0 {
+            return 0;
+        }
+        if rows > 0 && row == last {
+            return cursor::pos(b, self.line_at(last), usize::MAX);
+        }
+        cursor::pos(b, self.line_at(row.saturating_add_signed(rows).min(last)), column)
+    }
+
+    /// Make sure the colours of `lines` (sorted) are cached.
+    fn color_lines(&mut self, lines: &[usize]) {
+        let (Some(tree), Some(first), Some(last)) = (&self.tree, lines.first(), lines.last()) else {
+            return;
+        };
+        if lines.iter().all(|l| self.runs.contains_key(l)) {
+            return;
+        }
+        self.runs.clear();
+        let rope = self.buffer.rope();
+        let bytes = |line: usize| {
+            let start = rope.line_to_byte(line);
+            start..start + self.buffer.line(line).unwrap_or_default().len()
+        };
+        // One pass over the screen; line by line only when a fold puts far more than that in between.
+        if last - first > 4 * lines.len() + 100 {
+            self.runs = lines.iter().map(|&l| (l, tree.runs(rope, bytes(l)))).collect();
+            return;
+        }
+        let from = rope.line_to_byte(*first);
+        let all = tree.runs(rope, from..bytes(*last).end);
+        for &line in lines {
+            let b = bytes(line);
+            let (start, end) = (b.start - from, b.end - from);
+            let skip = all.partition_point(|(r, _)| r.end <= start);
+            let runs = all[skip..].iter().take_while(|(r, _)| r.start < end);
+            let cut = |(r, k): &(Range<usize>, Kind)| (r.start.max(start) - start..r.end.min(end) - start, *k);
+            self.runs.insert(line, runs.map(cut).filter(|(r, _)| !r.is_empty()).collect());
+        }
+    }
+
+    /// Colour runs for `line`; `text` is the line and `shown` the same with tabs expanded.
+    fn line_runs(&self, line: usize, text: &str, shown: &str) -> Runs {
+        let Some(tree) = &self.tree else {
+            return syntax::line(self.lang, shown, self.states.get(line).copied().unwrap_or_default()).0;
+        };
+        let start = self.buffer.rope().line_to_byte(line.min(self.buffer.len_lines()));
+        let mut runs = match self.runs.get(&line) {
+            Some(runs) => runs.clone(),
+            None => tree.runs(self.buffer.rope(), start..start + text.len()),
+        };
+        if text.contains('\t') {
+            let wide = |at: usize| at + (TAB_COLUMNS - 1) * text.as_bytes()[..at].iter().filter(|b| **b == b'\t').count();
+            for (r, _) in &mut runs {
+                *r = wide(r.start)..wide(r.end);
+            }
+        }
+        runs
+    }
+
+    /// The syntax-coloured layout of a line and its colour values.
+    fn layout(&self, line: usize, text: &str, p: &Palette, font: &egui::FontId) -> (LayoutJob, Vec<colors::Swatch>) {
+        let shown = expand_tabs(text);
+        highlight(p, self.lang, &shown, self.line_runs(line, text, &shown), font)
+    }
+
+    /// Put the caret at a line and column, in view and with the keyboard.
+    pub fn go_to(&mut self, line: usize, col: usize) {
+        let at = cursor::pos(&self.buffer, line, col);
+        self.select(at..at);
+        self.focus = true;
     }
 
     /// Run a command that edits; afterwards the caret is shown and kept in view.
@@ -234,7 +479,7 @@ impl Doc {
     }
 
     /// Select `range` and scroll to it.
-    pub fn select(&mut self, range: std::ops::Range<usize>) {
+    pub fn select(&mut self, range: Range<usize>) {
         self.sel = Selection::new(range.start, range.end);
         self.buffer.seal();
         self.after_move(false);
@@ -274,6 +519,29 @@ impl Doc {
     }
 }
 
+/// Where a line ends up after a change, or `None` when it was removed.
+fn moved(line: usize, c: &codecraft_text::LineChange) -> Option<usize> {
+    if line < c.first + c.added.min(c.removed) {
+        Some(line)
+    } else if line < c.first + c.removed {
+        None
+    } else {
+        Some(line + c.added - c.removed)
+    }
+}
+
+/// Folds and outline from the syntax tree, or folds by indentation for code without one.
+fn structure(tree: Option<syntax::Snapshot>, text: &codecraft_text::Rope, lang: Lang) -> Structure {
+    match tree {
+        Some(tree) => tree.structure(text),
+        None if matches!(lang, Lang::Plain | Lang::Markdown) => Structure::default(),
+        None => Structure {
+            folds: syntax::indent_folds(text.to_string().lines()),
+            symbols: Vec::new(),
+        },
+    }
+}
+
 /// What the view asks the app to do.
 #[derive(Default)]
 pub struct Outcome {
@@ -282,7 +550,7 @@ pub struct Outcome {
 
 /// Draw `doc` in the rest of `ui` and apply this frame's input to it. With `blocked` a dialog is
 /// open and the keyboard belongs to it. `matches` are the search results to highlight, in order.
-pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matches: &[std::ops::Range<usize>], blocked: bool) -> Outcome {
+pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matches: &[Range<usize>], blocked: bool) -> Outcome {
     let mut out = Outcome::default();
     if let Some(due) = doc.marks_due {
         if Instant::now() >= due {
@@ -329,6 +597,8 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
     let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
     let area = ui.available_rect_before_wrap();
     let hovering = ui.rect_contains_pointer(area);
+    doc.tick_structure(ui.ctx());
+    doc.unfold_caret();
     let lines = doc.buffer.len_lines();
     // `show_rows` adds this to every row's height, which would put lines further and further off.
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -339,8 +609,9 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         doc.jump = false;
     }
 
-    let python = doc.lang == Lang::Python;
-    let output = scroll.show_rows(ui, LINE_H, lines, |ui, range| {
+    let output = scroll.show_rows(ui, LINE_H, doc.rows(), |ui, range| {
+        let shown_lines: Vec<usize> = range.clone().map(|row| doc.line_at(row)).collect();
+        doc.color_lines(&shown_lines);
         ui.spacing_mut().item_spacing.y = 0.0;
         let clip_rect = ui.clip_rect();
         let top = ui.cursor().top();
@@ -353,15 +624,16 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
 
         // Mouse: pointer position to a buffer position, and the colour box under it (as a picker for
         // that colour) if there is one.
-        let hit = |doc: &Doc, pos: egui::Pos2| -> (usize, usize, Option<Picker>) {
-            let line = (((pos.y - line0_y) / LINE_H).floor().max(0.0) as usize).min(lines.saturating_sub(1));
+        // The last part says whether it is on the "…" of a folded line.
+        let hit = |doc: &Doc, pos: egui::Pos2| -> (usize, usize, Option<Picker>, bool) {
+            let row = (((pos.y - line0_y) / LINE_H).floor().max(0.0) as usize).min(doc.rows().saturating_sub(1));
+            let line = doc.line_at(row);
             let text = doc.buffer.line(line).unwrap_or_default();
-            let state = doc.states.get(line).copied().unwrap_or_default();
-            let (job, swatches) = highlight_swatches(p, doc.lang, &expand_tabs(&text), state, &mono);
+            let (job, swatches) = doc.layout(line, &text, p, &mono);
             let galley = ui.painter().layout_job(job);
             let display: usize = galley.cursor_from_pos(vec2(pos.x - text_left, LINE_H / 2.0)).index.into();
             let line_start = doc.buffer.line_to_char(line);
-            let galley_top = line0_y + line as f32 * LINE_H + LINE_H / 2.0 - galley.size().y / 2.0;
+            let galley_top = line0_y + row as f32 * LINE_H + LINE_H / 2.0 - galley.size().y / 2.0;
             let picker = swatches.into_iter().find_map(|sw| {
                 let r = swatch_rect(&galley, sw.range.start).translate(vec2(text_left, galley_top));
                 let start = line_start + char_col(&text, sw.range.start);
@@ -373,16 +645,23 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                     anchor: pos2(r.left() - 6.0, r.bottom() + 6.0),
                 })
             });
-            (line, cursor::pos(&doc.buffer, line, char_col(&text, display)), picker)
+            let dots = doc.folded.contains(&line) && fold_dots(text_left + galley.size().x, pos.y).contains(pos);
+            (line, cursor::pos(&doc.buffer, line, char_col(&text, display)), picker, dots)
         };
         if let Some(pos) = resp.interact_pointer_pos() {
             let in_gutter = pos.x < gutter_x + GUTTER_W;
-            let (line, at, swatch) = hit(doc, pos);
+            let (line, at, swatch, dots) = hit(doc, pos);
+            let in_fold = in_gutter && pos.x >= gutter_x + NUM_W + MARK_W;
             let shift = ui.input(|i| i.modifiers.shift);
             if resp.drag_started() || resp.clicked() {
                 ui.memory_mut(|m| m.request_focus(id));
             }
-            if !in_gutter && resp.clicked() && swatch.is_some() {
+            if resp.clicked() && ((!in_gutter && dots) || (in_fold && doc.folds.contains_key(&line))) {
+                let caret = doc.sel;
+                doc.toggle_fold(line);
+                // Folding with the mouse leaves the view where it is, unless the caret had to move.
+                doc.reveal = doc.sel != caret;
+            } else if !in_gutter && resp.clicked() && swatch.is_some() {
                 // One undo step for everything picked until the picker closes.
                 doc.buffer.seal();
                 doc.picker = swatch;
@@ -416,10 +695,13 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         {
             let icon = if pos.x < gutter_x + GUTTER_W {
                 egui::CursorIcon::Default
-            } else if hit(doc, pos).2.is_some() {
-                egui::CursorIcon::PointingHand
             } else {
-                egui::CursorIcon::Text
+                let (_, _, swatch, dots) = hit(doc, pos);
+                if dots || swatch.is_some() {
+                    egui::CursorIcon::PointingHand
+                } else {
+                    egui::CursorIcon::Text
+                }
             };
             ui.ctx().set_cursor_icon(icon);
         }
@@ -434,13 +716,11 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         // Read the selection after this frame's clicks so it never lags a frame behind.
         let caret_line = doc.buffer.char_to_line(doc.sel.head);
         let sel_range = doc.sel.range();
-        for index in range.clone() {
-            let row = Rect::from_min_size(pos2(rows.left(), line0_y + index as f32 * LINE_H), vec2(width, LINE_H));
+        for (row, index) in range.clone().zip(shown_lines) {
+            let row = Rect::from_min_size(pos2(rows.left(), line0_y + row as f32 * LINE_H), vec2(width, LINE_H));
             let y = row.center().y;
             let text = doc.buffer.line(index).unwrap_or_default();
-            let shown = expand_tabs(&text);
-            let state = doc.states.get(index).copied().unwrap_or_default();
-            let (job, swatches) = highlight_swatches(p, doc.lang, &shown, state, &mono);
+            let (job, swatches) = doc.layout(index, &text, p, &mono);
             let galley = painter.layout_job(job);
             let current = index == caret_line;
             if current {
@@ -455,7 +735,7 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
             };
             let len = doc.buffer.line_len(index);
             // Where the part of a character range on this line is drawn.
-            let span = |range: &std::ops::Range<usize>| {
+            let span = |range: &Range<usize>| {
                 let x = |at: usize| {
                     galley
                         .pos_from_cursor(CCursor::new(display_col(&text, at.saturating_sub(start).min(len))))
@@ -478,6 +758,12 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                 painter.rect_stroke(span(m).shrink2(vec2(0.0, 1.0)), 2.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
             }
             painter.galley(pos2(text_left, y - galley.size().y / 2.0), galley.clone(), p.text);
+            let folded = doc.folded.contains(&index);
+            if folded {
+                let dots = fold_dots(text_left + galley.size().x, y);
+                painter.rect_filled(dots, 3.0, p.hover);
+                painter.text(dots.center(), egui::Align2::CENTER_CENTER, "…", mono.clone(), p.muted);
+            }
             for sw in &swatches {
                 let rect = swatch_rect(&galley, sw.range.start).translate(vec2(text_left, y - galley.size().y / 2.0));
                 paint_swatch(&painter, rect, sw.rgba, p);
@@ -508,17 +794,16 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
             );
             let mark = Rect::from_min_size(pos2(gutter_x + NUM_W, row.top()), vec2(MARK_W, LINE_H));
             let pointer = ui.input(|i| i.pointer.hover_pos());
-            let mark_hover = pointer.is_some_and(|pos| row.y_range().contains(pos.y) && pos.x >= mark.left() && pos.x < mark.right() + FOLD_W);
+            let mark_hover = pointer.is_some_and(|pos| row.y_range().contains(pos.y) && pos.x >= mark.left() && pos.x < mark.right());
             if doc.breakpoints.contains(&index) {
                 painter.circle_filled(mark.center(), 8.0, BREAKPOINT.gamma_multiply(0.18));
                 painter.circle_filled(mark.center(), 6.0, BREAKPOINT);
             } else if mark_hover {
                 painter.circle_filled(mark.center(), 6.0, BREAKPOINT.gamma_multiply(0.35));
             }
-            let trimmed = shown.trim_end();
-            let opens = trimmed.ends_with('{') || trimmed.ends_with('[') || trimmed.ends_with('(') || (python && trimmed.ends_with(':'));
-            if hovering && opens {
-                icons::paint(ui, Icon::ChevD, pos2(mark.right() + FOLD_W / 2.0, y), 12.0, p.faint);
+            if folded || (hovering && doc.folds.contains_key(&index)) {
+                let chev = if folded { Icon::ChevR } else { Icon::ChevD };
+                icons::paint(ui, chev, pos2(mark.right() + FOLD_W / 2.0, y), 12.0, p.faint);
             }
             let vc = mark.right() + FOLD_W;
             let bar = |color| painter.rect_filled(Rect::from_min_size(pos2(vc + 1.0, row.top()), vec2(4.0, LINE_H)), 1.0, color);
@@ -544,6 +829,11 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
     doc.view = output.inner_rect.size();
     color_picker(ui, doc, id, &mut out);
     out
+}
+
+/// The "…" after a folded line whose text ends at `x`, on the row around `y`.
+fn fold_dots(x: f32, y: f32) -> Rect {
+    Rect::from_center_size(pos2(x + 20.0, y), vec2(24.0, 16.0))
 }
 
 /// The colour picker window, while one is open: each change rewrites the value in its own format.
@@ -608,7 +898,7 @@ fn reveal_offset(ui: &Ui, doc: &Doc, p: &Palette, mono: &egui::FontId) -> Vec2 {
         return off;
     }
     let (line, col) = cursor::line_col(&doc.buffer, doc.sel.head);
-    let y = line as f32 * LINE_H;
+    let y = doc.row_of(line) as f32 * LINE_H;
     if doc.jump && (y < off.y || y + LINE_H > off.y + doc.view.y) {
         off.y = (y - doc.view.y / 3.0).max(0.0);
     } else if y < off.y {
@@ -617,13 +907,7 @@ fn reveal_offset(ui: &Ui, doc: &Doc, p: &Palette, mono: &egui::FontId) -> Vec2 {
         off.y = y + LINE_H - doc.view.y;
     }
     let text = doc.buffer.line(line).unwrap_or_default();
-    let galley = ui.painter().layout_job(highlight(
-        p,
-        doc.lang,
-        &expand_tabs(&text),
-        doc.states.get(line).copied().unwrap_or_default(),
-        mono,
-    ));
+    let galley = ui.painter().layout_job(doc.layout(line, &text, p, mono).0);
     let x = TEXT_X + galley.pos_from_cursor(CCursor::new(display_col(&text, col))).min.x;
     if x < off.x + TEXT_X {
         off.x = (x - TEXT_X - 40.0).max(0.0);
@@ -709,7 +993,7 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
                 _ => page,
             };
             let column = doc.preferred.unwrap_or_else(|| cursor::line_col(b, head).1);
-            let to = cursor::vertical(b, head, lines, column);
+            let to = doc.vertical(lines, column);
             doc.move_to(to, shift);
             doc.preferred = Some(column);
         }
@@ -738,6 +1022,8 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
         Key::Z if m.command => doc.undo(shift),
         Key::D if m.command => err = doc.edit(|b, s, _| ops::duplicate(b, s)),
         Key::Y if m.command => err = doc.edit(|b, s, _| ops::delete_lines(b, s)),
+        Key::Minus if m.command && !m.alt => doc.fold(true, shift),
+        Key::Equals | Key::Plus if m.command && !m.alt => doc.fold(false, shift),
         Key::Slash if m.command => err = doc.edit(ops::toggle_comment),
         _ => {}
     }
@@ -746,20 +1032,14 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
     }
 }
 
-/// Syntax-coloured layout for one line of code.
-pub fn highlight(p: &Palette, lang: Lang, text: &str, state: syntax::State, font: &egui::FontId) -> LayoutJob {
-    highlight_swatches(p, lang, text, state, font).0
-}
-
 /// Syntax-coloured layout for one (tab-expanded) line, with room left before each colour value for
 /// its colour box, and those colours (columns are display columns).
-fn highlight_swatches(p: &Palette, lang: Lang, text: &str, state: syntax::State, font: &egui::FontId) -> (LayoutJob, Vec<colors::Swatch>) {
+fn highlight(p: &Palette, lang: Lang, text: &str, runs: Runs, font: &egui::FontId) -> (LayoutJob, Vec<colors::Swatch>) {
     let s = p.syntax;
     let mut job = LayoutJob::default();
-    let (runs, _) = syntax::line(lang, text, state);
     let swatches = colors::in_runs(lang, text, &runs);
     // Split runs where a colour starts, so that piece can carry the leading space.
-    let mut pieces: Vec<(std::ops::Range<usize>, Kind, f32)> = Vec::with_capacity(runs.len() + swatches.len());
+    let mut pieces: Vec<(Range<usize>, Kind, f32)> = Vec::with_capacity(runs.len() + swatches.len());
     for (range, kind) in runs {
         let (mut from, mut leading) = (range.start, 0.0);
         for sw in swatches.iter().filter(|sw| range.contains(&sw.bytes.start)) {
@@ -905,7 +1185,7 @@ mod tests {
 
     #[test]
     fn caches_follow_edits() {
-        let path = std::env::temp_dir().join(format!("codecraft-doc-{}.ts", std::process::id()));
+        let path = std::env::temp_dir().join(format!("codecraft-doc-{}.rs", std::process::id()));
         std::fs::write(&path, "a\n/* x\ny */\nb").unwrap();
         let mut doc = Doc::new(&path, Buffer::open(&path).unwrap());
         assert_eq!(doc.states[2], syntax::State::BlockComment);
@@ -919,5 +1199,75 @@ mod tests {
         assert_eq!(doc.states[3], syntax::State::Normal);
         assert!(doc.breakpoints.contains(&4), "a breakpoint below moves down with its line");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    fn doc(name: &str, text: &str) -> Doc {
+        let mut doc = Doc::new(Path::new(name), Buffer::from_text(text));
+        restructure(&mut doc);
+        doc
+    }
+
+    fn restructure(doc: &mut Doc) {
+        doc.set_structure(structure(doc.tree.as_ref().map(Parsed::snapshot), doc.buffer.rope(), doc.lang));
+    }
+
+    #[test]
+    fn folded_lines_leave_the_rows_and_the_caret_steps_over_them() {
+        let mut d = doc("/none/a.ts", "a;\nfunction f() {\n  if (x) {\n    y;\n  }\n}\nb;\nfunction g() {\n  z;\n}");
+        assert!(d.toggle_fold(2) && d.toggle_fold(1) && d.toggle_fold(7) && !d.toggle_fold(0));
+        assert_eq!(d.hidden, [2..5, 8..9]);
+        assert_eq!(d.rows(), 6);
+        assert_eq!((0..6).map(|r| d.line_at(r)).collect::<Vec<_>>(), [0, 1, 5, 6, 7, 9]);
+        assert_eq!((0..10).map(|l| d.row_of(l)).collect::<Vec<_>>(), [0, 1, 1, 1, 1, 2, 3, 4, 4, 5]);
+        d.go_to(1, 0);
+        assert_eq!(d.buffer.char_to_line(d.vertical(1, 0)), 5);
+        // Jumping into a fold opens everything around that line, and nothing else.
+        d.go_to(3, 0);
+        d.unfold_caret();
+        assert_eq!(d.hidden, [Range { start: 8, end: 9 }]);
+        d.fold(true, false);
+        assert_eq!(d.buffer.char_to_line(d.sel.head), 2);
+        d.fold(true, true);
+        assert_eq!(d.buffer.char_to_line(d.sel.head), 1);
+        d.fold(false, true);
+        assert_eq!(d.rows(), 10);
+    }
+
+    #[test]
+    fn folds_follow_edits_above_them_before_the_next_pass() {
+        let mut d = doc("/none/a.py", "x = 1\ndef f():\n    a\n    b\ny = 2\n");
+        assert!(d.toggle_fold(1));
+        d.sel = Selection::caret(0);
+        d.edit(|b, s, _| ops::paste(b, s, "new\nlines\n", false));
+        let before = d.hidden.clone();
+        assert_eq!(before, [Range { start: 4, end: 6 }]);
+        restructure(&mut d);
+        assert_eq!(d.hidden, before);
+        // Removing the folded function takes its fold along.
+        let span = cursor::line_span(&d.buffer, 3, 5);
+        d.sel = Selection::new(span.start, span.end);
+        d.edit(|b, s, _| ops::delete(b, s, false));
+        assert_eq!(d.buffer.text(), "new\nlines\nx = 1\ny = 2\n");
+        assert!(d.hidden.is_empty());
+    }
+
+    #[test]
+    fn cached_colours_match_each_line_on_its_own_with_tabs_expanded() {
+        let text = "\tconst é = `a\r\n\tb ${c}`; // x\r\n\r\nlast()";
+        let mut d = doc("/none/a.ts", text);
+        let runs = |d: &Doc| {
+            let line = |i| {
+                let text = d.buffer.line(i).unwrap();
+                let shown = expand_tabs(&text);
+                let runs = d.line_runs(i, &text, &shown);
+                assert_eq!(runs.last().map_or(0, |(r, _)| r.end), shown.len());
+                runs
+            };
+            (0..4).map(line).collect::<Vec<_>>()
+        };
+        let alone = runs(&d);
+        d.color_lines(&[0, 1, 2, 3]);
+        assert_eq!(d.runs.len(), 4);
+        assert_eq!(runs(&d), alone);
     }
 }

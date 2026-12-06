@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use codecraft_syntax::SymbolKind;
 use codecraft_theme::Palette;
 use egui::{Color32, CornerRadius, FontFamily, FontId, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
@@ -170,6 +171,25 @@ pub fn file_badge(ui: &Ui, p: &Palette, path: &Path, center: egui::Pos2) {
         _ => (Icon::File, p.faint),
     };
     paint(ui, icon, center, 17.0, color);
+}
+
+/// What an outline entry is: its first letter in an outlined box, tinted like the name in code.
+pub fn symbol_badge(ui: &Ui, p: &Palette, kind: SymbolKind, center: egui::Pos2) {
+    let (letter, color) = match kind {
+        SymbolKind::Class => ("C", p.syntax.type_name),
+        SymbolKind::Interface => ("I", p.syntax.type_name),
+        SymbolKind::Enum => ("E", p.syntax.type_name),
+        SymbolKind::Type => ("T", p.syntax.type_name),
+        SymbolKind::Namespace => ("N", p.syntax.type_name),
+        SymbolKind::Function => ("F", p.syntax.keyword),
+        SymbolKind::Method => ("M", p.syntax.keyword),
+        SymbolKind::Variable => ("V", p.syntax.constant),
+    };
+    let rect = Rect::from_center_size(center, Vec2::splat(16.0));
+    ui.painter()
+        .rect_stroke(rect, 4.0, Stroke::new(1.0, color.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    let g = ui.painter().layout_no_wrap(letter.to_owned(), semibold(11.0), color);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, color);
 }
 
 /// One piece of a [`chip`]: the toolbar widgets, bottom tabs and status segments are rows of these.

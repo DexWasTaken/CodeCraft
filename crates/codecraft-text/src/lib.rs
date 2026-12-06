@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use ropey::Rope;
+pub use ropey::Rope;
 
 /// Files larger than this are refused instead of loaded into memory.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -163,6 +163,18 @@ pub enum DiskCheck {
     Missing,
 }
 
+/// One change in bytes, for parsers: `start..old_end` became `start..new_end`. Points are a line and
+/// a byte column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextEdit {
+    pub start: usize,
+    pub old_end: usize,
+    pub new_end: usize,
+    pub start_point: (usize, usize),
+    pub old_end_point: (usize, usize),
+    pub new_end_point: (usize, usize),
+}
+
 /// An editable text document, optionally backed by a file.
 #[derive(Debug, Default)]
 pub struct Buffer {
@@ -182,6 +194,7 @@ pub struct Buffer {
     crlf: bool,
     /// Line changes since the view last asked, oldest first.
     changes: Vec<LineChange>,
+    edits: Vec<TextEdit>,
     revision: u64,
 }
 
@@ -454,6 +467,15 @@ impl Buffer {
         Some(after)
     }
 
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
+    /// Changes in bytes since the last call, oldest first.
+    pub fn take_edits(&mut self) -> Vec<TextEdit> {
+        std::mem::take(&mut self.edits)
+    }
+
     /// Goes up with every change to the text, so results computed from it know when they are stale.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -497,19 +519,37 @@ impl Buffer {
     fn apply(&mut self, edit: &Edit) {
         self.revision += 1;
         let (first, delta) = edit.lines(&self.rope);
-        match edit {
-            Edit::Insert { at, text } => {
-                let at = (*at).min(self.rope.len_chars());
-                self.rope.insert(at, text);
-            }
-            Edit::Remove { at, text } => {
-                let end = (at + text.chars().count()).min(self.rope.len_chars());
-                self.rope.remove((*at).min(end)..end);
-            }
+        let (Edit::Insert { at, text } | Edit::Remove { at, text }) = edit;
+        let at = (*at).min(self.rope.len_chars());
+        let start = self.rope.char_to_byte(at);
+        let start_point = byte_point(&self.rope, start);
+        let mut change = TextEdit {
+            start,
+            old_end: start,
+            new_end: start,
+            start_point,
+            old_end_point: start_point,
+            new_end_point: start_point,
+        };
+        if matches!(edit, Edit::Insert { .. }) {
+            self.rope.insert(at, text);
+            change.new_end = start + text.len();
+            change.new_end_point = byte_point(&self.rope, change.new_end);
+        } else {
+            let end = (at + text.chars().count()).min(self.rope.len_chars());
+            change.old_end = self.rope.char_to_byte(end);
+            change.old_end_point = byte_point(&self.rope, change.old_end);
+            self.rope.remove(at..end);
         }
+        self.edits.push(change);
         let (removed, added) = if delta < 0 { (1 + delta.unsigned_abs(), 1) } else { (1, 1 + delta as usize) };
         self.changes.push(LineChange { first, removed, added });
     }
+}
+
+fn byte_point(rope: &Rope, byte: usize) -> (usize, usize) {
+    let line = rope.byte_to_line(byte);
+    (line, byte - rope.line_to_byte(line))
 }
 
 fn read_text(path: &Path, stamp: Stamp) -> Result<String, TextError> {

@@ -9,7 +9,6 @@ mod find;
 mod git;
 mod icons;
 mod script;
-mod syntax;
 mod tree;
 mod watch;
 
@@ -17,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use codecraft_syntax as syntax;
 use codecraft_text::{Buffer, TextError};
 use codecraft_theme::{Corners, Palette, Theme};
 use egui::{Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -126,6 +126,7 @@ struct App {
     corners: Corners,
     applied: Option<(Theme, Corners)>,
     show_project: bool,
+    show_outline: bool,
     show_bottom: bool,
     bottom: Bottom,
     repo: Option<Repo>,
@@ -156,6 +157,8 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         install_fonts(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        // Ctrl+- and Ctrl+= fold code; zoom is on Ctrl+Alt (see `shortcuts`).
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let tree = tree::Node::root(&root);
         // The mark's 135° gradient, from a 2×2 texture stretched with linear filtering.
         let (a, m, b) = ([0x5B, 0xE0, 0xB0, 0xFF], [0x34, 0xB6, 0x88, 0xFF], [0x0E, 0x8C, 0x60, 0xFF]);
@@ -184,6 +187,7 @@ impl App {
             corners: Corners::default(),
             applied: None,
             show_project: true,
+            show_outline: false,
             show_bottom: true,
             bottom: Bottom::Run,
             repo: None,
@@ -527,8 +531,19 @@ impl App {
         if self.dialog_open() {
             return;
         }
+        let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+        let zoom = Modifiers::COMMAND | Modifiers::ALT;
+        if key(zoom, Key::Equals) || key(zoom, Key::Plus) {
+            egui::gui_zoom::zoom_in(ctx);
+        } else if key(zoom, Key::Minus) {
+            egui::gui_zoom::zoom_out(ctx);
+        } else if key(zoom, Key::Num0) {
+            ctx.set_zoom_factor(1.0);
+        }
+        if key(Modifiers::ALT, Key::Num7) {
+            self.show_outline = !self.show_outline;
+        }
         if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
-            let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
             if key(Modifiers::COMMAND, Key::F) {
                 self.find.start(doc);
             }
@@ -565,6 +580,12 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && !capturing && self.tabs.iter().any(|t| t.buffer.is_modified()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending_close = Some(Close::Window);
+            // Bring the question into view.
+            if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
         }
     }
 
@@ -641,6 +662,40 @@ impl App {
         if r.gap > 0 { frame.stroke(Stroke::new(1.0, p.line_soft)) } else { frame }
     }
 
+    /// Draw a panel's content, then cut its corners round again: egui only clips to rectangles, so
+    /// rows and line backgrounds reach into them.
+    fn in_island(&mut self, ui: &mut Ui, content: fn(&mut App, &mut Ui)) {
+        // The frame's 1-point border sits just outside the content.
+        let rect = ui.max_rect().expand(1.0);
+        content(self, ui);
+        let (p, radius) = (self.theme.palette(), self.radii().panel);
+        if radius == 0 {
+            return;
+        }
+        let painter = ui.painter().with_clip_rect(rect);
+        let r = f32::from(radius);
+        for (corner, sx, sy) in [
+            (rect.left_top(), 1.0, 1.0),
+            (rect.right_top(), -1.0, 1.0),
+            (rect.right_bottom(), -1.0, -1.0),
+            (rect.left_bottom(), 1.0, -1.0),
+        ] {
+            // A fan from the corner to the arc.
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(corner, p.shell);
+            let steps = 12;
+            for i in 0..=steps {
+                let a = std::f32::consts::FRAC_PI_2 * i as f32 / steps as f32;
+                mesh.colored_vertex(corner + vec2(sx * r * (1.0 - a.cos()), sy * r * (1.0 - a.sin())), p.shell);
+                if i > 0 {
+                    mesh.add_triangle(0, i, i + 1);
+                }
+            }
+            painter.add(mesh);
+        }
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, p.line_soft), egui::StrokeKind::Inside);
+    }
+
     fn widget_style(&self, height: f32) -> ChipStyle {
         let p = self.theme.palette();
         ChipStyle {
@@ -657,6 +712,10 @@ impl App {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // On macOS, Option is how many characters are typed.
+        if !cfg!(target_os = "macos") {
+            drop_alt_text(&mut raw.events);
+        }
         let Some(step) = self.script.as_mut().and_then(script::Script::next) else {
             return;
         };
@@ -673,6 +732,12 @@ impl eframe::App for App {
                 }
             }
         }
+    }
+
+    /// Runs before every `ui`, and alone while the window is minimized or covered, when it can still
+    /// be closed from the taskbar.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.guard_close(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -695,7 +760,6 @@ impl eframe::App for App {
         self.tick_git(ui.ctx());
         self.tick_folder(ui.ctx(), frame);
         self.shortcuts(ui.ctx());
-        self.guard_close(ui.ctx());
 
         let p = self.theme.palette();
         let square = self.corners == Corners::Square;
@@ -735,7 +799,7 @@ impl eframe::App for App {
                 .resizable(true)
                 .frame(self.island(p.panel))
                 .show_separator_line(square)
-                .show(ui, |ui| self.bottom_window(ui));
+                .show(ui, |ui| self.in_island(ui, Self::bottom_window));
         }
         if self.show_project {
             egui::Panel::left("project")
@@ -744,9 +808,20 @@ impl eframe::App for App {
                 .resizable(true)
                 .frame(self.island(p.panel))
                 .show_separator_line(square)
-                .show(ui, |ui| self.project(ui));
+                .show(ui, |ui| self.in_island(ui, Self::project));
         }
-        egui::CentralPanel::default().frame(self.island(p.editor)).show(ui, |ui| self.editor(ui));
+        if self.show_outline {
+            egui::Panel::right("outline")
+                .default_size(240.0)
+                .size_range(160.0..=600.0)
+                .resizable(true)
+                .frame(self.island(p.panel))
+                .show_separator_line(square)
+                .show(ui, |ui| self.in_island(ui, Self::outline));
+        }
+        egui::CentralPanel::default()
+            .frame(self.island(p.editor))
+            .show(ui, |ui| self.in_island(ui, Self::editor));
         self.close_dialog(ui.ctx());
         self.conflict_dialog(ui.ctx());
     }
@@ -1003,7 +1078,6 @@ impl App {
             if icons::icon_button(ui, &p, r, 30.0, Icon::Commit, "Commit (changes are listed in Git)", tone(git_on)).clicked() {
                 self.show_tool(Bottom::Git);
             }
-            icons::icon_button(ui, &p, r, 30.0, Icon::Struct, "Structure (arrives in M1)", Tone::Normal);
             let tools = Bottom::ALL.len() as f32;
             ui.add_space((ui.available_height() - tools * 34.0 - 4.0).max(0.0));
             for tool in Bottom::ALL {
@@ -1026,7 +1100,10 @@ impl App {
                 icons::count_badge(ui, &p, bell.rect, 1);
             }
             icons::icon_button(ui, &p, r, 30.0, Icon::Db, "Database (not planned for v1)", Tone::Normal);
-            icons::icon_button(ui, &p, r, 30.0, Icon::Struct, "Outline (arrives in M1)", Tone::Normal);
+            let tone = if self.show_outline { Tone::Active } else { Tone::Normal };
+            if icons::icon_button(ui, &p, r, 30.0, Icon::Struct, "Outline (Alt+7)", tone).clicked() {
+                self.show_outline = !self.show_outline;
+            }
         });
     }
 
@@ -1073,6 +1150,60 @@ impl App {
         });
         if let Some(path) = open {
             self.open(&path);
+        }
+    }
+
+    /// The active file's classes, functions and methods; a click jumps there.
+    fn outline(&mut self, ui: &mut Ui) {
+        let p = self.theme.palette();
+        if self.panel_head(ui, "Outline") {
+            self.show_outline = false;
+        }
+        let pill = self.corners == Corners::Rounded;
+        let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) else {
+            empty_state(ui, &p, "No file is open.");
+            return;
+        };
+        if doc.symbols.is_empty() {
+            let text = match doc.lang {
+                syntax::Lang::TypeScript | syntax::Lang::Tsx | syntax::Lang::JavaScript | syntax::Lang::Python => "Nothing to list in this file.",
+                _ => "Outlines work for TypeScript, JavaScript and Python.",
+            };
+            empty_state(ui, &p, text);
+            return;
+        }
+        let caret = doc.caret_line_col().0 - 1;
+        let current = doc.symbols.iter().rposition(|s| (s.lines.0..=s.lines.1).contains(&caret));
+        let mut go = None;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show_rows(ui, 24.0, doc.symbols.len(), |ui, range| {
+                for i in range {
+                    let symbol = &doc.symbols[i];
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                    let on = current == Some(i);
+                    let plate = if pill { rect.shrink2(vec2(8.0, 0.0)) } else { rect };
+                    if on || resp.hovered() {
+                        ui.painter()
+                            .rect_filled(plate, if pill { 255 } else { 0 }, if on { p.select_soft } else { p.hover });
+                    }
+                    let x = rect.left() + 14.0 + symbol.depth as f32 * 16.0;
+                    let y = rect.center().y;
+                    icons::symbol_badge(ui, &p, symbol.kind, pos2(x + 8.0, y));
+                    let format = egui::TextFormat::simple(icons::ui_font(13.0), p.text);
+                    let mut job = egui::text::LayoutJob::single_section(symbol.name.clone(), format);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - x - 30.0).max(0.0));
+                    let name = ui.painter().layout_job(job);
+                    ui.painter().galley(pos2(x + 22.0, y - name.size().y / 2.0), name, p.text);
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, on, format!("{:?} {}", symbol.kind, symbol.name)));
+                    if resp.clicked() {
+                        go = Some((symbol.line, symbol.col));
+                    }
+                }
+            });
+        if let Some((line, col)) = go {
+            doc.go_to(line, col);
         }
     }
 
@@ -1458,6 +1589,17 @@ impl App {
     }
 }
 
+/// Windows also sends the character of an Alt shortcut as typed text: Alt+7 would type a 7. AltGr
+/// arrives as Ctrl+Alt and keeps its text.
+fn drop_alt_text(events: &mut Vec<egui::Event>) {
+    let mut shortcut = false;
+    events.retain(|event| {
+        let drop = shortcut && matches!(event, egui::Event::Text(_));
+        shortcut = matches!(event, egui::Event::Key { pressed: true, modifiers: m, .. } if m.alt && !m.ctrl);
+        !drop
+    });
+}
+
 /// Where the tab bar should be scrolled to: `scroll` kept within the tabs, moved just enough to show
 /// tab `reveal` whole, with a margin so the edge fade stays off it.
 fn scroll_tabs(widths: &[f32], gap: f32, view: f32, scroll: f32, reveal: Option<usize>) -> f32 {
@@ -1500,10 +1642,9 @@ fn corner_glyph(painter: &egui::Painter, at: egui::Pos2, radius: f32, stroke: St
 }
 
 fn empty_state(ui: &mut Ui, p: &Palette, text: &str) {
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.add_space(14.0);
-        ui.label(egui::RichText::new(text).color(p.muted));
+    Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+        // Wrapped: a long line would push a side panel wider.
+        ui.add(egui::Label::new(egui::RichText::new(text).color(p.muted)).wrap());
     });
 }
 
@@ -1581,6 +1722,25 @@ mod tests {
         assert_eq!(scroll_tabs(&[], 2.0, 400.0, 50.0, None), 0.0);
         // A tab wider than the bar shows its start.
         assert_eq!(scroll_tabs(&[100.0, 500.0, 100.0], 0.0, 300.0, 0.0, Some(1)), 72.0);
+    }
+
+    #[test]
+    fn alt_shortcuts_type_nothing_but_altgr_does() {
+        let typed = |modifiers| {
+            let key = egui::Event::Key {
+                key: egui::Key::Num7,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            let mut events = vec![key, egui::Event::Text("7".into()), egui::Event::Text("x".into())];
+            drop_alt_text(&mut events);
+            events.len() - 1
+        };
+        assert_eq!(typed(egui::Modifiers::ALT), 1);
+        assert_eq!(typed(egui::Modifiers::ALT | egui::Modifiers::CTRL), 2);
+        assert_eq!(typed(egui::Modifiers::NONE), 2);
     }
 
     #[test]
