@@ -143,7 +143,8 @@ fn native(path: &str) -> PathBuf {
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args);
+    // Without this, `git status` rewrites the index, which the folder watcher would see as a change.
+    cmd.env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(dir).args(args);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

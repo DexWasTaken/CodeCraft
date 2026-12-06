@@ -13,7 +13,7 @@ A native IDE in Rust + egui with the JetBrains-style tool-window layout, built f
 cargo run -p codecraft -- C:\path\to\a\project
 ```
 
-With no path it opens the current folder. The **Theme** menu in the toolbar switches Dark / Light / Forest and Square / Standard / Rounded corners.
+With no path it opens the current folder. To switch folders, use **Open folder…** under the project name in the toolbar (Ctrl+Shift+O). The **Theme** menu in the toolbar switches Dark / Light / Forest and Square / Standard / Rounded corners.
 
 ## Checks
 
@@ -43,9 +43,14 @@ JetBrains-style defaults on Windows:
 | Tab / Shift+Tab | Indent / outdent (whole lines when several are selected) |
 | Ctrl+Arrows, Ctrl+Backspace, Ctrl+Delete | Move or delete by word |
 | Home, Ctrl+Home, Ctrl+End | Smart home, start and end of file |
+| Ctrl+Shift+O | Open another folder in this window |
 | Ctrl+F4 | Close tab (asks first if it has unsaved changes) |
 
 Click the gutter beside a line number to toggle a breakpoint; click a line number to select the line.
+
+Files changed by other programs reload by themselves, as one undo step. If the tab has unsaved changes, CodeCraft asks which version to keep, also when you save before it noticed. A deleted file keeps its tab with the name struck through; saving creates it again.
+
+When tabs don't fit, the tab bar scrolls to the active one; the mouse wheel over it scrolls the rest.
 
 Colour values (`#5BE0B0`, `#fff8`, `rgb(…)`, `rgba(…)`) get a small colour box in front of them: in CSS and HTML anywhere outside comments, in code only inside strings. Click the box to open a colour picker; the value is rewritten in its own format as you pick (hex keeps its case and length unless the colour needs more digits), and everything picked in one go is one undo step. Escape or a click elsewhere closes it.
 
@@ -65,7 +70,7 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 |---|---|
 | `crates/codecraft-text` | Text buffer (rope, grouped undo/redo, load/save), caret movement (`cursor.rs`) and editing commands (`ops.rs`) |
 | `crates/codecraft-theme` | Theme and corner tokens, egui style |
-| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), interim syntax colours (`syntax.rs`) |
+| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), interim syntax colours (`syntax.rs`) |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence) |
 | `assets/icon` | App icon (tile, full-bleed, transparent) |
 | `design/` | HTML sketch and screenshots |

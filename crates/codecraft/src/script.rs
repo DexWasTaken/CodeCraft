@@ -3,7 +3,8 @@
 //! once the window has settled. Steps: `type:TEXT`, `key:[ctrl+][shift+][alt+]NAME` (egui key
 //! names such as Enter, Tab, ArrowLeft, Z), `paste:TEXT`, `copy`, `cut`, `goto:LINE:COL` and
 //! `sel:LINE:COL:LINE:COL` (lines and columns from 0), and `click:X:Y` (a left click at window
-//! point X, Y; press and release play on separate steps).
+//! point X, Y; press and release play on separate steps), `wheel:X:Y:DY` (turn the wheel over X, Y), `wait:MS`, and `folder:PATH` (as if PATH
+//! was picked in the "Open folder" dialog).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -13,6 +14,8 @@ use egui::{Event, Key, Modifiers};
 pub enum Step {
     Events(Vec<Event>),
     Select(usize, usize, usize, usize),
+    Wait(Duration),
+    Folder(std::path::PathBuf),
 }
 
 pub struct Script {
@@ -43,7 +46,12 @@ impl Script {
         if !self.rest {
             return None;
         }
-        self.steps.pop_front()
+        let step = self.steps.pop_front()?;
+        if let Step::Wait(time) = step {
+            self.start = Instant::now() + time;
+            return None;
+        }
+        Some(step)
     }
 }
 
@@ -73,6 +81,22 @@ fn one(step: &str) -> Option<Step> {
     match verb {
         "type" => Some(Step::Events(vec![Event::Text(arg.to_owned())])),
         "paste" => Some(Step::Events(vec![Event::Paste(arg.to_owned())])),
+        "wait" => Some(Step::Wait(Duration::from_millis(arg.parse().ok()?))),
+        "wheel" => {
+            let n: Vec<f32> = arg.split(':').filter_map(|n| n.parse().ok()).collect();
+            let [x, y, dy] = n.as_slice() else { return None };
+            Some(Step::Events(vec![
+                Event::PointerMoved(egui::pos2(*x, *y)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, *dy),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                },
+            ]))
+        }
+        "folder" => Some(Step::Folder(arg.into())),
         "copy" => Some(Step::Events(vec![Event::Copy])),
         "cut" => Some(Step::Events(vec![Event::Cut])),
         "goto" => {

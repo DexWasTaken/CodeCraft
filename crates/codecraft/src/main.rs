@@ -1,6 +1,6 @@
 //! CodeCraft desktop app: the main window with the JetBrains-style layout.
-//! M0 so far: themes and corner styles, project tree, tabs, an editor with syntax colours and colour boxes,
-//! Git status in the tree, tabs, gutter and toolbar.
+//! M0: themes and corner styles, project tree, tabs, an editor with syntax colours and colour boxes,
+//! Git status in the tree, tabs, gutter and toolbar, and reloading what other programs change on disk.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod colors;
@@ -10,11 +10,13 @@ mod icons;
 mod script;
 mod syntax;
 mod tree;
+mod watch;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-use codecraft_text::Buffer;
+use codecraft_text::{Buffer, TextError};
 use codecraft_theme::{Corners, Palette, Theme};
 use egui::{Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 
@@ -27,6 +29,12 @@ const STRIPE_W: f32 = 40.0;
 const HEAD_H: f32 = 34.0;
 const TABS_H: f32 = 36.0;
 const CRUMBS_H: f32 = 28.0;
+/// Changes on disk re-read Git at most this often, so a constantly written log file can't keep it busy.
+const GIT_EVERY: Duration = Duration::from_secs(2);
+/// How soon to look again at a file another program still has locked.
+const DISK_RETRY: Duration = Duration::from_secs(1);
+const OPEN_FOLDER: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::O);
+
 fn main() -> eframe::Result {
     let root = std::env::args_os()
         .nth(1)
@@ -53,7 +61,12 @@ fn main() -> eframe::Result {
 enum Close {
     Tab(usize),
     Window,
+    /// Every tab, to open `App::next_root` in their place.
+    Folder,
 }
+
+/// What a background Git refresh found: the repository and each open file's committed lines.
+type GitFacts = (Option<Repo>, Vec<(PathBuf, Option<Vec<String>>)>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Bottom {
@@ -91,6 +104,19 @@ struct App {
     tabs: Vec<editor::Doc>,
     clip: editor::LineClip,
     pending_close: Option<Close>,
+    /// The folder to open once unsaved changes are dealt with.
+    next_root: Option<PathBuf>,
+    /// Show the folder dialog on this frame.
+    pick_folder: bool,
+    /// The folder dialog is open; it answers here.
+    folder_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    watch: Option<watch::Watch>,
+    /// Look at the open files again at this time, after one couldn't be read.
+    disk_due: Option<Instant>,
+    /// How far the tab bar is scrolled, and the active tab, tab count and bar width it was last
+    /// scrolled for.
+    tab_scroll: f32,
+    tab_shown: (Option<usize>, usize, f32),
     /// The user chose to discard unsaved changes and quit.
     allow_close: bool,
     active: Option<usize>,
@@ -102,7 +128,10 @@ struct App {
     bottom: Bottom,
     repo: Option<Repo>,
     /// A Git refresh running in the background.
-    repo_rx: Option<mpsc::Receiver<Option<Repo>>>,
+    repo_rx: Option<mpsc::Receiver<GitFacts>>,
+    /// When to refresh Git next, and when it was last started.
+    git_due: Option<Instant>,
+    git_last: Instant,
     focused: bool,
     mark: egui::TextureHandle,
     error: Option<String>,
@@ -132,12 +161,20 @@ impl App {
         let mark = cc
             .egui_ctx
             .load_texture("mark", egui::ColorImage::from_rgba_unmultiplied([2, 2], &pixels), egui::TextureOptions::LINEAR);
+        let watch = watch::Watch::new(&root, &cc.egui_ctx);
         let mut app = App {
             root,
             tree,
             tabs: Vec::new(),
             clip: editor::LineClip::default(),
             pending_close: None,
+            next_root: None,
+            pick_folder: false,
+            folder_rx: None,
+            watch,
+            disk_due: None,
+            tab_scroll: 0.0,
+            tab_shown: (None, 0, 0.0),
             allow_close: false,
             active: None,
             theme: Theme::default(),
@@ -148,6 +185,8 @@ impl App {
             bottom: Bottom::Run,
             repo: None,
             repo_rx: None,
+            git_due: None,
+            git_last: Instant::now(),
             focused: true,
             mark,
             error: None,
@@ -238,23 +277,224 @@ impl App {
     /// Re-read Git in the background, e.g. after the window regains focus.
     fn refresh_git(&mut self, ctx: &egui::Context) {
         if self.repo_rx.is_some() {
+            // The running refresh may have started too early to see the latest change: go again after it.
+            self.git_due = Some(Instant::now());
             return;
         }
+        self.git_due = None;
+        self.git_last = Instant::now();
         let (tx, rx) = mpsc::channel();
         let (root, ctx) = (self.root.clone(), ctx.clone());
+        let files: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.path().map(Path::to_path_buf)).collect();
         std::thread::spawn(move || {
-            let _ = tx.send(Repo::load(&root));
+            let repo = Repo::load(&root);
+            let heads = files
+                .into_iter()
+                .map(|file| {
+                    let head = git::head_lines(&file);
+                    (file, head)
+                })
+                .collect();
+            let _ = tx.send((repo, heads));
             ctx.request_repaint();
         });
         self.repo_rx = Some(rx);
-        for tab in &mut self.tabs {
-            tab.reload_head();
+    }
+
+    /// Take finished Git results and start a refresh that is due.
+    fn tick_git(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.repo_rx
+            && let Ok((repo, heads)) = rx.try_recv()
+        {
+            self.repo = repo;
+            self.repo_rx = None;
+            for (path, head) in heads {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.path() == Some(path.as_path())) {
+                    tab.set_head(head);
+                }
+            }
         }
+        if let Some(due) = self.git_due
+            && self.repo_rx.is_none()
+        {
+            let wait = due.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                self.refresh_git(ctx);
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
+    }
+
+    /// React to what changed in the project folder.
+    fn tick_disk(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
+        while let Some(batch) = self.watch.as_ref().and_then(watch::Watch::next) {
+            changed = true;
+            if batch.rescan {
+                self.tree.refresh(None);
+            } else if !batch.dirs.is_empty() {
+                self.tree.refresh(Some(&batch.dirs));
+            }
+        }
+        if changed {
+            self.git_due.get_or_insert(self.git_last + GIT_EVERY);
+        }
+        if changed || self.disk_due.is_some_and(|due| Instant::now() >= due) {
+            self.check_files();
+        }
+        if let Some(due) = self.disk_due {
+            ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    /// Reload open files that changed on disk. Tabs with unsaved changes ask first.
+    fn check_files(&mut self) {
+        self.disk_due = None;
+        for tab in &mut self.tabs {
+            match tab.check_disk() {
+                Ok(()) => {}
+                // Probably still being written.
+                Err(TextError::Io(_)) => self.disk_due = Some(Instant::now() + DISK_RETRY),
+                Err(e) => self.error = Some(format!("{} changed on disk but can't be reloaded: {e}", tab.name)),
+            }
+        }
+    }
+
+    /// Ask which version wins when a file with unsaved changes also changed on disk.
+    fn conflict_dialog(&mut self, ctx: &egui::Context) {
+        if self.pending_close.is_some() {
+            return;
+        }
+        let Some(index) = self.tabs.iter().position(|t| t.conflict.is_some()) else {
+            return;
+        };
+        let title = format!("{} changed on disk", self.tabs[index].name);
+        let body = "You also have unsaved changes to it. Reloading replaces them with the version on disk; undo brings them back. \
+                    If you keep them, saving overwrites the version on disk.";
+        // No answer on Enter or Escape: this can pop up in the middle of typing.
+        let (choice, _) = self.dialog(ctx, "disk-conflict", &title, body, &["Reload from disk", "Keep my changes"]);
+        let Some(choice) = choice else { return };
+        let tab = &mut self.tabs[index];
+        let Some(version) = tab.conflict.take() else { return };
+        if choice == 0 {
+            if let Err(e) = tab.reload(version) {
+                self.error = Some(format!("Couldn't reload {}: {e}", tab.name));
+            }
+        } else {
+            tab.buffer.keep_mine(version);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Show the system's folder dialog when asked to, and open what it returns.
+    fn tick_folder(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if std::mem::take(&mut self.pick_folder) && self.folder_rx.is_none() {
+            let dialog = rfd::FileDialog::new()
+                .set_title("Open folder")
+                .set_directory(self.root.parent().unwrap_or(&self.root))
+                .set_parent(frame);
+            let (tx, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            // On its own thread so the window keeps drawing; it can't be clicked until the dialog closes.
+            std::thread::spawn(move || {
+                let _ = tx.send(dialog.pick_folder());
+                ctx.request_repaint();
+            });
+            self.folder_rx = Some(rx);
+        }
+        match self.folder_rx.as_ref().map(mpsc::Receiver::try_recv) {
+            None | Some(Err(mpsc::TryRecvError::Empty)) => {}
+            Some(Err(mpsc::TryRecvError::Disconnected)) => self.folder_rx = None,
+            Some(Ok(picked)) => {
+                self.folder_rx = None;
+                if let Some(path) = picked {
+                    self.open_folder(path, ctx);
+                }
+            }
+        }
+    }
+
+    /// Switch the window to another project folder, asking first when files have unsaved changes.
+    fn open_folder(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if path == self.root {
+            return;
+        }
+        if let Err(e) = std::fs::read_dir(&path) {
+            self.error = Some(format!("Couldn't open {}: {e}", path.display()));
+            return;
+        }
+        self.next_root = Some(path);
+        if self.tabs.iter().any(|t| t.buffer.is_modified()) {
+            self.pending_close = Some(Close::Folder);
+        } else {
+            self.switch_folder(ctx);
+        }
+    }
+
+    fn switch_folder(&mut self, ctx: &egui::Context) {
+        let Some(root) = self.next_root.take() else { return };
+        self.tabs.clear();
+        self.active = None;
+        self.error = None;
+        self.disk_due = None;
+        self.tree = tree::Node::root(&root);
+        self.watch = watch::Watch::new(&root, ctx);
+        self.root = root;
+        self.repo = None;
+        // Drops the answer of a refresh still running for the old folder.
+        self.repo_rx = None;
+        self.refresh_git(ctx);
+        ctx.request_repaint();
+    }
+
+    /// A dialog is open and owns the keyboard.
+    fn dialog_open(&self) -> bool {
+        self.pending_close.is_some() || self.tabs.iter().any(|t| t.conflict.is_some())
+    }
+
+    /// A dialog with buttons from right to left, the first one highlighted. Returns the clicked button
+    /// and whether the dialog was dismissed (Escape or a click outside).
+    fn dialog(&self, ctx: &egui::Context, id: &str, title: &str, body: &str, buttons: &[&str]) -> (Option<usize>, bool) {
+        let p = self.theme.palette();
+        let frame = Frame::new()
+            .fill(p.raised)
+            .stroke(Stroke::new(1.0, p.line))
+            .corner_radius(self.radii().popup)
+            .inner_margin(Margin::same(18));
+        let mut clicked = None;
+        let modal = egui::Modal::new(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(egui::RichText::new(title).font(icons::semibold(15.0)).color(p.text));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(body).color(p.muted));
+            ui.add_space(16.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (i, label) in buttons.iter().enumerate() {
+                    let mut button = egui::Button::new(egui::RichText::new(*label).color(p.text)).min_size(vec2(84.0, 30.0));
+                    if i == 0 {
+                        button = button.fill(p.select);
+                    }
+                    if ui.add(button).clicked() {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        });
+        (clicked, modal.should_close())
     }
 
     /// Save one tab. Returns false (and shows why) when it failed.
     fn save(&mut self, index: usize, ctx: &egui::Context) -> bool {
         let Some(tab) = self.tabs.get_mut(index) else { return false };
+        // Never write over a change nobody has seen yet.
+        if let Err(e) = tab.check_disk() {
+            self.error = Some(format!("{} wasn't saved. It changed on disk and can't be read: {e}", tab.name));
+            return false;
+        }
+        if tab.conflict.is_some() {
+            return false;
+        }
         match tab.buffer.save() {
             Ok(()) => {
                 self.error = None;
@@ -278,9 +518,15 @@ impl App {
         ok
     }
 
-    /// Ctrl+S, Ctrl+Shift+S and Ctrl+F4 work wherever the focus is.
+    /// Ctrl+S, Ctrl+Shift+S, Ctrl+Shift+O and Ctrl+F4 work wherever the focus is, except in a dialog.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
+        if self.dialog_open() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&OPEN_FOLDER)) {
+            self.pick_folder = true;
+        }
         let save_all = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)));
         let save = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)));
         let close = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F4)));
@@ -307,7 +553,6 @@ impl App {
     /// The "save changes?" dialog for a tab or the whole window.
     fn close_dialog(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_close else { return };
-        let p = self.theme.palette();
         let (title, body) = match pending {
             Close::Tab(i) => match self.tabs.get(i) {
                 Some(tab) => (
@@ -319,7 +564,7 @@ impl App {
                     return;
                 }
             },
-            Close::Window => {
+            Close::Window | Close::Folder => {
                 let names: Vec<&str> = self.tabs.iter().filter(|t| t.buffer.is_modified()).map(|t| t.name.as_str()).collect();
                 let title = if names.len() == 1 {
                     "1 file has unsaved changes".to_owned()
@@ -329,62 +574,26 @@ impl App {
                 (title, names.join(", "))
             }
         };
-        #[derive(PartialEq)]
-        enum Choice {
-            Save,
-            Discard,
-            Cancel,
-        }
-        let mut choice = None;
-        let frame = Frame::new()
-            .fill(p.raised)
-            .stroke(Stroke::new(1.0, p.line))
-            .corner_radius(self.radii().popup)
-            .inner_margin(Margin::same(18));
-        let modal = egui::Modal::new(egui::Id::unique("unsaved-changes")).frame(frame).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.label(egui::RichText::new(title).font(icons::semibold(15.0)).color(p.text));
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(body).color(p.muted));
-            ui.add_space(16.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save_label = if pending == Close::Window { "Save all" } else { "Save" };
-                let save = ui.add(
-                    egui::Button::new(egui::RichText::new(save_label).color(Color32::WHITE))
-                        .fill(p.select)
-                        .min_size(vec2(84.0, 30.0)),
-                );
-                if ui.add(egui::Button::new("Don't save").min_size(vec2(84.0, 30.0))).clicked() {
-                    choice = Some(Choice::Discard);
-                }
-                if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 30.0))).clicked() {
-                    choice = Some(Choice::Cancel);
-                }
-                if save.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    choice = Some(Choice::Save);
-                }
-            });
-        });
-        if modal.should_close() && choice.is_none() {
-            choice = Some(Choice::Cancel);
-        }
-        let Some(choice) = choice else { return };
+        let save_label = if matches!(pending, Close::Tab(_)) { "Save" } else { "Save all" };
+        let (clicked, dismissed) = self.dialog(ctx, "unsaved-changes", &title, &body, &[save_label, "Don't save", "Cancel"]);
+        let choice = match clicked {
+            Some(i) => i,
+            None if dismissed => 2,
+            None if ctx.input(|i| i.key_pressed(egui::Key::Enter)) => 0,
+            None => return,
+        };
         self.pending_close = None;
-        match (pending, choice) {
-            (_, Choice::Cancel) => {}
-            (Close::Tab(i), Choice::Save) => {
-                if self.save(i, ctx) {
-                    self.close_now(i);
-                }
-            }
-            (Close::Tab(i), Choice::Discard) => self.close_now(i),
-            (Close::Window, Choice::Save) => {
-                if self.save_all(ctx) {
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-            (Close::Window, Choice::Discard) => {
+        let go = match (pending, choice) {
+            (Close::Tab(i), 0) => self.save(i, ctx),
+            (_, 0) => self.save_all(ctx),
+            (_, 1) => true,
+            _ => false,
+        };
+        match pending {
+            _ if !go => self.next_root = None,
+            Close::Tab(i) => self.close_now(i),
+            Close::Folder => self.switch_folder(ctx),
+            Close::Window => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -429,12 +638,14 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let Some(step) = self.script.as_mut().and_then(script::Script::next) else {
             return;
         };
         match step {
             script::Step::Events(events) => raw.events.extend(events),
+            script::Step::Wait(_) => {}
+            script::Step::Folder(path) => self.open_folder(path, ctx),
             script::Step::Select(l1, c1, l2, c2) => {
                 if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
                     let anchor = codecraft_text::cursor::pos(&doc.buffer, l1, c1);
@@ -446,7 +657,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.tick_capture(ui);
         if self.applied != Some((self.theme, self.corners)) {
             ui.ctx().set_global_style(codecraft_theme::style(self.theme, self.corners));
@@ -455,16 +666,18 @@ impl eframe::App for App {
         let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.focused {
             self.refresh_git(ui.ctx());
+            // The watcher covers the project folder; this catches open files outside it.
+            self.check_files();
+            if self.watch.is_none() {
+                self.tree.refresh(None);
+            }
         }
         self.focused = focused;
+        self.tick_disk(ui.ctx());
+        self.tick_git(ui.ctx());
+        self.tick_folder(ui.ctx(), frame);
         self.shortcuts(ui.ctx());
         self.guard_close(ui.ctx());
-        if let Some(rx) = &self.repo_rx
-            && let Ok(repo) = rx.try_recv()
-        {
-            self.repo = repo;
-            self.repo_rx = None;
-        }
 
         let p = self.theme.palette();
         let square = self.corners == Corners::Square;
@@ -517,6 +730,7 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().frame(self.island(p.editor)).show(ui, |ui| self.editor(ui));
         self.close_dialog(ui.ctx());
+        self.conflict_dialog(ui.ctx());
     }
 }
 
@@ -554,7 +768,7 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| self.root.display().to_string());
-            icons::chip(
+            let chip = icons::chip(
                 ui,
                 &p,
                 &self.widget_style(28.0),
@@ -566,6 +780,13 @@ impl App {
                 ],
             )
             .on_hover_text(self.root.display().to_string());
+            egui::Popup::menu(&chip).show(|ui| {
+                let keys = ui.ctx().format_shortcut(&OPEN_FOLDER);
+                let button = egui::Button::new("Open folder…").shortcut_text(keys).min_size(vec2(220.0, 28.0));
+                if ui.add(button).clicked() {
+                    self.pick_folder = true;
+                }
+            });
 
             if let Some(repo) = &self.repo {
                 let branch = if repo.branch.is_empty() {
@@ -1031,11 +1252,12 @@ impl App {
 
         let Some(active) = self.active else {
             ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("Open a file from the Project tool window").color(p.muted));
+                ui.label(egui::RichText::new("Open a file from the Project tool window, or another folder with Ctrl+Shift+O").color(p.muted));
             });
             return;
         };
         let root = self.root.clone();
+        let blocked = self.dialog_open();
         let Some(tab) = self.tabs.get_mut(active) else { return };
 
         // Breadcrumbs
@@ -1061,7 +1283,7 @@ impl App {
         }
         ui.painter().hline(crumbs.x_range(), crumbs.bottom(), Stroke::new(1.0, p.line_soft));
 
-        let outcome = editor::show(ui, tab, &p, &mut self.clip);
+        let outcome = editor::show(ui, tab, &p, &mut self.clip, blocked);
         if outcome.error.is_some() {
             self.error = outcome.error;
         }
@@ -1091,20 +1313,42 @@ impl App {
         } else {
             4.0
         };
-        let mut x = bar.left() + inset;
+        let gap = if square { 0.0 } else { 2.0 };
+        let view = bar.shrink2(vec2(inset, 0.0));
+        let names: Vec<_> = self
+            .tabs
+            .iter()
+            .map(|t| ui.painter().layout_no_wrap(t.name.clone(), icons::ui_font(13.0), Color32::PLACEHOLDER))
+            .collect();
+        // Badge, name and close button with their padding.
+        let widths: Vec<f32> = names.iter().map(|g| 12.0 + 15.0 + 7.0 + g.size().x + 7.0 + 18.0 + 10.0).collect();
+        if ui.rect_contains_pointer(bar) {
+            let wheel = ui.input(|i| i.smooth_scroll_delta());
+            self.tab_scroll -= wheel.x + wheel.y;
+        }
+        // Bring the active tab into view when it, the number of tabs or the room changes, not while
+        // the user scrolls.
+        let shown = (self.active, self.tabs.len(), view.width());
+        let reveal = if self.tab_shown == shown { None } else { self.active };
+        self.tab_shown = shown;
+        self.tab_scroll = scroll_tabs(&widths, gap, view.width(), self.tab_scroll, reveal);
+        let more_right = widths.iter().map(|w| w + gap).sum::<f32>() - gap - self.tab_scroll > view.width() + 0.5;
+
+        let clip = view.intersect(ui.clip_rect());
+        let ui = &mut ui.new_child(egui::UiBuilder::new().id_salt("tabs").max_rect(view));
+        ui.set_clip_rect(clip);
+        let mut x = view.left() - self.tab_scroll;
         let top = bar.top() + inset;
         let mut close = None;
         let mut pick = None;
-        for (i, tab) in self.tabs.iter().enumerate() {
+        for (i, ((tab, g), w)) in self.tabs.iter().zip(names).zip(widths).enumerate() {
             let active = self.active == Some(i);
             let path = tab.buffer.path().map(Path::to_path_buf).unwrap_or_default();
             let change = self.change(&path);
-            let name_font = icons::ui_font(13.0);
-            let g = ui.painter().layout_no_wrap(tab.name.clone(), name_font, Color32::PLACEHOLDER);
-            let w = 12.0 + 15.0 + 7.0 + g.size().x + 7.0 + 18.0 + 10.0;
             let rect = Rect::from_min_max(pos2(x, top), pos2(x + w, bar.bottom()));
-            if rect.left() > bar.right() {
-                break;
+            x += w + gap;
+            if !rect.intersects(view) {
+                continue;
             }
             let id = ui.scope_id().with(("tab", i));
             let resp = ui.interact(rect, id, Sense::click());
@@ -1136,7 +1380,12 @@ impl App {
                 _ if active || resp.hovered() => p.text,
                 _ => p.muted,
             };
+            let name_x = rect.left() + 34.0..=rect.left() + 34.0 + g.size().x;
             ui.painter().galley(pos2(rect.left() + 34.0, y - g.size().y / 2.0), g, color);
+            if tab.buffer.is_missing() {
+                ui.painter().hline(name_x, y + 1.0, Stroke::new(1.0, color));
+                resp.clone().on_hover_text("Deleted from disk. Saving creates it again.");
+            }
             if x_resp.hovered() {
                 ui.painter().rect_filled(x_rect, r.small, p.raised);
             }
@@ -1159,13 +1408,23 @@ impl App {
             if tab.buffer.is_modified() {
                 state.push_str(", unsaved changes");
             }
+            if tab.buffer.is_missing() {
+                state.push_str(", deleted from disk");
+            }
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, format!("{}{state}", tab.name)));
             if x_resp.clicked() || resp.middle_clicked() {
                 close = Some(i);
             } else if resp.clicked() {
                 pick = Some(i);
             }
-            x += w + if square { 0.0 } else { 2.0 };
+        }
+        // Fade the sides where more tabs are hidden.
+        let edge = |left: f32| Rect::from_min_size(pos2(left, top), vec2(24.0, bar.bottom() - 1.0 - top));
+        if self.tab_scroll > 0.5 {
+            fade(ui.painter(), edge(view.left()), p.panel, Color32::TRANSPARENT);
+        }
+        if more_right {
+            fade(ui.painter(), edge(view.right() - 24.0), Color32::TRANSPARENT, p.panel);
         }
         if let Some(i) = pick {
             self.active = Some(i);
@@ -1175,6 +1434,33 @@ impl App {
             self.close(i);
         }
     }
+}
+
+/// Where the tab bar should be scrolled to: `scroll` kept within the tabs, moved just enough to show
+/// tab `reveal` whole, with a margin so the edge fade stays off it.
+fn scroll_tabs(widths: &[f32], gap: f32, view: f32, scroll: f32, reveal: Option<usize>) -> f32 {
+    const MARGIN: f32 = 28.0;
+    let total = widths.iter().map(|w| w + gap).sum::<f32>() - gap;
+    let mut scroll = scroll;
+    if let Some(i) = reveal
+        && let Some(w) = widths.get(i)
+    {
+        let left = widths.iter().take(i).map(|w| w + gap).sum::<f32>();
+        scroll = scroll.max(left + w + MARGIN - view).min(left - MARGIN);
+    }
+    scroll.min(total - view).max(0.0)
+}
+
+/// Fill `rect` with a gradient from `left` to `right`.
+fn fade(painter: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), left);
+    mesh.colored_vertex(rect.right_top(), right);
+    mesh.colored_vertex(rect.right_bottom(), right);
+    mesh.colored_vertex(rect.left_bottom(), left);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
 }
 
 /// A top-left corner drawn with `radius`, its box's top-left at `at`, 14 points a side.
@@ -1260,6 +1546,20 @@ fn install_fonts(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_bar_scrolls_to_the_active_tab_and_stays_in_range() {
+        let tabs = [100.0; 10];
+        assert_eq!(scroll_tabs(&tabs, 0.0, 400.0, 0.0, Some(1)), 0.0);
+        assert_eq!(scroll_tabs(&tabs, 0.0, 400.0, 0.0, Some(9)), 600.0);
+        assert_eq!(scroll_tabs(&tabs, 0.0, 400.0, 0.0, Some(5)), 228.0);
+        assert_eq!(scroll_tabs(&tabs, 0.0, 400.0, 600.0, Some(0)), 0.0);
+        assert_eq!(scroll_tabs(&tabs, 0.0, 400.0, 9000.0, None), 600.0);
+        assert_eq!(scroll_tabs(&tabs[..2], 0.0, 400.0, 50.0, None), 0.0);
+        assert_eq!(scroll_tabs(&[], 2.0, 400.0, 50.0, None), 0.0);
+        // A tab wider than the bar shows its start.
+        assert_eq!(scroll_tabs(&[100.0, 500.0, 100.0], 0.0, 300.0, 0.0, Some(1)), 72.0);
+    }
 
     #[test]
     fn project_initials() {

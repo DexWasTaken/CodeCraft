@@ -8,6 +8,7 @@ pub mod ops;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use ropey::Rope;
 
@@ -122,6 +123,46 @@ pub struct LineChange {
     pub added: usize,
 }
 
+/// A file's modification time and size: when neither moved, the file isn't read again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> std::io::Result<Stamp> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Stamp {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+/// A version of the file written by another program, as read by [`Buffer::check_disk`].
+#[derive(Clone, Debug)]
+pub struct DiskVersion {
+    stamp: Stamp,
+    text: String,
+}
+
+impl DiskVersion {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// What [`Buffer::check_disk`] found.
+#[derive(Debug)]
+pub enum DiskCheck {
+    /// The file holds what was last loaded or saved (or the buffer has no file).
+    Same,
+    /// Another program changed the file: pass this to [`Buffer::reload`] or [`Buffer::keep_mine`].
+    Changed(DiskVersion),
+    Missing,
+}
+
 /// An editable text document, optionally backed by a file.
 #[derive(Debug, Default)]
 pub struct Buffer {
@@ -134,6 +175,10 @@ pub struct Buffer {
     next_id: u64,
     /// The id of the undo step that was on top when the file was last loaded or saved.
     saved_id: u64,
+    /// The file's text and stamp when last loaded or saved. The rope shares its storage with `rope`.
+    disk: Rope,
+    stamp: Option<Stamp>,
+    missing: bool,
     crlf: bool,
     /// Line changes since the view last asked, oldest first.
     changes: Vec<LineChange>,
@@ -152,15 +197,92 @@ impl Buffer {
     /// Load a UTF-8 file. Refuses files over [`MAX_FILE_BYTES`] and non-UTF-8 content.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, TextError> {
         let path = path.as_ref();
-        let size = std::fs::metadata(path)?.len();
-        if size > MAX_FILE_BYTES {
-            return Err(TextError::TooLarge(size));
-        }
-        let bytes = std::fs::read(path)?;
-        let text = String::from_utf8(bytes).map_err(|_| TextError::NotUtf8)?;
-        let mut buffer = Buffer::from_text(&text);
+        // Stamped before reading, so a write that lands in between is noticed later.
+        let stamp = Stamp::of(path)?;
+        let mut buffer = Buffer::from_text(&read_text(path, stamp)?);
         buffer.path = Some(path.to_path_buf());
+        buffer.disk = buffer.rope.clone();
+        buffer.stamp = Some(stamp);
         Ok(buffer)
+    }
+
+    /// Look for changes another program made to the file. Content that can't be shown (not UTF-8, too
+    /// large) is reported as an error once per change; I/O errors are worth retrying, since the other
+    /// program may still be writing.
+    pub fn check_disk(&mut self) -> Result<DiskCheck, TextError> {
+        let Some(path) = &self.path else { return Ok(DiskCheck::Same) };
+        let stamp = match Stamp::of(path) {
+            Ok(stamp) => stamp,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.missing = true;
+                return Ok(DiskCheck::Missing);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.missing = false;
+        if self.stamp == Some(stamp) {
+            return Ok(DiskCheck::Same);
+        }
+        match read_text(path, stamp) {
+            Ok(text) if self.disk == text.as_str() => {
+                self.stamp = Some(stamp);
+                Ok(DiskCheck::Same)
+            }
+            Ok(text) => Ok(DiskCheck::Changed(DiskVersion { stamp, text })),
+            Err(e @ TextError::Io(_)) => Err(e),
+            Err(e) => {
+                self.stamp = Some(stamp);
+                Err(e)
+            }
+        }
+    }
+
+    /// The file was gone at the last [`Buffer::check_disk`]. Saving creates it again.
+    pub fn is_missing(&self) -> bool {
+        self.missing
+    }
+
+    /// Take over the version on disk as one undo step, touching only the lines between the first and
+    /// last difference. Returns `sel` moved along with its text.
+    pub fn reload(&mut self, version: DiskVersion, sel: Selection) -> Result<Selection, TextError> {
+        let old = self.text();
+        let (head, tail) = common_lines(&old, &version.text);
+        let start = old[..head].chars().count();
+        let end = self.rope.len_chars() - old[old.len() - tail..].chars().count();
+        let new = &version.text[head..version.text.len() - tail];
+        let new_end = start + new.chars().count();
+        let places = [sel.anchor, sel.head].map(|at| cursor::line_col(self, at));
+        self.replace(start..end, new, EditKind::Other, sel, sel)?;
+        // After the changed lines a position moves with its text; inside them it keeps its line and column.
+        let moved = |at: usize, (line, col): (usize, usize)| {
+            if at < start {
+                at
+            } else if at >= end {
+                at - end + new_end
+            } else {
+                cursor::pos(self, line, col)
+            }
+        };
+        let after = Selection::new(moved(sel.anchor, places[0]), moved(sel.head, places[1]));
+        if (start != end || !new.is_empty())
+            && let Some(group) = self.undo.last_mut()
+        {
+            group.after = after;
+        }
+        self.crlf = detect_crlf(&version.text);
+        self.disk = self.rope.clone();
+        self.stamp = Some(version.stamp);
+        self.saved_id = self.undo.last().map_or(0, |g| g.id);
+        self.sealed = true;
+        Ok(after)
+    }
+
+    /// Keep this text over the version on disk: the buffer counts as modified until it is saved.
+    pub fn keep_mine(&mut self, version: DiskVersion) {
+        self.disk = Rope::from_str(&version.text);
+        self.stamp = Some(version.stamp);
+        // No undo step has this id, so undoing can't make the buffer look saved.
+        self.saved_id = u64::MAX;
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -350,11 +472,16 @@ impl Buffer {
             self.rope.write_to(&mut file)?;
             std::io::Write::flush(&mut file)?;
         }
+        // The rename keeps the stamp; reading it first means a later write by another program still shows.
+        let stamp = Stamp::of(&tmp).ok();
         if let Err(e) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
         self.path = Some(path);
+        self.disk = self.rope.clone();
+        self.stamp = stamp;
+        self.missing = false;
         self.saved_id = self.undo.last().map_or(0, |g| g.id);
         self.sealed = true;
         Ok(())
@@ -376,6 +503,32 @@ impl Buffer {
         let (removed, added) = if delta < 0 { (1 + delta.unsigned_abs(), 1) } else { (1, 1 + delta as usize) };
         self.changes.push(LineChange { first, removed, added });
     }
+}
+
+fn read_text(path: &Path, stamp: Stamp) -> Result<String, TextError> {
+    if stamp.len > MAX_FILE_BYTES {
+        return Err(TextError::TooLarge(stamp.len));
+    }
+    String::from_utf8(std::fs::read(path)?).map_err(|_| TextError::NotUtf8)
+}
+
+/// Bytes of whole lines that `a` and `b` share at the start and, after those, at the end.
+fn common_lines(a: &str, b: &str) -> (usize, usize) {
+    let head: usize = a
+        .split_inclusive('\n')
+        .zip(b.split_inclusive('\n'))
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len())
+        .sum();
+    let (a, b) = (&a[head..], &b[head..]);
+    let tail = a
+        .split_inclusive('\n')
+        .rev()
+        .zip(b.split_inclusive('\n').rev())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len())
+        .sum();
+    (head, tail)
 }
 
 fn detect_crlf(text: &str) -> bool {
@@ -504,6 +657,116 @@ mod tests {
         let back = Buffer::open(&path).unwrap();
         assert_eq!(back.text(), b.text());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file in the temp folder that is removed again when the test ends.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(name: &str, text: &str) -> TempFile {
+            let path = std::env::temp_dir().join(format!("codecraft-{name}-{}.txt", std::process::id()));
+            std::fs::write(&path, text).unwrap();
+            TempFile(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn changed(b: &mut Buffer) -> DiskVersion {
+        let found = match b.check_disk().unwrap() {
+            DiskCheck::Changed(v) => Some(v),
+            _ => None,
+        };
+        found.unwrap()
+    }
+
+    #[test]
+    fn reloading_is_one_undo_step_and_keeps_the_caret_on_its_text() {
+        let file = TempFile::new("reload", "one\ntwo\nthree\n");
+        let mut b = Buffer::open(&file.0).unwrap();
+        assert!(matches!(b.check_disk(), Ok(DiskCheck::Same)));
+        std::fs::write(&file.0, "one\nnew\nlines\ntwo\nthree\n").unwrap();
+        let version = changed(&mut b);
+        // The caret is on the "h" of "three".
+        let sel = b.reload(version, Selection::caret(9)).unwrap();
+        assert_eq!(b.text(), "one\nnew\nlines\ntwo\nthree\n");
+        assert_eq!(b.char(sel.head), Some('h'));
+        assert!(!b.is_modified());
+        assert!(matches!(b.check_disk(), Ok(DiskCheck::Same)));
+        assert_eq!(b.undo(), Some(Selection::caret(9)));
+        assert_eq!(b.text(), "one\ntwo\nthree\n");
+        assert!(b.is_modified());
+        assert_eq!(b.redo(), Some(sel));
+        assert!(!b.is_modified());
+    }
+
+    #[test]
+    fn reloading_handles_shrinking_repeated_and_unterminated_lines() {
+        for (old, new) in [
+            ("a\na\na\n", "a\n"),
+            ("a\n", "a\na\na"),
+            ("é\r\nb", "é\nb"),
+            ("x", ""),
+            ("", "x\n"),
+            ("a\nb", "b"),
+        ] {
+            let file = TempFile::new("shapes", old);
+            let mut b = Buffer::open(&file.0).unwrap();
+            let end = b.len_chars();
+            let version = DiskVersion {
+                stamp: Stamp { modified: None, len: 0 },
+                text: new.to_owned(),
+            };
+            let sel = b.reload(version, Selection::new(0, end)).unwrap();
+            assert_eq!(b.text(), new);
+            assert!(sel.head <= b.len_chars() && sel.anchor <= b.len_chars());
+            b.undo();
+            assert_eq!(b.text(), old);
+        }
+    }
+
+    #[test]
+    fn keeping_mine_stays_modified_until_saved_and_asks_only_once() {
+        let file = TempFile::new("keep", "base");
+        let mut b = Buffer::open(&file.0).unwrap();
+        type_at(&mut b, 4, "!");
+        std::fs::write(&file.0, "theirs, longer").unwrap();
+        let version = changed(&mut b);
+        b.keep_mine(version);
+        assert!(matches!(b.check_disk(), Ok(DiskCheck::Same)));
+        b.undo();
+        assert_eq!(b.text(), "base");
+        assert!(b.is_modified());
+        b.save().unwrap();
+        assert!(!b.is_modified());
+        assert!(matches!(b.check_disk(), Ok(DiskCheck::Same)));
+        assert_eq!(std::fs::read_to_string(&file.0).unwrap(), "base");
+    }
+
+    #[test]
+    fn a_deleted_file_is_noticed_and_saving_brings_it_back() {
+        let file = TempFile::new("gone", "text");
+        let mut b = Buffer::open(&file.0).unwrap();
+        std::fs::remove_file(&file.0).unwrap();
+        assert!(matches!(b.check_disk(), Ok(DiskCheck::Missing)));
+        assert!(b.is_missing() && !b.is_modified());
+        b.save().unwrap();
+        assert!(!b.is_missing());
+        assert!(matches!(b.check_disk(), Ok(DiskCheck::Same)));
+    }
+
+    #[test]
+    fn unreadable_changes_are_reported_once() {
+        let file = TempFile::new("unreadable", "text");
+        let mut b = Buffer::open(&file.0).unwrap();
+        std::fs::write(&file.0, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(matches!(b.check_disk(), Err(TextError::NotUtf8)));
+        assert!(matches!(b.check_disk(), Ok(DiskCheck::Same)));
+        assert_eq!(b.text(), "text");
     }
 
     #[test]

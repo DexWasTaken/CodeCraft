@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use codecraft_text::{Buffer, EditKind, Selection, cursor, ops};
+use codecraft_text::{Buffer, DiskCheck, DiskVersion, EditKind, Selection, TextError, cursor, ops};
 use codecraft_theme::Palette;
 use egui::text::{CCursor, LayoutJob};
 use egui::{Color32, Event, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -74,6 +74,8 @@ pub struct Doc {
     scroll: Vec2,
     view: Vec2,
     picker: Option<Picker>,
+    /// Another program changed the file while this tab had unsaved changes; the user has to choose.
+    pub conflict: Option<DiskVersion>,
 }
 
 /// The clipboard text the last whole-line copy put there, so pasting it inserts a line.
@@ -107,19 +109,46 @@ impl Doc {
             scroll: Vec2::ZERO,
             view: Vec2::ZERO,
             picker: None,
+            conflict: None,
         };
-        doc.reload_head();
+        doc.set_head(git::head_lines(path));
         doc
+    }
+
+    /// Pick up changes other programs made to the file: reload it, or with unsaved changes set
+    /// `conflict` instead.
+    pub fn check_disk(&mut self) -> Result<(), TextError> {
+        self.conflict = None;
+        if let DiskCheck::Changed(version) = self.buffer.check_disk()? {
+            if self.buffer.is_modified() && version.text() != self.buffer.text() {
+                self.conflict = Some(version);
+            } else {
+                self.reload(version)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the text with the version on disk, as one undo step. The view stays where it is.
+    pub fn reload(&mut self, version: DiskVersion) -> Result<(), TextError> {
+        // The picker's place in the text may be gone.
+        self.picker = None;
+        self.sel = self.buffer.reload(version, self.sel)?;
+        self.preferred = None;
+        self.sync();
+        Ok(())
     }
 
     pub fn path(&self) -> Option<&Path> {
         self.buffer.path()
     }
 
-    /// Re-read the committed version (after a save or a commit) and redo the change bars.
-    pub fn reload_head(&mut self) {
-        self.head = self.path().and_then(git::head_lines);
-        self.update_marks();
+    /// Take the file's committed lines and redo the change bars.
+    pub fn set_head(&mut self, head: Option<Vec<String>>) {
+        if self.head != head || self.marks.is_empty() {
+            self.head = head;
+            self.update_marks();
+        }
     }
 
     fn update_marks(&mut self) {
@@ -236,8 +265,9 @@ pub struct Outcome {
     pub error: Option<String>,
 }
 
-/// Draw `doc` in the rest of `ui` and apply this frame's input to it.
-pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip) -> Outcome {
+/// Draw `doc` in the rest of `ui` and apply this frame's input to it. With `blocked` a dialog is
+/// open and the keyboard belongs to it.
+pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, blocked: bool) -> Outcome {
     let mut out = Outcome::default();
     if let Some(due) = doc.marks_due {
         if Instant::now() >= due {
@@ -250,13 +280,18 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip) -> Out
     let id = egui::Id::unique("code-editor");
     let window_focused = ui.input(|i| i.focused);
     match ui.memory(egui::Memory::focused) {
+        _ if blocked => {
+            ui.memory_mut(|m| m.surrender_focus(id));
+            // Take the keyboard back once the dialog is gone.
+            doc.focus = true;
+        }
         Some(f) if f == id => doc.had_focus = true,
         Some(_) => doc.had_focus = false,
         None if doc.had_focus && window_focused => doc.focus = true,
         None => {}
     }
     let focused = ui.memory(|m| m.has_focus(id));
-    if doc.focus {
+    if doc.focus && !blocked {
         ui.memory_mut(|m| m.request_focus(id));
         doc.focus = false;
         doc.blink_from = Instant::now();

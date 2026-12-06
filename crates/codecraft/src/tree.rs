@@ -1,5 +1,6 @@
 //! The project tree: folders load their children the first time they are opened.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use codecraft_theme::Palette;
@@ -9,7 +10,7 @@ use crate::git::{Change, Repo};
 use crate::icons::{self, Icon};
 
 /// Folders that are never worth listing in the tree.
-const SKIP: [&str; 4] = [".git", "target", "node_modules", "__pycache__"];
+pub const SKIP: [&str; 4] = [".git", "target", "node_modules", "__pycache__"];
 const ROW_H: f32 = 24.0;
 const INDENT: f32 = 16.0;
 
@@ -47,10 +48,21 @@ impl Node {
         }
     }
 
-    fn load(&mut self) {
-        if self.children.is_some() {
-            return;
+    /// Re-read the folders already listed, only those in `dirs` when given. Open folders stay open.
+    pub fn refresh(&mut self, dirs: Option<&BTreeSet<PathBuf>>) {
+        let Some(mut list) = self.children.take() else { return };
+        if dirs.is_none_or(|d| d.contains(&self.path)) {
+            let mut known: HashMap<(String, bool), Node> = list.into_iter().map(|n| ((n.name.clone(), n.dir), n)).collect();
+            let fresh = self.read().into_iter();
+            list = fresh.map(|n| known.remove(&(n.name.clone(), n.dir)).unwrap_or(n)).collect();
         }
+        for child in &mut list {
+            child.refresh(dirs);
+        }
+        self.children = Some(list);
+    }
+
+    fn read(&self) -> Vec<Node> {
         let mut list: Vec<Node> = std::fs::read_dir(&self.path)
             .into_iter()
             .flatten()
@@ -71,7 +83,7 @@ impl Node {
             })
             .collect();
         list.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-        self.children = Some(list);
+        list
     }
 
     /// Draw this node and its open descendants. A clicked file is written to `open`.
@@ -138,12 +150,43 @@ impl Node {
             }
         }
         if self.dir && self.open {
-            self.load();
-            if let Some(children) = &mut self.children {
-                for child in children {
-                    child.show(ui, look, depth + 1, open);
-                }
+            if self.children.is_none() {
+                self.children = Some(self.read());
+            }
+            for child in self.children.iter_mut().flatten() {
+                child.show(ui, look, depth + 1, open);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_follows_the_disk_and_keeps_folders_open() {
+        let root = std::env::temp_dir().join(format!("codecraft-tree-{}", std::process::id()));
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("old.txt"), "").unwrap();
+        let mut node = Node::root(&root);
+        node.children = Some(node.read());
+        let folder = &mut node.children.as_mut().unwrap()[0];
+        folder.open = true;
+        folder.children = Some(folder.read());
+
+        std::fs::remove_file(root.join("old.txt")).unwrap();
+        std::fs::write(root.join("new.txt"), "").unwrap();
+        std::fs::write(sub.join("inner.txt"), "").unwrap();
+        let names = |n: &Node| n.children.iter().flatten().map(|c| c.name.clone()).collect::<Vec<_>>();
+        node.refresh(Some(&BTreeSet::from([root.clone()])));
+        assert_eq!(names(&node), ["sub", "new.txt"]);
+        let folder = &node.children.as_ref().unwrap()[0];
+        assert!(folder.open);
+        assert!(names(folder).is_empty());
+        node.refresh(None);
+        assert_eq!(names(&node.children.as_ref().unwrap()[0]), ["inner.txt"]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
