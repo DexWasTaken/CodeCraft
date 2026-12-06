@@ -1,0 +1,23 @@
+[package]
+name = "codecraft"
+description = "The CodeCraft IDE desktop app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "codecraft"
+path = "src/main.rs"
+
+[dependencies]
+codecraft-text.workspace = true
+codecraft-theme.workspace = true
+egui.workspace = true
+eframe.workspace = true
+egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[lints]
+workspace = true

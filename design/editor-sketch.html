@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Editor screen sketch</title>
+<style>
+:root{
+  --shell:#072219; --panel:#0B3126; --add:#5BE0B0; --del:#E3E9E7; --editor:#0F3D30; --raised:#14493A; --hover:#17513F;
+  --line:#1E5C48; --line-soft:#174D3C;
+  --text:#E8F3EE; --muted:#9CC2B3; --faint:#94BCAC;
+  --mint:#A8EAD3; --yellow:#FFD54A; --grey:#D0D7D5; --white:#FFFFFF;
+  --accent:#5BE0B0; --accent-deep:#0E8C60;
+  --select:#1F6B52; --select-soft:#185A45; --caretline:#123F33;
+  --error:#FF9384; --warn:#FFD54A;
+  --k:#7FDDBA; --s:#F2D16B; --t:#9AD9EE; --n:#F5B48A; --c:#86AE9E; --f:#FFFFFF; --p:#D9C7FF;
+  --mod:#FFD54A; --mod-ink:#FFD54A; --add-ink:#5BE0B0; --indicator:#A8EAD3; --link:#A8EAD3; --link-line:#4F9C82;
+  --ln-no:#86B09F; --bulb:#FFD54A; --hint-bg:#185443; --hint-ink:#A9CDBE; --caret:#FFD54A; --match:#1E5E4A;
+  --ok:#5BE0B0; --scroll:#2A6B56; --on-error:#3A0D08; --on-select:#FFFFFF;
+  --shadow:0 12px 28px rgba(2,18,13,.55),0 2px 6px rgba(2,18,13,.4);
+  color-scheme:dark;
+  --ui:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+  --mono:"Cascadia Code","Cascadia Mono",Consolas,ui-monospace,monospace;
+  --r1:4px; --r2:6px; --r3:8px; --r-panel:0px;
+}
+/* Corner styles. Square: sharp, panels joined edge to edge. Standard (default): panels float as islands with soft corners. Rounded: islands with large radii and pill selections. */
+:root[data-corners=square]{--r1:0px; --r2:0px; --r3:0px; --r-panel:0px}
+:root[data-corners=standard]{--r1:4px; --r2:6px; --r3:8px; --r-panel:8px}
+:root[data-corners=rounded]{--r1:8px; --r2:12px; --r3:16px; --r-panel:16px}
+:root[data-corners=standard] .work{gap:5px;padding:5px 0 5px}
+:root[data-corners=rounded] .work{gap:8px;padding:8px 0 8px}
+:root:not([data-corners=square]) .project,:root:not([data-corners=square]) .editor,:root:not([data-corners=square]) .bottom{border-radius:var(--r-panel);overflow:hidden;border:1px solid var(--line-soft)}
+:root:not([data-corners=square]) .stripe,:root:not([data-corners=square]) .top,:root:not([data-corners=square]) .status{border:0}
+:root:not([data-corners=square]) .tabs{padding:4px 4px 0;gap:2px}
+:root:not([data-corners=square]) .tab{border-right:0;border-radius:var(--r2) var(--r2) 0 0}
+:root:not([data-corners=square]) .tab[aria-selected=true]::after{left:8px;right:8px;border-radius:2px}
+:root[data-corners=rounded] .tree li,:root[data-corners=rounded] .tests li{margin:0 8px;border-radius:999px;padding-right:14px}
+:root[data-corners=rounded] .btab,:root[data-corners=rounded] .runcfg,:root[data-corners=rounded] .widget,:root[data-corners=rounded] .legend{border-radius:999px}
+:root[data-corners=rounded] .tabs{padding:6px 6px 0}
+:root[data-corners=square] .tab[aria-selected=true]::after{height:2px}
+/* Dark theme: neutral charcoal; brand greens only on accents (selection, active tab, run, added) */
+:root[data-theme=dark]{
+  --shell:#2A2C30; --panel:#222327; --editor:#1C1D20; --raised:#2B2D31; --hover:#33353A;
+  --line:#3A3C41; --line-soft:#303236;
+  --text:#DFE1E5; --muted:#A3A7AF; --faint:#9A9EA6;
+  --select:#1E5A45; --select-soft:#1F4337; --caretline:#232528;
+  --error:#F28B82; --warn:#E8BE4E;
+  --mod:#E2B33C; --mod-ink:#E8BE4E; --add:#4FCB97; --add-ink:#5BD6A2; --del:#8E939B;
+  --indicator:#5BE0B0; --link:#7FDDBA; --link-line:#3E7A63;
+  --ln-no:#82868E; --bulb:#FFD54A; --hint-bg:#2C2E33; --hint-ink:#A9ADB5; --caret:#FFD54A; --match:#2F4A3F;
+  --ok:#5BD6A2; --scroll:#46494F; --on-error:#3A0D08; --on-select:#FFFFFF;
+  --shadow:0 12px 28px rgba(0,0,0,.5),0 2px 6px rgba(0,0,0,.35);
+  --k:#6FD3AA; --s:#E2C27A; --t:#7DC4E4; --n:#E59A73; --c:#878C95; --f:#F0F1F3; --p:#C4A7F0;
+  color-scheme:dark;
+}
+/* Forest theme (the :root defaults above) is the icon's green window. */
+/* Light theme: same green family, inverted planes (darkest shell becomes the deepest tint) */
+:root[data-theme=light]{
+  --shell:#DCEDE5; --panel:#EAF5F0; --editor:#FAFDFB; --raised:#FFFFFF; --hover:#D4E9DF;
+  --line:#BCD8CC; --line-soft:#CFE3DA;
+  --text:#0E3328; --muted:#3F6457; --faint:#4F7366;
+  --select:#BDE7D6; --select-soft:#D0EEE2; --caretline:#EEF7F2;
+  --error:#C2362B; --warn:#8A5A00;
+  --mod:#C08A00; --mod-ink:#8F5E00; --add:#16A472; --add-ink:#0B7350; --del:#8C9A95;
+  --indicator:#0E8C60; --link:#0B7350; --link-line:#7FBFA6;
+  --ln-no:#557A6D; --bulb:#B07800; --hint-bg:#E1EFE8; --hint-ink:#3F6457; --caret:#A06A00; --match:#CDEBDD;
+  --ok:#0B7A54; --scroll:#A9CBBE; --on-error:#FFFFFF; --on-select:#0E3328;
+  --shadow:0 12px 28px rgba(14,51,40,.16),0 2px 6px rgba(14,51,40,.10);
+  --k:#0A6E4C; --s:#8A5A00; --t:#1D6A94; --n:#A64B17; --c:#52766A; --f:#0E3328; --p:#6A48B0;
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--shell);color:var(--text);font:13px/1.4 var(--ui);overflow:hidden}
+::selection{background:var(--select);color:var(--on-select)}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--indicator);outline-offset:-2px;border-radius:var(--r2)}
+svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.app{display:grid;height:100vh;grid-template-rows:40px 1fr 24px;grid-template-columns:40px 1fr 40px}
+
+/* Toolbar */
+.top{grid-column:1/-1;display:flex;align-items:center;gap:4px;padding:0 8px 0 6px;background:var(--shell);border-bottom:1px solid var(--line-soft)}
+.mark{width:26px;height:26px;border-radius:7px;background:linear-gradient(135deg,#5BE0B0,#0E8C60);display:grid;place-items:center;margin-right:6px}
+.mark span{width:16px;height:13px;border-radius:3px;background:#0F3D30;display:block;position:relative}
+.mark span::before{content:"";position:absolute;left:3px;top:3px;width:3px;height:3px;border-radius:50%;background:var(--yellow);box-shadow:4px 0 var(--mint),8px 0 var(--grey)}
+.widget{display:flex;align-items:center;gap:6px;height:28px;padding:0 8px;border-radius:var(--r2);color:var(--text);white-space:nowrap}
+.widget:hover{background:var(--hover)}
+.widget .sub{color:var(--muted)}
+.widget.proj{font-weight:600}
+.proj .badge{width:20px;height:20px;border-radius:var(--r2);background:#0B7A54;color:var(--white);display:grid;place-items:center;font-size:11px;font-weight:700}
+.legend{display:flex;align-items:center;gap:10px;height:28px;padding:0 10px;margin-left:6px;border-radius:var(--r2);color:var(--muted);font-variant-numeric:tabular-nums}
+.legend:hover{background:var(--hover)}
+.legend b{font-weight:600;color:var(--text);display:flex;align-items:center;gap:5px}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+.d-mod{background:var(--mod)}.d-add{background:var(--add)}.d-del{background:var(--del)}
+.spacer{flex:1}
+.runcfg{display:flex;align-items:center;gap:6px;height:28px;padding:0 8px;border-radius:var(--r2);background:var(--panel);border:1px solid var(--line-soft)}
+.runcfg .tsdot{width:16px;height:16px;border-radius:4px;background:#2F74C0;color:#fff;font:700 9px/16px var(--ui);text-align:center}
+.ib{width:30px;height:30px;border-radius:var(--r2);display:grid;place-items:center;color:var(--muted)}
+.ib:hover{background:var(--hover);color:var(--text)}
+.ib.run{color:var(--ok)}
+.ib.dbg{color:var(--indicator)}
+.ib.active{background:var(--raised);color:var(--text)}
+.sep{width:1px;height:18px;background:var(--line-soft);margin:0 4px}
+
+/* Stripes */
+.stripe{display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px 0;background:var(--shell)}
+.stripe.left{border-right:1px solid var(--line-soft)}
+.stripe.right{border-left:1px solid var(--line-soft)}
+.stripe .grow{flex:1}
+.stripe .ib{width:30px;height:30px;position:relative}
+.stripe .ib .count{position:absolute;right:1px;top:1px;min-width:13px;height:13px;border-radius:7px;background:var(--error);color:var(--on-error);font:700 9px/13px var(--ui);text-align:center;padding:0 3px}
+
+/* Main work area */
+.work{display:grid;grid-template-columns:264px 1fr;grid-template-rows:1fr 232px;min-height:0;min-width:0}
+.panel{background:var(--panel);min-height:0;display:flex;flex-direction:column}
+.panel-head{height:34px;display:flex;align-items:center;gap:6px;padding:0 8px 0 12px;color:var(--text);font-weight:600;flex:none}
+.panel-head .ttl{display:flex;align-items:center;gap:4px}
+.panel-head .ib{width:24px;height:24px}
+.panel-head svg.i{width:14px;height:14px}
+
+/* Project tree */
+.project{grid-row:1;border-right:1px solid var(--line-soft)}
+.tree{list-style:none;margin:0;padding:2px 0 8px;overflow:auto}
+.tree li{display:flex;align-items:center;gap:5px;height:24px;padding-right:10px;white-space:nowrap;color:var(--text);cursor:default}
+.tree li:hover{background:var(--hover)}
+.tree li[aria-selected=true]{background:var(--select-soft)}
+[aria-selected=true] .chev{color:var(--muted)}
+.tree .chev{width:14px;height:14px;color:var(--faint)}
+.tree .nochev{width:14px;flex:none}
+.tree .fi{width:16px;height:16px;flex:none;display:grid;place-items:center}
+.tree .dim{color:var(--faint)}
+.tree .mod{color:var(--mod-ink)}
+.tree .add{color:var(--add-ink)}
+.tree .mod::before,.tree .add::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:6px;vertical-align:1px;background:currentColor}
+.tree .muted{color:var(--muted)}
+.ft{font:700 9px/1 var(--ui);width:15px;height:15px;border-radius:3px;display:grid;place-items:center}
+.ft.ts{background:#2F74C0;color:#fff}.ft.py{background:#3B6FA3;color:#FFE873}.ft.js{background:#E9CF4B;color:#2b2500}
+.ft.json{background:transparent;color:var(--s);border:1px solid var(--line)}
+.ft.md{background:transparent;color:var(--muted);border:1px solid var(--line)}
+
+/* Editor */
+.editor{grid-row:1;grid-column:2;background:var(--editor);display:flex;flex-direction:column;min-width:0;min-height:0}
+.tabs{display:flex;height:36px;flex:none;background:var(--panel);border-bottom:1px solid var(--line-soft)}
+.tab{display:flex;align-items:center;gap:7px;padding:0 10px 0 12px;height:100%;color:var(--muted);border-right:1px solid var(--line-soft);position:relative;white-space:nowrap}
+.tab:hover{color:var(--text);background:var(--hover)}
+.tab[aria-selected=true]{background:var(--editor);color:var(--text)}
+.tab[aria-selected=true]::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--indicator)}
+.tab .x{width:18px;height:18px;border-radius:var(--r1);display:grid;place-items:center;color:var(--faint)}
+.tab .x:hover{background:var(--raised);color:var(--text)}
+.tab .x svg{width:12px;height:12px}
+.tab.mod .nm{color:var(--mod-ink)}
+.tab.add .nm{color:var(--add-ink)}
+.tabs .rest{flex:1}
+.crumbs{height:28px;flex:none;display:flex;align-items:center;gap:2px;padding:0 12px;color:var(--muted);border-bottom:1px solid var(--line-soft);font-size:12px}
+.crumbs svg.i{width:12px;height:12px;color:var(--faint)}
+.crumbs .sym{color:var(--text)}
+.crumbs .k{color:var(--k)}
+.code{flex:1;overflow:hidden;position:relative;font:13.5px/22px var(--mono);font-variant-ligatures:contextual;padding-top:6px}
+.ln{display:grid;grid-template-columns:52px 18px 14px 6px 1fr;height:22px;align-items:center;white-space:pre}
+.ln .no{text-align:right;color:var(--ln-no);padding-right:4px;font-variant-numeric:tabular-nums}
+.ln.cur{background:var(--caretline)}
+.ln.cur .no{color:var(--text)}
+.ln .mk,.ln .fd{display:grid;place-items:center;height:100%}
+.ln .fd svg{width:12px;height:12px;color:var(--faint);opacity:.0}
+.code:hover .ln .fd svg,.ln .fd.always svg{opacity:1}
+.ln .vc{height:100%;position:relative}
+.ln .vc.mod::before,.ln .vc.add::before{content:"";position:absolute;left:1px;top:0;bottom:0;width:4px;border-radius:1px}
+.ln .vc.mod::before{background:var(--mod)}
+.ln .vc.add::before{background:var(--add)}
+.ln .vc.del::after{content:"";position:absolute;left:0;bottom:-5px;border-left:9px solid var(--del);border-top:5px solid transparent;border-bottom:5px solid transparent;z-index:1}
+.ln .tx{padding-left:10px;color:var(--text);position:relative}
+.bp{width:12px;height:12px;border-radius:50%;background:#E5584A;box-shadow:0 0 0 2px rgba(229,88,74,.18)}
+.bulb{color:var(--bulb)}
+.bulb svg{width:14px;height:14px}
+.k{color:var(--k)}.s{color:var(--s)}.t{color:var(--t)}.n{color:var(--n)}.c{color:var(--c);font-style:italic}.f{color:var(--f);font-weight:600}.p{color:var(--p)}.o{color:var(--muted)}
+.unused{color:var(--faint);text-decoration:underline wavy var(--warn);text-decoration-thickness:1px;text-underline-offset:4px}
+.hint{font:11.5px/16px var(--ui);color:var(--hint-ink);background:var(--hint-bg);border-radius:var(--r1);padding:0 5px;margin:0 2px;vertical-align:1px}
+.caret{display:inline-block;width:2px;height:18px;background:var(--caret);vertical-align:-4px;margin-left:-1px;animation:blink 1.06s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+@media (prefers-reduced-motion:reduce){.caret{animation:none}}
+.match{background:var(--match);border-radius:2px}
+
+/* Theme picker */
+.themes{position:fixed;top:40px;right:84px;width:220px;background:var(--raised);border:1px solid var(--line);border-radius:var(--r3);box-shadow:var(--shadow);padding:4px;z-index:20}
+.themes[hidden]{display:none}
+.themes h2{margin:0;padding:8px 8px 6px;font:600 12px/1.4 var(--ui);color:var(--muted)}
+.themes [role=menuitemradio]{display:flex;width:100%;align-items:center;gap:10px;height:30px;padding:0 8px;border-radius:var(--r2);color:var(--text);text-align:left}
+.themes [role=menuitemradio]:hover,.themes [role=menuitemradio]:focus-visible{background:var(--hover);outline:0}
+.themes [role=menuitemradio][aria-checked=true]{background:var(--select)}
+.themes [aria-checked=true] .num{color:var(--text)}
+.themes .num{width:10px;color:var(--muted);font-variant-numeric:tabular-nums}
+.themes .sw{margin-left:auto;display:flex;gap:3px}
+.themes hr{border:0;border-top:1px solid var(--line-soft);margin:4px 2px}
+.themes .cn{width:14px;height:14px;border:1.75px solid var(--muted);border-right:0;border-bottom:0;flex:none;margin-left:auto}
+.themes [aria-checked=true] .cn{border-color:var(--text)}
+.themes .cn.sq{border-radius:0}.themes .cn.st{border-radius:5px 0 0 0}.themes .cn.rd{border-radius:14px 0 0 0}
+.themes .sw i{width:10px;height:10px;border-radius:3px;border:1px solid rgba(127,127,127,.35)}
+
+/* Quick-fix popup */
+.qf{position:absolute;left:188px;top:100px;width:372px;background:var(--raised);border:1px solid var(--line);border-radius:var(--r3);box-shadow:var(--shadow);padding:4px;font:13px/1.4 var(--ui);z-index:5}
+.qf .why{display:flex;gap:8px;align-items:flex-start;padding:8px 8px 9px;color:var(--muted);border-bottom:1px solid var(--line-soft);margin-bottom:4px;font-size:12px}
+.qf .why svg{color:var(--warn);margin-top:1px;width:14px;height:14px}
+.qf .why b{color:var(--text);font-weight:600}
+.qf [role=option]{display:flex;align-items:center;gap:8px;height:28px;padding:0 8px;border-radius:var(--r2);color:var(--text)}
+.qf [role=option] svg{width:14px;height:14px;color:var(--muted)}
+.qf [role=option][aria-selected=true]{background:var(--select)}
+.qf [role=option][aria-selected=true] svg{color:var(--indicator)}
+.qf [role=option] .kb{margin-left:auto;color:var(--muted);font-size:11.5px}
+.qf hr{border:0;border-top:1px solid var(--line-soft);margin:4px 2px}
+.qf .foot{display:flex;gap:14px;padding:6px 8px 3px;color:var(--faint);font-size:11.5px}
+.kbd{font:600 10.5px/1 var(--ui);color:var(--text);background:var(--panel);border:1px solid var(--line);box-shadow:0 1px 0 var(--line);border-radius:var(--r1);padding:2px 4px;margin-right:3px}
+
+/* Bottom tool window */
+.bottom{grid-row:2;grid-column:1/-1;border-top:1px solid var(--line)}
+.bottom .panel-head{gap:2px;padding-left:6px}
+.btab{height:28px;display:flex;align-items:center;gap:6px;padding:0 10px;border-radius:var(--r2);color:var(--muted);font-weight:500}
+.btab:hover{background:var(--hover);color:var(--text)}
+.btab[aria-selected=true]{background:var(--raised);color:var(--text)}
+.btab .cnt{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.btab.err .cnt{color:var(--error)}
+.runbody{flex:1;display:grid;grid-template-columns:40px 300px 1fr;min-height:0;border-top:1px solid var(--line-soft)}
+.runtools{display:flex;flex-direction:column;align-items:center;gap:2px;padding-top:6px;border-right:1px solid var(--line-soft)}
+.runtools .ib{width:28px;height:28px}
+.tests{list-style:none;margin:0;padding:6px 0;overflow:auto;border-right:1px solid var(--line-soft)}
+.tests li{display:flex;align-items:center;gap:6px;height:24px;padding-right:10px;white-space:nowrap}
+.tests li:hover{background:var(--hover)}
+.tests li[aria-selected=true]{background:var(--select-soft)}
+.tests li[aria-selected=true] .ms,[aria-selected=true] .dim{color:var(--text)}
+.tests .ms{margin-left:auto;color:var(--faint);font-variant-numeric:tabular-nums;font-size:12px}
+.ok{color:var(--ok)}.bad{color:var(--error)}
+.tests svg.i{width:14px;height:14px}
+.console{padding:8px 14px;font:12.5px/20px var(--mono);overflow:auto;color:var(--text)}
+.console .sum{font:13px/20px var(--ui);display:flex;gap:14px;align-items:center;margin-bottom:6px}
+.console .sum .bad,.console .sum .ok{font-weight:600}
+.console .exp{color:var(--ok)}.console .rec{color:var(--error)}
+.console a{color:var(--link);text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--link-line)}
+.console a:hover{color:var(--text)}
+.console .dim{color:var(--faint)}
+
+/* Status bar */
+.status{grid-column:1/-1;display:flex;align-items:center;gap:2px;padding:0 8px;background:var(--shell);border-top:1px solid var(--line-soft);color:var(--muted);font-size:12px;white-space:nowrap}
+.status .seg{height:20px;display:flex;align-items:center;gap:5px;padding:0 7px;border-radius:var(--r1)}
+.status .seg:hover{background:var(--hover);color:var(--text)}
+.status svg.i{width:12px;height:12px}
+.status .path{color:var(--muted)}
+.status .path b{color:var(--text);font-weight:500}
+.status .lsp .dot{width:7px;height:7px;background:var(--ok)}
+.status .warn{color:var(--warn)}
+
+/* scrollbars */
+@media (max-height:850px){.work{grid-template-rows:1fr 196px}}
+*{scrollbar-width:thin;scrollbar-color:var(--scroll) transparent}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-chev-d" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-chev-r" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+    <symbol id="i-branch" viewBox="0 0 24 24"><line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L7.5 3.64A1 1 0 0 0 6 4.5Z"/></symbol>
+    <symbol id="i-bug" viewBox="0 0 24 24"><path d="m8 2 1.88 1.88M14.12 3.88 16 2M9 7.13v-1a3 3 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9M6.53 9C4.6 8.8 3 7.1 3 5M6 13H2M3 21c0-2.1 1.7-3.9 3.8-4M20.97 5c0 2.1-1.6 3.8-3.5 4M22 13h-4M17.2 17c2.1.1 3.8 1.9 3.8 4"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-files" viewBox="0 0 24 24"><path d="M15 2H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7Z"/><path d="M15 2v5h5"/><path d="M3 7.6v12.8A1.6 1.6 0 0 0 4.6 22h9.8"/></symbol>
+    <symbol id="i-commit" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><line x1="3" x2="9" y1="12" y2="12"/><line x1="15" x2="21" y1="12" y2="12"/></symbol>
+    <symbol id="i-struct" viewBox="0 0 24 24"><path d="M21 12h-8M21 6H8M21 18h-8M3 6v4c0 1.1.9 2 2 2h3M3 10v6c0 1.1.9 2 2 2h3"/></symbol>
+    <symbol id="i-term" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4M12 17h.01"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></symbol>
+    <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5M9 18h6M10 22h4"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8.5 12 2.5 2.5 4.5-5"/></symbol>
+    <symbol id="i-xc" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/></symbol>
+    <symbol id="i-rerun" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-wand" viewBox="0 0 24 24"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72M14 7l3 3"/></symbol>
+    <symbol id="i-eyeoff" viewBox="0 0 24 24"><path d="M10.7 5.08A10.75 10.75 0 0 1 22 12a10.5 10.5 0 0 1-1.65 2.6M6.6 6.6A10.6 10.6 0 0 0 2 12a10.75 10.75 0 0 0 15.4 5.4M2 2l20 20M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></symbol>
+    <symbol id="i-roller" viewBox="0 0 24 24"><rect width="16" height="6" x="2" y="2" rx="2"/><path d="M10 16v-2a2 2 0 0 1 2-2h8a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect width="4" height="6" x="8" y="16" rx="1"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+    <symbol id="i-git" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/></symbol>
+  </defs>
+</svg>
+
+<div class="app">
+  <!-- Toolbar -->
+  <header class="top" role="toolbar" aria-label="Main toolbar">
+    <div class="mark" aria-hidden="true"><span></span></div>
+    <button class="widget proj" aria-label="Project: fieldnotes"><span class="badge">FN</span>fieldnotes<svg class="i" style="width:14px;height:14px;color:var(--faint)"><use href="#i-chev-d"/></svg></button>
+    <button class="widget" aria-label="Branch: feat/sync-retry"><svg class="i"><use href="#i-branch"/></svg>feat/sync-retry<svg class="i" style="width:14px;height:14px;color:var(--faint)"><use href="#i-chev-d"/></svg></button>
+    <button class="legend" aria-label="Local changes: 3 modified, 2 added, 1 removed. Open Commit">
+      <b><span class="dot d-mod"></span>3</b><b><span class="dot d-add"></span>2</b><b><span class="dot d-del"></span>1</b>
+    </button>
+    <div class="spacer"></div>
+    <button class="runcfg" aria-label="Run configuration: web: test"><span class="tsdot" aria-hidden="true">TS</span>web: test<svg class="i" style="width:14px;height:14px;color:var(--faint)"><use href="#i-chev-d"/></svg></button>
+    <button class="ib run" aria-label="Run web: test"><svg class="i"><use href="#i-play"/></svg></button>
+    <button class="ib dbg" aria-label="Debug web: test"><svg class="i"><use href="#i-bug"/></svg></button>
+    <button class="ib" aria-label="Stop" disabled style="opacity:.4;cursor:default"><svg class="i"><use href="#i-stop"/></svg></button>
+    <span class="sep"></span>
+    <button class="ib" id="theme" aria-haspopup="menu" aria-expanded="false" aria-controls="themes" aria-label="Theme and corners" title="Theme and corners"><svg class="i"><use href="#i-roller"/></svg></button>
+    <button class="ib" aria-label="Find anything (Shift Shift)"><svg class="i"><use href="#i-search"/></svg></button>
+    <button class="ib" aria-label="Settings"><svg class="i"><use href="#i-gear"/></svg></button>
+  </header>
+
+  <div class="themes" id="themes" role="menu" aria-label="Theme" hidden>
+    <div role="group" aria-label="Theme">
+    <h2>Theme</h2>
+    <button role="menuitemradio" data-t="dark" aria-checked="false"><span class="num">1</span>Dark<span class="sw" aria-hidden="true"><i style="background:#1C1D20"></i><i style="background:#2A2C30"></i><i style="background:#5BE0B0"></i></span></button>
+    <button role="menuitemradio" data-t="light" aria-checked="false"><span class="num">2</span>Light<span class="sw" aria-hidden="true"><i style="background:#FAFDFB"></i><i style="background:#DCEDE5"></i><i style="background:#0E8C60"></i></span></button>
+    <button role="menuitemradio" data-t="forest" aria-checked="false"><span class="num">3</span>Forest<span class="sw" aria-hidden="true"><i style="background:#0F3D30"></i><i style="background:#072219"></i><i style="background:#FFD54A"></i></span></button>
+    </div>
+    <hr>
+    <div role="group" aria-label="Corners">
+      <h2>Corners</h2>
+      <button role="menuitemradio" data-c="square" aria-checked="false"><span class="num"></span>Square<span class="cn sq" aria-hidden="true"></span></button>
+      <button role="menuitemradio" data-c="standard" aria-checked="false"><span class="num"></span>Standard<span class="cn st" aria-hidden="true"></span></button>
+      <button role="menuitemradio" data-c="rounded" aria-checked="false"><span class="num"></span>Rounded<span class="cn rd" aria-hidden="true"></span></button>
+    </div>
+  </div>
+
+  <!-- Left tool stripe -->
+  <nav class="stripe left" aria-label="Tool windows, left">
+    <button class="ib active" aria-pressed="true" aria-label="Project"><svg class="i"><use href="#i-files"/></svg></button>
+    <button class="ib" aria-label="Commit"><svg class="i"><use href="#i-commit"/></svg></button>
+    <button class="ib" aria-label="Structure"><svg class="i"><use href="#i-struct"/></svg></button>
+    <div class="grow"></div>
+    <button class="ib active" aria-pressed="true" aria-label="Run"><svg class="i"><use href="#i-play"/></svg></button>
+    <button class="ib" aria-label="Terminal"><svg class="i"><use href="#i-term"/></svg></button>
+    <button class="ib" aria-label="Problems, 1 warning"><svg class="i"><use href="#i-alert"/></svg></button>
+    <button class="ib" aria-label="Git log"><svg class="i"><use href="#i-git"/></svg></button>
+  </nav>
+
+  <div class="work">
+    <!-- Project tool window -->
+    <section class="panel project" aria-label="Project">
+      <div class="panel-head"><span class="ttl">Project<svg class="i" style="color:var(--faint)"><use href="#i-chev-d"/></svg></span><span class="spacer"></span>
+        <button class="ib" aria-label="Collapse all"><svg class="i"><use href="#i-minus"/></svg></button>
+        <button class="ib" aria-label="More options"><svg class="i"><use href="#i-more"/></svg></button></div>
+      <ul class="tree" role="tree" aria-label="Project files">
+        <li role="treeitem" aria-expanded="true" style="padding-left:8px"><svg class="i chev"><use href="#i-chev-d"/></svg><span class="fi"><svg class="i" style="color:var(--indicator)"><use href="#i-folder"/></svg></span><b>fieldnotes</b>&nbsp;<span class="dim">~\Dev\fieldnotes</span></li>
+        <li role="treeitem" aria-expanded="true" style="padding-left:24px"><svg class="i chev"><use href="#i-chev-d"/></svg><span class="fi"><svg class="i" style="color:var(--muted)"><use href="#i-folder"/></svg></span>web</li>
+        <li role="treeitem" aria-expanded="true" style="padding-left:40px"><svg class="i chev"><use href="#i-chev-d"/></svg><span class="fi"><svg class="i" style="color:var(--muted)"><use href="#i-folder"/></svg></span>src</li>
+        <li role="treeitem" aria-expanded="false" style="padding-left:56px"><svg class="i chev"><use href="#i-chev-r"/></svg><span class="fi"><svg class="i" style="color:var(--muted)"><use href="#i-folder"/></svg></span>api</li>
+        <li role="treeitem" aria-expanded="true" style="padding-left:56px"><svg class="i chev"><use href="#i-chev-d"/></svg><span class="fi"><svg class="i" style="color:var(--muted)"><use href="#i-folder"/></svg></span><span class="mod">sync</span></li>
+        <li role="treeitem" aria-selected="true" style="padding-left:72px"><span class="nochev"></span><span aria-hidden="true" class="ft ts">TS</span><span class="mod">orders.ts</span></li>
+        <li role="treeitem" style="padding-left:72px"><span class="nochev"></span><span aria-hidden="true" class="ft ts">TS</span><span class="mod">retry.ts</span></li>
+        <li role="treeitem" style="padding-left:72px"><span class="nochev"></span><span aria-hidden="true" class="ft ts">TS</span>queue.ts</li>
+        <li role="treeitem" style="padding-left:56px"><span class="nochev"></span><span aria-hidden="true" class="ft ts">TS</span>db.ts</li>
+        <li role="treeitem" style="padding-left:56px"><span class="nochev"></span><span aria-hidden="true" class="ft ts">TS</span>types.ts</li>
+        <li role="treeitem" aria-expanded="true" style="padding-left:40px"><svg class="i chev"><use href="#i-chev-d"/></svg><span class="fi"><svg class="i" style="color:var(--muted)"><use href="#i-folder"/></svg></span><span class="add">tests</span></li>
+        <li role="treeitem" style="padding-left:56px"><span class="nochev"></span><span aria-hidden="true" class="ft ts">TS</span><span class="add">orders.test.ts</span></li>
+        <li role="treeitem" style="padding-left:40px"><span class="nochev"></span><span aria-hidden="true" class="ft json">{ }</span>package.json</li>
+        <li role="treeitem" style="padding-left:40px"><span class="nochev"></span><span aria-hidden="true" class="ft json">{ }</span>tsconfig.json</li>
+        <li role="treeitem" aria-expanded="true" style="padding-left:24px"><svg class="i chev"><use href="#i-chev-d"/></svg><span class="fi"><svg class="i" style="color:var(--muted)"><use href="#i-folder"/></svg></span>worker</li>
+        <li role="treeitem" style="padding-left:40px"><span class="nochev"></span><span aria-hidden="true" class="ft py">PY</span><span class="mod">ingest.py</span></li>
+        <li role="treeitem" style="padding-left:40px"><span class="nochev"></span><span aria-hidden="true" class="ft py">PY</span><span class="add">backoff.py</span></li>
+        <li role="treeitem" style="padding-left:40px"><span class="nochev"></span><span aria-hidden="true" class="ft md">T</span>pyproject.toml</li>
+        <li role="treeitem" style="padding-left:24px"><span class="nochev"></span><span aria-hidden="true" class="ft md">M</span>README.md</li>
+        <li role="treeitem" style="padding-left:24px"><span class="nochev"></span><span aria-hidden="true" class="ft md">·</span><span class="muted">.gitignore</span></li>
+      </ul>
+    </section>
+
+    <!-- Editor -->
+    <main class="editor" aria-label="Editor">
+      <div class="tabs" role="tablist" aria-label="Open files">
+        <div class="tab mod" role="tab" aria-selected="true" tabindex="0"><span aria-hidden="true" class="ft ts">TS</span><span class="nm">orders.ts</span><button class="x" aria-label="Close orders.ts"><svg class="i"><use href="#i-x"/></svg></button></div>
+        <div class="tab mod" role="tab" aria-selected="false" tabindex="-1"><span aria-hidden="true" class="ft ts">TS</span><span class="nm">retry.ts</span><button class="x" aria-label="Close retry.ts"><svg class="i"><use href="#i-x"/></svg></button></div>
+        <div class="tab add" role="tab" aria-selected="false" tabindex="-1"><span aria-hidden="true" class="ft ts">TS</span><span class="nm">orders.test.ts</span><button class="x" aria-label="Close orders.test.ts"><svg class="i"><use href="#i-x"/></svg></button></div>
+        <div class="tab mod" role="tab" aria-selected="false" tabindex="-1"><span aria-hidden="true" class="ft py">PY</span><span class="nm">ingest.py</span><button class="x" aria-label="Close ingest.py"><svg class="i"><use href="#i-x"/></svg></button></div>
+        <div class="rest"></div>
+      </div>
+      <div class="crumbs" aria-label="Location in file">
+        web<svg class="i"><use href="#i-chev-r"/></svg>src<svg class="i"><use href="#i-chev-r"/></svg>sync<svg class="i"><use href="#i-chev-r"/></svg>orders.ts<svg class="i"><use href="#i-chev-r"/></svg><span class="sym">imports</span>
+      </div>
+      <div class="code" role="textbox" aria-multiline="true" aria-readonly="false" aria-label="orders.ts, line 4, column 22. 1 warning on this line">
+<div class="ln"><span class="no">1</span><span class="mk"></span><span class="fd always"><svg class="i"><use href="#i-chev-d"/></svg></span><span class="vc"></span><span class="tx"><span class="k">import</span> { backoff, <span class="k">type</span> <span class="t">RetryPolicy</span> } <span class="k">from</span> <span class="s">"./retry"</span>;</span></div>
+<div class="ln"><span class="no">2</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx"><span class="k">import</span> { pushOrder, <span class="t">HttpError</span> } <span class="k">from</span> <span class="s">"../api/client"</span>;</span></div>
+<div class="ln"><span class="no">3</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx"><span class="k">import</span> { db } <span class="k">from</span> <span class="s">"../db"</span>;</span></div>
+<div class="ln cur"><span class="no">4</span><span class="mk bulb" aria-label="Quick fixes available"><svg class="i"><use href="#i-bulb"/></svg></span><span class="fd"></span><span class="vc mod"></span><span class="tx"><span class="k">import type</span> { <span class="t">Order</span>, <span class="unused">Cus<span class="caret"></span>tomer</span> } <span class="k">from</span> <span class="s">"../types"</span>;</span></div>
+<div class="ln"><span class="no">5</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx"></span></div>
+<div class="ln"><span class="no">6</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx"><span class="k">const</span> <span class="p">DEFAULT_POLICY</span>: <span class="t">RetryPolicy</span> = { attempts: <span class="n">5</span>, baseMs: <span class="n">250</span>, maxMs: <span class="n">8_000</span> };</span></div>
+<div class="ln"><span class="no">7</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx"></span></div>
+<div class="ln"><span class="no">8</span><span class="mk"></span><span class="fd always"><svg class="i"><use href="#i-chev-d"/></svg></span><span class="vc"></span><span class="tx"><span class="k">export interface</span> <span class="t">SyncResult</span> { synced: <span class="t">number</span>; skipped: <span class="t">number</span> }</span></div>
+<div class="ln"><span class="no">9</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx"></span></div>
+<div class="ln"><span class="no">10</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx"><span class="c">// Pushes every order changed since `since`, retrying transient API failures.</span></span></div>
+<div class="ln"><span class="no">11</span><span class="mk"></span><span class="fd always"><svg class="i"><use href="#i-chev-d"/></svg></span><span class="vc"></span><span class="tx"><span class="k">export async function</span> <span class="f">syncOrders</span>(since: <span class="t">Date</span>, policy<span class="hint">: RetryPolicy</span> = <span class="p">DEFAULT_POLICY</span>): <span class="t">Promise</span>&lt;<span class="t">SyncResult</span>&gt; {</span></div>
+<div class="ln"><span class="no">12</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">  <span class="k">const</span> pending<span class="hint">: Order[]</span> = <span class="k">await</span> db.orders.<span class="f">where</span>(<span class="s">"updatedAt"</span>).<span class="f">above</span>(since).<span class="f">toArray</span>();</span></div>
+<div class="ln"><span class="no">13</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">  <span class="k">let</span> synced = <span class="n">0</span>;</span></div>
+<div class="ln"><span class="no">14</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx"></span></div>
+<div class="ln"><span class="no">15</span><span class="mk"></span><span class="fd always"><svg class="i"><use href="#i-chev-d"/></svg></span><span class="vc"></span><span class="tx">  <span class="k">for</span> (<span class="k">const</span> order <span class="k">of</span> pending) {</span></div>
+<div class="ln"><span class="no">16</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">    <span class="k">try</span> {</span></div>
+<div class="ln"><span class="no">17</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">      <span class="k">await</span> <span class="f">pushOrder</span>(order);</span></div>
+<div class="ln"><span class="no">18</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">      synced++;</span></div>
+<div class="ln"><span class="no">19</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">    } <span class="k">catch</span> (err) {</span></div>
+<div class="ln"><span class="no">20</span><span class="mk"></span><span class="fd"></span><span class="vc mod"></span><span class="tx">      <span class="k">if</span> (!<span class="f">isRetryable</span>(err)) <span class="k">throw</span> err;</span></div>
+<div class="ln"><span class="no">21</span><span class="mk" aria-label="Breakpoint"><span class="bp"></span></span><span class="fd"></span><span class="vc add"></span><span class="tx">      <span class="k">await</span> <span class="f">backoff</span>(<span class="hint">policy:</span>policy, <span class="hint">attempt:</span>order.attempts);</span></div>
+<div class="ln"><span class="no">22</span><span class="mk"></span><span class="fd"></span><span class="vc add"></span><span class="tx">      order.attempts += <span class="n">1</span>;</span></div>
+<div class="ln"><span class="no">23</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">    }</span></div>
+<div class="ln"><span class="no">24</span><span class="mk"></span><span class="fd"></span><span class="vc del"></span><span class="tx">  }</span></div>
+<div class="ln"><span class="no">25</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">  <span class="k">return</span> { synced, skipped: pending.length - synced };</span></div>
+<div class="ln"><span class="no">26</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">}</span></div>
+<div class="ln"><span class="no">27</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx"></span></div>
+<div class="ln"><span class="no">28</span><span class="mk"></span><span class="fd always"><svg class="i"><use href="#i-chev-d"/></svg></span><span class="vc"></span><span class="tx"><span class="k">function</span> <span class="f">isRetryable</span>(err: <span class="t">unknown</span>): <span class="t">boolean</span> {</span></div>
+<div class="ln"><span class="no">29</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">  <span class="k">return</span> err <span class="k">instanceof</span> <span class="t">HttpError</span> &amp;&amp; [<span class="n">429</span>, <span class="n">502</span>, <span class="n">503</span>].<span class="f">includes</span>(err.status);</span></div>
+<div class="ln"><span class="no">30</span><span class="mk"></span><span class="fd"></span><span class="vc"></span><span class="tx">}</span></div>
+
+        <!-- Quick-fix popup, opened with Alt+Enter on line 4 -->
+        <div class="qf" role="listbox" aria-label="Quick fixes for line 4">
+          <div class="why"><svg class="i"><use href="#i-alert"/></svg><span><b>'Customer'</b> is imported but never used.</span></div>
+          <div role="option" aria-selected="true"><svg class="i"><use href="#i-trash"/></svg>Remove unused import 'Customer'</div>
+          <div role="option" aria-selected="false"><svg class="i"><use href="#i-wand"/></svg>Remove all unused imports in file<span class="kb">3</span></div>
+          <div role="option" aria-selected="false"><svg class="i"><use href="#i-wand"/></svg>Organize imports</div>
+          <hr>
+          <div role="option" aria-selected="false"><svg class="i"><use href="#i-eyeoff"/></svg>Ignore this check for the line</div>
+          <div class="foot"><span><span class="kbd">Enter</span>apply</span><span><span class="kbd">Esc</span>close</span><span><span class="kbd">→</span>more options</span></div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Bottom tool window: Run -->
+    <section class="panel bottom" aria-label="Run tool window">
+      <div class="panel-head" role="tablist" aria-label="Bottom tool windows">
+        <button class="btab err" role="tab" aria-selected="true"><svg class="i"><use href="#i-play"/></svg>Run: web: test<span class="cnt">1 failed</span></button>
+        <button class="btab" role="tab" aria-selected="false"><svg class="i"><use href="#i-term"/></svg>Terminal</button>
+        <button class="btab" role="tab" aria-selected="false"><svg class="i"><use href="#i-alert"/></svg>Problems<span class="cnt">1</span></button>
+        <button class="btab" role="tab" aria-selected="false"><svg class="i"><use href="#i-git"/></svg>Git</button>
+        <span class="spacer"></span>
+        <button class="ib" aria-label="More options"><svg class="i"><use href="#i-more"/></svg></button>
+        <button class="ib" aria-label="Hide tool window"><svg class="i"><use href="#i-minus"/></svg></button>
+      </div>
+      <div class="runbody">
+        <div class="runtools">
+          <button class="ib run" aria-label="Rerun"><svg class="i"><use href="#i-rerun"/></svg></button>
+          <button class="ib bad" aria-label="Rerun failed tests"><svg class="i"><use href="#i-xc"/></svg></button>
+          <button class="ib" aria-label="Stop" disabled style="opacity:.4;cursor:default"><svg class="i"><use href="#i-stop"/></svg></button>
+        </div>
+        <ul class="tests" role="tree" aria-label="Test results">
+          <li role="treeitem" aria-expanded="true" style="padding-left:8px"><svg class="i chev" style="color:var(--faint)"><use href="#i-chev-d"/></svg><svg class="i bad"><use href="#i-xc"/></svg>orders.test.ts<span class="ms">412 ms</span></li>
+          <li role="treeitem" aria-expanded="true" style="padding-left:24px"><svg class="i chev" style="color:var(--faint)"><use href="#i-chev-d"/></svg><svg class="i bad"><use href="#i-xc"/></svg>syncOrders<span class="ms">398 ms</span></li>
+          <li role="treeitem" style="padding-left:54px"><svg class="i ok"><use href="#i-check"/></svg>pushes changed orders<span class="ms">12 ms</span></li>
+          <li role="treeitem" style="padding-left:54px"><svg class="i ok"><use href="#i-check"/></svg>skips nothing on success<span class="ms">9 ms</span></li>
+          <li role="treeitem" aria-selected="true" style="padding-left:54px"><svg class="i bad"><use href="#i-xc"/></svg>retries a 503 with backoff<span class="ms">351 ms</span></li>
+          <li role="treeitem" style="padding-left:54px"><svg class="i ok"><use href="#i-check"/></svg>rethrows a 400<span class="ms">6 ms</span></li>
+        </ul>
+        <div class="console" aria-label="Test output">
+          <div class="sum"><span class="bad">1 failed</span><span class="ok">13 passed</span><span class="dim">14 tests · 1.84 s</span></div>
+          <div style="display:flex;align-items:center;gap:6px"><svg class="i bad" style="width:14px;height:14px"><use href="#i-xc"/></svg>syncOrders › retries a 503 with backoff</div>
+          <div class="dim">AssertionError: expected order.attempts to equal 2</div>
+          <div>&nbsp;&nbsp;Expected: <span class="exp">2</span></div>
+          <div>&nbsp;&nbsp;Received: <span class="rec">3</span></div>
+          <div class="dim">&nbsp;&nbsp;at <a href="#">tests/orders.test.ts:41:32</a></div>
+          <div class="dim">&nbsp;&nbsp;at syncOrders (<a href="#">src/sync/orders.ts:22:7</a>)</div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Right tool stripe -->
+  <nav class="stripe right" aria-label="Tool windows, right">
+    <button class="ib" aria-label="Notifications, 1 new"><svg class="i"><use href="#i-bell"/></svg><span class="count">1</span></button>
+    <button class="ib" aria-label="Database"><svg class="i"><use href="#i-db"/></svg></button>
+    <button class="ib" aria-label="Outline"><svg class="i"><use href="#i-struct"/></svg></button>
+  </nav>
+
+  <!-- Status bar -->
+  <footer class="status" aria-label="Status bar">
+    <span class="seg path">fieldnotes › web › src › sync › <b>orders.ts</b></span>
+    <span class="spacer"></span>
+    <span class="seg warn"><svg class="i"><use href="#i-alert"/></svg>1</span>
+    <span class="seg">4:22</span>
+    <span class="seg">LF</span>
+    <span class="seg">UTF-8</span>
+    <span class="seg">2 spaces</span>
+    <span class="seg lsp"><span class="dot"></span>TypeScript 5.6</span>
+    <span class="seg"><svg class="i"><use href="#i-branch"/></svg>feat/sync-retry</span>
+  </footer>
+</div>
+<script>
+(()=>{const root=document.documentElement,btn=document.getElementById('theme'),menu=document.getElementById('themes'),use=btn.querySelector('use');
+const items=[...menu.querySelectorAll('[role=menuitemradio]')],tItems=items.filter(i=>i.dataset.t),cItems=items.filter(i=>i.dataset.c),names={dark:'Dark',light:'Light',forest:'Forest'},corners=['square','standard','rounded'];
+const applyC=c=>{root.dataset.corners=c;cItems.forEach(i=>i.setAttribute('aria-checked',String(i.dataset.c===c)))};
+const apply=t=>{root.dataset.theme=t;tItems.forEach(i=>i.setAttribute('aria-checked',String(i.dataset.t===t)))};
+const close=()=>{menu.hidden=true;btn.setAttribute('aria-expanded','false')};
+const open=()=>{menu.hidden=false;btn.setAttribute('aria-expanded','true');(tItems.find(i=>i.getAttribute('aria-checked')==='true')||items[0]).focus()};
+const q=new URLSearchParams(location.search);const t=q.get('theme');apply(names[t]?t:'dark');const c=q.get('corners');applyC(corners.includes(c)?c:'standard');if(q.has('picker'))open();
+btn.addEventListener('click',()=>menu.hidden?open():close());
+tItems.forEach(i=>i.addEventListener('click',()=>{apply(i.dataset.t);close();btn.focus()}));
+cItems.forEach(i=>i.addEventListener('click',()=>{applyC(i.dataset.c);close();btn.focus()}));
+menu.addEventListener('keydown',e=>{const n=items.indexOf(document.activeElement);
+ if(e.key==='ArrowDown'){e.preventDefault();items[(n+1)%items.length].focus()}
+ else if(e.key==='ArrowUp'){e.preventDefault();items[(n+items.length-1)%items.length].focus()}
+ else if(/^[1-3]$/.test(e.key)){tItems[+e.key-1].click()}
+ else if(e.key==='Escape'){close();btn.focus()}});
+document.addEventListener('click',e=>{if(!menu.hidden&&!menu.contains(e.target)&&!btn.contains(e.target))close()});})();
+</script>
+</body>
+</html>

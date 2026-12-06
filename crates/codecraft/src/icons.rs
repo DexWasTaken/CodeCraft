@@ -1,0 +1,236 @@
+//! Line icons (the sketch's SVGs, tinted per theme), file-type badges and the small painted parts
+//! that toolbar widgets, tabs and status segments are built from.
+
+use std::path::Path;
+
+use codecraft_theme::Palette;
+use egui::{Color32, CornerRadius, FontFamily, FontId, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    ChevD,
+    ChevR,
+    Folder,
+    Branch,
+    Play,
+    Bug,
+    Stop,
+    Search,
+    Gear,
+    Files,
+    Commit,
+    Struct,
+    Term,
+    Alert,
+    Bell,
+    Db,
+    X,
+    Xc,
+    Rerun,
+    More,
+    Minus,
+    Roller,
+    Git,
+}
+
+impl Icon {
+    fn source(self) -> egui::ImageSource<'static> {
+        match self {
+            Icon::ChevD => egui::include_image!("../icons/chev-d.svg"),
+            Icon::ChevR => egui::include_image!("../icons/chev-r.svg"),
+            Icon::Folder => egui::include_image!("../icons/folder.svg"),
+            Icon::Branch => egui::include_image!("../icons/branch.svg"),
+            Icon::Play => egui::include_image!("../icons/play.svg"),
+            Icon::Bug => egui::include_image!("../icons/bug.svg"),
+            Icon::Stop => egui::include_image!("../icons/stop.svg"),
+            Icon::Search => egui::include_image!("../icons/search.svg"),
+            Icon::Gear => egui::include_image!("../icons/gear.svg"),
+            Icon::Files => egui::include_image!("../icons/files.svg"),
+            Icon::Commit => egui::include_image!("../icons/commit.svg"),
+            Icon::Struct => egui::include_image!("../icons/struct.svg"),
+            Icon::Term => egui::include_image!("../icons/term.svg"),
+            Icon::Alert => egui::include_image!("../icons/alert.svg"),
+            Icon::Bell => egui::include_image!("../icons/bell.svg"),
+            Icon::Db => egui::include_image!("../icons/db.svg"),
+            Icon::X => egui::include_image!("../icons/x.svg"),
+            Icon::Xc => egui::include_image!("../icons/xc.svg"),
+            Icon::Rerun => egui::include_image!("../icons/rerun.svg"),
+            Icon::More => egui::include_image!("../icons/more.svg"),
+            Icon::Minus => egui::include_image!("../icons/minus.svg"),
+            Icon::Roller => egui::include_image!("../icons/roller.svg"),
+            Icon::Git => egui::include_image!("../icons/git.svg"),
+        }
+    }
+}
+
+/// Paint `icon` centred on `center` at `size` points, in `color`.
+pub fn paint(ui: &Ui, icon: Icon, center: egui::Pos2, size: f32, color: Color32) {
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    egui::Image::new(icon.source()).tint(color).paint_at(ui, rect);
+}
+
+pub fn ui_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+/// Segoe UI Semibold where installed, otherwise the regular face.
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
+}
+
+pub const SEMIBOLD: &str = "semibold";
+
+/// How an icon button should look.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Normal,
+    /// Tinted with a fixed colour (run in green, errors in red).
+    Colored(Color32),
+    /// Pressed: a raised plate behind it.
+    Active,
+    Disabled,
+}
+
+/// A square icon button of `side` points.
+pub fn icon_button(ui: &mut Ui, p: &Palette, radius: u8, side: f32, icon: Icon, label: &str, tone: Tone) -> egui::Response {
+    let sense = if tone == Tone::Disabled { Sense::hover() } else { Sense::click() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), sense);
+    let resp = resp.on_hover_text(label);
+    let selected = tone == Tone::Active;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, tone != Tone::Disabled, selected, label));
+    let hot = tone != Tone::Disabled && (resp.hovered() || resp.has_focus());
+    if selected {
+        ui.painter().rect_filled(rect, radius, p.raised);
+    } else if hot {
+        ui.painter().rect_filled(rect, radius, p.hover);
+    }
+    let color = match tone {
+        Tone::Colored(c) => c,
+        Tone::Active => p.text,
+        Tone::Disabled => p.muted.gamma_multiply(0.45),
+        Tone::Normal if hot => p.text,
+        Tone::Normal => p.muted,
+    };
+    let size = if side >= 28.0 { 16.0 } else { 14.0 };
+    paint(ui, icon, rect.center(), size, color);
+    resp
+}
+
+/// A small count bubble pinned to the top-right of a button.
+pub fn count_badge(ui: &Ui, p: &Palette, anchor: Rect, count: usize) {
+    let text = ui.painter().layout_no_wrap(count.to_string(), semibold(9.0), p.editor);
+    let w = (text.size().x + 6.0).max(13.0);
+    let rect = Rect::from_min_size(pos2(anchor.right() - w - 1.0, anchor.top() + 1.0), vec2(w, 13.0));
+    ui.painter().rect_filled(rect, 7.0, p.error);
+    ui.painter().galley(rect.center() - text.size() / 2.0, text, p.editor);
+}
+
+/// The coloured square that says what kind of file a path is.
+pub fn file_badge(ui: &Ui, p: &Palette, path: &Path, center: egui::Pos2) {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    // (label, fill, ink); a transparent fill draws an outlined badge.
+    let (label, fill, ink) = match ext.as_str() {
+        "ts" | "tsx" | "mts" | "cts" => ("TS", Color32::from_rgb(0x2F, 0x74, 0xC0), Color32::WHITE),
+        "js" | "jsx" | "mjs" | "cjs" => ("JS", Color32::from_rgb(0xE9, 0xCF, 0x4B), Color32::from_rgb(0x2B, 0x25, 0x00)),
+        "py" | "pyi" => ("PY", Color32::from_rgb(0x3B, 0x6F, 0xA3), Color32::from_rgb(0xFF, 0xE8, 0x73)),
+        "rs" => ("RS", Color32::from_rgb(0xB8, 0x55, 0x2E), Color32::WHITE),
+        "json" | "jsonc" => ("{}", Color32::TRANSPARENT, p.syntax.string),
+        "md" | "markdown" => ("M", Color32::TRANSPARENT, p.muted),
+        "toml" | "yaml" | "yml" | "lock" => ("T", Color32::TRANSPARENT, p.muted),
+        "html" | "htm" | "svg" | "xml" => ("<>", Color32::TRANSPARENT, p.syntax.keyword),
+        "png" | "jpg" | "jpeg" | "gif" | "ico" | "webp" => ("◩", Color32::TRANSPARENT, p.muted),
+        _ => ("·", Color32::TRANSPARENT, p.faint),
+    };
+    let rect = Rect::from_center_size(center, Vec2::splat(15.0));
+    if fill == Color32::TRANSPARENT {
+        ui.painter()
+            .rect_stroke(rect.shrink(0.5), 3.0, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+    } else {
+        ui.painter().rect_filled(rect, 3.0, fill);
+    }
+    let size = if label.chars().count() > 1 { 8.5 } else { 9.5 };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), semibold(size), ink);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
+}
+
+/// One piece of a [`chip`]: the toolbar widgets, bottom tabs and status segments are rows of these.
+pub enum Part {
+    Icon(Icon, f32, Color32),
+    Text(String, FontId, Color32),
+    File(std::path::PathBuf),
+    /// Project initials on a green square.
+    Initials(String),
+    Dot(f32, Color32),
+    Gap(f32),
+}
+
+pub struct ChipStyle {
+    pub height: f32,
+    pub pad: f32,
+    pub gap: f32,
+    pub radius: u8,
+    pub fill: Option<Color32>,
+    pub stroke: Option<Color32>,
+    pub hover: Color32,
+}
+
+/// A clickable row of parts with a hover plate, like the sketch's `.widget`.
+pub fn chip(ui: &mut Ui, p: &Palette, style: &ChipStyle, label: &str, parts: Vec<Part>) -> egui::Response {
+    let mut galleys = Vec::with_capacity(parts.len());
+    let mut width = style.pad * 2.0;
+    for (i, part) in parts.iter().enumerate() {
+        let (w, galley) = match part {
+            Part::Icon(_, size, _) => (*size, None),
+            Part::Text(text, font, color) => {
+                let g = ui.painter().layout_no_wrap(text.clone(), font.clone(), *color);
+                (g.size().x, Some(g))
+            }
+            Part::File(_) => (16.0, None),
+            Part::Initials(_) => (20.0, None),
+            Part::Dot(d, _) => (*d, None),
+            Part::Gap(g) => (*g - style.gap, None),
+        };
+        width += w + if i > 0 { style.gap } else { 0.0 };
+        galleys.push((w, galley));
+    }
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, style.height), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let radius = CornerRadius::same(style.radius);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, radius, style.hover);
+    } else if let Some(fill) = style.fill {
+        ui.painter().rect_filled(rect, radius, fill);
+    }
+    if let Some(stroke) = style.stroke {
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    }
+    let mut x = rect.left() + style.pad;
+    let cy = rect.center().y;
+    for (i, (part, (w, galley))) in parts.into_iter().zip(galleys).enumerate() {
+        if i > 0 {
+            x += style.gap;
+        }
+        let center = pos2(x + w / 2.0, cy);
+        match part {
+            Part::Icon(icon, size, color) => paint(ui, icon, center, size, color),
+            Part::Text(_, _, color) => {
+                if let Some(g) = galley {
+                    ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g, color);
+                }
+            }
+            Part::File(path) => file_badge(ui, p, &path, center),
+            Part::Initials(text) => {
+                let r = Rect::from_center_size(center, Vec2::splat(20.0));
+                ui.painter().rect_filled(r, style.radius.min(6), Color32::from_rgb(0x0B, 0x7A, 0x54));
+                let g = ui.painter().layout_no_wrap(text, semibold(10.5), Color32::WHITE);
+                ui.painter().galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
+            }
+            Part::Dot(d, color) => {
+                ui.painter().circle_filled(center, d / 2.0, color);
+            }
+            Part::Gap(_) => {}
+        }
+        x += w;
+    }
+    resp
+}

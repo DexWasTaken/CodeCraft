@@ -1,0 +1,198 @@
+---
+name: CodeCraft
+description: A native IDE with the JetBrains-style tool-window layout, dressed in the app icon's greens.
+colors:
+  dark-shell: "#2A2C30"
+  dark-panel: "#222327"
+  dark-editor: "#1C1D20"
+  dark-raised: "#2B2D31"
+  dark-hover: "#33353A"
+  dark-line: "#3A3C41"
+  dark-line-soft: "#303236"
+  dark-text: "#DFE1E5"
+  dark-muted: "#A3A7AF"
+  dark-select: "#1E5A45"
+  dark-select-soft: "#1F4337"
+  dark-indicator: "#5BE0B0"
+  dark-line-number: "#82868E"
+  light-shell: "#DCEDE5"
+  light-panel: "#EAF5F0"
+  light-editor: "#FAFDFB"
+  light-raised: "#FFFFFF"
+  light-hover: "#D4E9DF"
+  light-line: "#BCD8CC"
+  light-line-soft: "#CFE3DA"
+  light-text: "#0E3328"
+  light-muted: "#3F6457"
+  light-select: "#BDE7D6"
+  light-select-soft: "#D0EEE2"
+  light-indicator: "#0E8C60"
+  light-line-number: "#557A6D"
+  forest-shell: "#072219"
+  forest-panel: "#0B3126"
+  forest-editor: "#0F3D30"
+  forest-raised: "#14493A"
+  forest-hover: "#17513F"
+  forest-line: "#1E5C48"
+  forest-line-soft: "#174D3C"
+  forest-text: "#E8F3EE"
+  forest-muted: "#9CC2B3"
+  forest-select: "#1F6B52"
+  forest-select-soft: "#185A45"
+  forest-indicator: "#A8EAD3"
+  forest-line-number: "#86B09F"
+  brand-green: "#5BE0B0"
+  brand-green-deep: "#0E8C60"
+  brand-yellow: "#FFD54A"
+  brand-mint: "#A8EAD3"
+  brand-grey: "#D0D7D5"
+  breakpoint: "#E5584A"
+typography:
+  ui:
+    fontFamily: "Segoe UI Variable Text, Segoe UI, system-ui, sans-serif"
+    fontSize: "13px"
+    fontWeight: 400
+    lineHeight: 1.4
+  ui-small:
+    fontFamily: "Segoe UI Variable Text, Segoe UI, system-ui, sans-serif"
+    fontSize: "12px"
+    fontWeight: 400
+  title:
+    fontFamily: "Segoe UI Variable Text, Segoe UI, system-ui, sans-serif"
+    fontSize: "13px"
+    fontWeight: 600
+  code:
+    fontFamily: "Cascadia Code, Cascadia Mono, Consolas, monospace"
+    fontSize: "13.5px"
+    lineHeight: "22px"
+  console:
+    fontFamily: "Cascadia Code, Cascadia Mono, Consolas, monospace"
+    fontSize: "12.5px"
+    lineHeight: "20px"
+rounded:
+  square-control: "0px"
+  square-popup: "0px"
+  square-panel: "0px"
+  standard-small: "4px"
+  standard-control: "6px"
+  standard-popup: "8px"
+  standard-panel: "8px"
+  rounded-small: "8px"
+  rounded-control: "12px"
+  rounded-popup: "16px"
+  rounded-panel: "16px"
+spacing:
+  toolbar-height: "40px"
+  stripe-width: "40px"
+  status-height: "24px"
+  tab-height: "36px"
+  breadcrumb-height: "28px"
+  row-height: "24px"
+  code-line: "22px"
+  project-width: "264px"
+  bottom-height: "232px"
+  island-gap-standard: "5px"
+  island-gap-rounded: "8px"
+components:
+  tab-active:
+    backgroundColor: "{colors.dark-editor}"
+    textColor: "{colors.dark-text}"
+    height: "36px"
+  tree-row-selected:
+    backgroundColor: "{colors.dark-select-soft}"
+    textColor: "{colors.dark-text}"
+    height: "24px"
+  popup:
+    backgroundColor: "{colors.dark-raised}"
+    textColor: "{colors.dark-text}"
+    rounded: "{rounded.standard-popup}"
+    padding: "4px"
+  popup-option-selected:
+    backgroundColor: "{colors.dark-select}"
+    textColor: "{colors.dark-text}"
+    rounded: "{rounded.standard-control}"
+    height: "28px"
+---
+
+# Design System: CodeCraft
+
+## Overview
+
+**Creative North Star: "The Lit Window"** (provisional; rename freely)
+
+CodeCraft is a working tool first. Anyone fluent in a JetBrains IDE should find every tool window where they expect it before they notice the colours. The brand comes from the app icon, a dark green window with three coloured dots, and it shows up in precise places: selection, the active tab, the run button, and the three-colour change marks. It never adds decoration. The layout is dense, flat and calm, with 1px dividers and no ornament.
+
+The reference implementation is [design/editor-sketch.html](design/editor-sketch.html); screenshots of every theme and corner style are in [design/screenshots/](design/screenshots/). The Rust tokens live in `crates/codecraft-theme`.
+
+**Key Characteristics:**
+- Three themes on one token set: Dark (charcoal, default), Light (pale mint), Forest (the icon's green).
+- Three corner styles that change layout, not just radii: Square (flat, joined panels), Standard (floating panels), Rounded (large radii, pill selections).
+- One change-colour code everywhere, taken from the icon's window dots.
+
+## Colors
+
+Restrained: neutral (or icon-tinted) planes, with brand green carrying only meaning.
+
+### Primary
+- **Window Green** (#5BE0B0, dark theme; #0E8C60 on light): active tab underline, focus ring, run button, success, the selected-row tint.
+
+### Secondary
+- **Dot Yellow** (#FFD54A; #C08A00 marks and #8F5E00 text on light): modified files and lines, the caret, the quick-fix bulb.
+
+### Neutral
+- **Planes:** three steps per theme, shell (toolbar, stripes, status bar), panel (tool windows, tabs bar) and editor. On Dark the shell is the lightest plane; on Forest it is the darkest. The steps must stay visibly different.
+- **Hairlines:** `line` for structural borders, `line-soft` for dividers inside panels.
+- **Text:** `text`, `muted` (labels, inactive tabs), `faint` (icons, secondary counts). All text clears 4.5:1 on every plane it sits on. On a selected row, muted labels switch to `text`, which also clears the selection tint.
+
+### Named Rules
+**The Three Dots Rule.** Yellow means modified, green means added, grey means removed, in the gutter, project tree, tabs and toolbar counts. These colours are never used for anything else, and a changed file also gets a small dot, so colour is never the only signal.
+
+**The Brand-on-Meaning Rule.** Brand green appears only where it carries state (selection, active, run, success, added). A green panel background exists only in the Forest theme.
+
+## Typography
+
+**UI Font:** Segoe UI Variable Text (with Segoe UI, system-ui)
+**Code Font:** Cascadia Code (with Cascadia Mono, Consolas)
+
+**Character:** The platform's UI sans for every label, and a ligature-capable mono for code and console output only.
+
+### Hierarchy
+- **Title** (600, 13px): panel headers, the project name widget.
+- **Body/UI** (400, 13px, 1.4): rows, tabs, menu items, buttons.
+- **Small** (400, 12px): breadcrumbs, status bar, durations.
+- **Code** (400, 13.5px, 22px line): the editor.
+- **Console** (400, 12.5px, 20px line): run output.
+- **Inlay hint** (UI 11.5px on a hint chip): parameter and type hints inside code.
+
+## Layout
+
+A fixed IDE frame: a 40px toolbar on top, a 24px status bar at the bottom, and 40px tool-window stripes on both edges. Inside: the project tool window (264px) on the left, the editor (tabs 36px, breadcrumbs 28px, code lines 22px) in the centre, and a bottom tool window (232px, 196px below 850px of window height) across the width. Rows are 24px. Under Standard and Rounded the three work areas float as islands with 5px and 8px gaps.
+
+## Elevation & Depth
+
+Flat by default. Depth comes from tonal planes (shell, panel, editor), not shadows. Only floating overlays (quick-fix popup, theme menu) cast a shadow: a soft two-layer drop, 0 12px 28px plus 0 2px 6px, tinted to the theme.
+
+## Shapes
+
+Corner radius is a user setting with three values:
+- **Square:** 0 everywhere, panels joined edge to edge with 1px dividers.
+- **Standard** (default): 4px small parts, 6px controls, 8px popups and panels; tabs get rounded tops.
+- **Rounded:** 8 / 12 / 16px; selected tree and test rows, toolbar widgets and bottom tabs become pills.
+
+## Components
+
+- **Tabs:** file-type badge, name coloured by change state, close button. The active tab takes the editor background and a 2px indicator underline.
+- **Gutter:** line number, marker column (breakpoint, quick-fix bulb), fold arrow, then a 4px change bar (yellow modified, green added) or a grey wedge for removed lines.
+- **Quick-fix popup:** the reason on top, then options with icons; the selected option uses `select`; a key-hint footer.
+- **Tool-window stripes:** 30px icon buttons; active ones use the `raised` fill; badge counts in the error colour.
+- **Theme menu:** "Theme" and "Corners" groups of radio items, with swatches or a corner preview on each row.
+
+## Do's and Don'ts
+
+- **Do** keep the JetBrains-style placement of every tool window; familiarity is the point.
+- **Do** keep all three themes in step: every new colour needs a Dark, Light and Forest value.
+- **Don't** use JetBrains product or feature names in the UI.
+- **Don't** use brand green or the change colours as decoration.
+- **Don't** use monospace for anything except code, console output and measurements.
+
+Not canonized: the TS/PY file badges are 9px text drawn as icons, below the 11px text floor; they should become drawn icons in the egui build.
