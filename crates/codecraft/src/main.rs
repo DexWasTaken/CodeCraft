@@ -5,6 +5,7 @@
 
 mod colors;
 mod editor;
+mod find;
 mod git;
 mod icons;
 mod script;
@@ -103,6 +104,7 @@ struct App {
     tree: tree::Node,
     tabs: Vec<editor::Doc>,
     clip: editor::LineClip,
+    find: find::Find,
     pending_close: Option<Close>,
     /// The folder to open once unsaved changes are dealt with.
     next_root: Option<PathBuf>,
@@ -167,6 +169,7 @@ impl App {
             tree,
             tabs: Vec::new(),
             clip: editor::LineClip::default(),
+            find: find::Find::default(),
             pending_close: None,
             next_root: None,
             pick_folder: false,
@@ -518,11 +521,26 @@ impl App {
         ok
     }
 
-    /// Ctrl+S, Ctrl+Shift+S, Ctrl+Shift+O and Ctrl+F4 work wherever the focus is, except in a dialog.
+    /// Saving, finding, opening a folder and closing a tab work wherever the focus is, except in a dialog.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
         if self.dialog_open() {
             return;
+        }
+        if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+            let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+            if key(Modifiers::COMMAND, Key::F) {
+                self.find.start(doc);
+            }
+            if key(Modifiers::SHIFT, Key::F3) {
+                self.find.step(doc, true);
+            } else if key(Modifiers::NONE, Key::F3) {
+                self.find.step(doc, false);
+            }
+            // Escape closes an open menu or colour picker before the find bar.
+            if self.find.open && !doc.picker_open() && !egui::Popup::is_any_open(ctx) && key(Modifiers::NONE, Key::Escape) {
+                self.find.close(doc);
+            }
         }
         if ctx.input_mut(|i| i.consume_shortcut(&OPEN_FOLDER)) {
             self.pick_folder = true;
@@ -1258,6 +1276,7 @@ impl App {
         };
         let root = self.root.clone();
         let blocked = self.dialog_open();
+        let small = self.radii().small;
         let Some(tab) = self.tabs.get_mut(active) else { return };
 
         // Breadcrumbs
@@ -1283,7 +1302,10 @@ impl App {
         }
         ui.painter().hline(crumbs.x_range(), crumbs.bottom(), Stroke::new(1.0, p.line_soft));
 
-        let outcome = editor::show(ui, tab, &p, &mut self.clip, blocked);
+        if self.find.open {
+            self.find.bar(ui, tab, &p, small);
+        }
+        let outcome = editor::show(ui, tab, &p, &mut self.clip, self.find.shown(), blocked);
         if outcome.error.is_some() {
             self.error = outcome.error;
         }

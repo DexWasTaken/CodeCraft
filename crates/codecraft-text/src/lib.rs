@@ -182,6 +182,7 @@ pub struct Buffer {
     crlf: bool,
     /// Line changes since the view last asked, oldest first.
     changes: Vec<LineChange>,
+    revision: u64,
 }
 
 impl Buffer {
@@ -453,6 +454,11 @@ impl Buffer {
         Some(after)
     }
 
+    /// Goes up with every change to the text, so results computed from it know when they are stale.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Line changes since the last call, oldest first.
     pub fn take_changes(&mut self) -> Vec<LineChange> {
         std::mem::take(&mut self.changes)
@@ -489,6 +495,7 @@ impl Buffer {
 
     /// Apply an edit already checked against the text.
     fn apply(&mut self, edit: &Edit) {
+        self.revision += 1;
         let (first, delta) = edit.lines(&self.rope);
         match edit {
             Edit::Insert { at, text } => {

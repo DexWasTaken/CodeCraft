@@ -38,6 +38,7 @@ JetBrains-style defaults on Windows:
 | Ctrl+S / Ctrl+Shift+S | Save / save all |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo (typing and deleting undo a run at a time) |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste; with nothing selected they act on the whole line |
+| Ctrl+F | Find in the file (starts with the selected text); Enter / Shift+Enter or F3 / Shift+F3 step through matches, Escape closes |
 | Ctrl+D / Ctrl+Y | Duplicate / delete line |
 | Ctrl+/ | Comment or uncomment lines |
 | Tab / Shift+Tab | Indent / outdent (whole lines when several are selected) |

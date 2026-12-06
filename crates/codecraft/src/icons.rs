@@ -10,6 +10,7 @@ use egui::{Color32, CornerRadius, FontFamily, FontId, Rect, Sense, Stroke, Ui, V
 pub enum Icon {
     ChevD,
     ChevR,
+    ChevU,
     Folder,
     Branch,
     Play,
@@ -44,6 +45,7 @@ impl Icon {
         match self {
             Icon::ChevD => egui::include_image!("../icons/chev-d.svg"),
             Icon::ChevR => egui::include_image!("../icons/chev-r.svg"),
+            Icon::ChevU => egui::include_image!("../icons/chev-u.svg"),
             Icon::Folder => egui::include_image!("../icons/folder.svg"),
             Icon::Branch => egui::include_image!("../icons/branch.svg"),
             Icon::Play => egui::include_image!("../icons/play.svg"),

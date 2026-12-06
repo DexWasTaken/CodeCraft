@@ -65,6 +65,8 @@ pub struct Doc {
     indent_unit: String,
     /// Scroll the caret into view on the next frame.
     reveal: bool,
+    /// When the caret is off screen, reveal it a third of the way down, so a jump shows what is around it.
+    jump: bool,
     /// Take keyboard focus on the next frame.
     pub focus: bool,
     /// The editor had keyboard focus and nothing else took it since, so it gets it back when the
@@ -103,6 +105,7 @@ impl Doc {
             indent_label,
             indent_unit,
             reveal: false,
+            jump: false,
             focus: true,
             had_focus: false,
             blink_from: Instant::now(),
@@ -230,6 +233,18 @@ impl Doc {
         result.err().map(|e| e.to_string())
     }
 
+    /// Select `range` and scroll to it.
+    pub fn select(&mut self, range: std::ops::Range<usize>) {
+        self.sel = Selection::new(range.start, range.end);
+        self.buffer.seal();
+        self.after_move(false);
+        self.jump = true;
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
     fn move_to(&mut self, head: usize, extend: bool) {
         self.sel = if extend {
             Selection::new(self.sel.anchor, head)
@@ -266,8 +281,8 @@ pub struct Outcome {
 }
 
 /// Draw `doc` in the rest of `ui` and apply this frame's input to it. With `blocked` a dialog is
-/// open and the keyboard belongs to it.
-pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, blocked: bool) -> Outcome {
+/// open and the keyboard belongs to it. `matches` are the search results to highlight, in order.
+pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matches: &[std::ops::Range<usize>], blocked: bool) -> Outcome {
     let mut out = Outcome::default();
     if let Some(due) = doc.marks_due {
         if Instant::now() >= due {
@@ -315,10 +330,13 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, blocke
     let area = ui.available_rect_before_wrap();
     let hovering = ui.rect_contains_pointer(area);
     let lines = doc.buffer.len_lines();
+    // `show_rows` adds this to every row's height, which would put lines further and further off.
+    ui.spacing_mut().item_spacing.y = 0.0;
     let mut scroll = egui::ScrollArea::both().id_salt(doc.path().map(Path::to_path_buf)).auto_shrink(false);
     if doc.reveal {
         doc.reveal = false;
         scroll = scroll.scroll_offset(reveal_offset(ui, doc, p, &mono));
+        doc.jump = false;
     }
 
     let python = doc.lang == Lang::Python;
@@ -435,15 +453,29 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, blocke
             } else {
                 doc.buffer.len_chars() + 1
             };
+            let len = doc.buffer.line_len(index);
+            // Where the part of a character range on this line is drawn.
+            let span = |range: &std::ops::Range<usize>| {
+                let x = |at: usize| {
+                    galley
+                        .pos_from_cursor(CCursor::new(display_col(&text, at.saturating_sub(start).min(len))))
+                        .min
+                        .x
+                };
+                let past_end = if range.end > start + len { 7.0 } else { 0.0 };
+                Rect::from_x_y_ranges(text_left + x(range.start)..=text_left + x(range.end) + past_end, row.y_range())
+            };
+            let on_line = matches.partition_point(|m| m.end <= start);
+            let on_line = matches[on_line..].iter().take_while(|m| m.start < next);
+            for m in on_line.clone() {
+                painter.rect_filled(span(m).shrink2(vec2(0.0, 1.0)), 2.0, p.select_soft);
+            }
             if !sel_range.is_empty() && sel_range.start < next && sel_range.end > start {
-                let len = doc.buffer.line_len(index);
-                let a = sel_range.start.saturating_sub(start).min(len);
-                let b = (sel_range.end - start).min(len);
-                let xa = galley.pos_from_cursor(CCursor::new(display_col(&text, a))).min.x;
-                let xb = galley.pos_from_cursor(CCursor::new(display_col(&text, b))).min.x;
-                let past_end = sel_range.end > start + len;
-                let rect = Rect::from_x_y_ranges(text_left + xa..=text_left + xb + if past_end { 7.0 } else { 0.0 }, row.y_range());
-                painter.rect_filled(rect, 0.0, p.select);
+                painter.rect_filled(span(&sel_range), 0.0, p.select);
+            }
+            for m in on_line {
+                let color = if *m == sel_range { p.indicator } else { p.indicator.gamma_multiply(0.45) };
+                painter.rect_stroke(span(m).shrink2(vec2(0.0, 1.0)), 2.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
             }
             painter.galley(pos2(text_left, y - galley.size().y / 2.0), galley.clone(), p.text);
             for sw in &swatches {
@@ -577,7 +609,9 @@ fn reveal_offset(ui: &Ui, doc: &Doc, p: &Palette, mono: &egui::FontId) -> Vec2 {
     }
     let (line, col) = cursor::line_col(&doc.buffer, doc.sel.head);
     let y = line as f32 * LINE_H;
-    if y < off.y {
+    if doc.jump && (y < off.y || y + LINE_H > off.y + doc.view.y) {
+        off.y = (y - doc.view.y / 3.0).max(0.0);
+    } else if y < off.y {
         off.y = y;
     } else if y + LINE_H > off.y + doc.view.y {
         off.y = y + LINE_H - doc.view.y;
