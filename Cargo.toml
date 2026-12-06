@@ -26,6 +26,7 @@ codecraft-syntax.opt-level = 3
 tree-sitter.opt-level = 3
 tree-sitter-javascript.opt-level = 3
 tree-sitter-python.opt-level = 3
+tree-sitter-rust.opt-level = 3
 tree-sitter-typescript.opt-level = 3
 
 [workspace.lints.rust]

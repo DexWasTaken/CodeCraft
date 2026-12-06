@@ -1,5 +1,5 @@
 //! Syntax for the editor: colours, foldable lines and the outline.
-//! TypeScript, TSX, JavaScript and Python are parsed with tree-sitter ([`Parsed`]); other languages
+//! TypeScript, TSX, JavaScript, Python and Rust are parsed with tree-sitter ([`Parsed`]); other languages
 //! use the line lexer ([`line`]) and fold by indentation ([`indent_folds`]).
 
 mod lexer;

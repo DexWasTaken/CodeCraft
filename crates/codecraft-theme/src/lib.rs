@@ -1,88 +1,56 @@
-//! CodeCraft's design tokens (see DESIGN.md): three themes on one token set, three
-//! corner styles, and how they map onto egui's [`egui::Style`].
+//! CodeCraft's design tokens (see DESIGN.md): themes on one token set, text colour sets, corner
+//! rounding, and how they map onto egui's [`egui::Style`].
+
+mod presets;
 
 use egui::{Color32, CornerRadius, Shadow, Stroke};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Theme {
-    /// Neutral charcoal; brand green only on accents. The default.
-    #[default]
-    Dark,
-    /// Pale mint planes.
-    Light,
-    /// The app icon's green window.
-    Forest,
-}
+pub use presets::{DARK, TEXT_COLORS, THEMES, TextColors};
 
-impl Theme {
-    pub const ALL: [Theme; 3] = [Theme::Dark, Theme::Light, Theme::Forest];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Theme::Dark => "Dark",
-            Theme::Light => "Light",
-            Theme::Forest => "Forest",
-        }
-    }
-
-    pub fn is_dark(self) -> bool {
-        !matches!(self, Theme::Light)
-    }
-
-    pub fn palette(self) -> Palette {
-        match self {
-            Theme::Dark => DARK,
-            Theme::Light => LIGHT,
-            Theme::Forest => FOREST,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Corners {
-    /// Sharp corners; panels joined edge to edge.
-    Square,
-    /// Floating panels with soft corners. The default.
-    #[default]
-    Standard,
-    /// Large radii and pill-shaped selections.
-    Rounded,
+/// How round things are, in points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Corners {
+    /// Tool windows and the editor. 0 also joins them edge to edge.
+    pub panel: u8,
+    /// Buttons, tabs and menus. At the maximum, buttons and selections are pills.
+    pub control: u8,
 }
 
 impl Corners {
-    pub const ALL: [Corners; 3] = [Corners::Square, Corners::Standard, Corners::Rounded];
+    pub const MAX_PANEL: u8 = 24;
+    pub const MAX_CONTROL: u8 = 12;
+    pub const STANDARD: Corners = Corners { panel: 8, control: 6 };
+    pub const PRESETS: [(&str, Corners); 3] = [
+        ("Square", Corners { panel: 0, control: 0 }),
+        ("Standard", Corners::STANDARD),
+        (
+            "Rounded",
+            Corners {
+                panel: 16,
+                control: Corners::MAX_CONTROL,
+            },
+        ),
+    ];
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Corners::Square => "Square",
-            Corners::Standard => "Standard",
-            Corners::Rounded => "Rounded",
-        }
+    /// Panels are joined edge to edge instead of floating.
+    pub fn joined(self) -> bool {
+        self.panel == 0
+    }
+
+    /// Buttons and selected rows are pills.
+    pub fn pills(self) -> bool {
+        self.control >= Corners::MAX_CONTROL
     }
 
     pub fn radii(self) -> Radii {
-        match self {
-            Corners::Square => Radii {
-                small: 0,
-                control: 0,
-                popup: 0,
-                panel: 0,
-                gap: 0,
-            },
-            Corners::Standard => Radii {
-                small: 4,
-                control: 6,
-                popup: 8,
-                panel: 8,
-                gap: 5,
-            },
-            Corners::Rounded => Radii {
-                small: 8,
-                control: 12,
-                popup: 16,
-                panel: 16,
-                gap: 8,
-            },
+        let panel = self.panel.min(Corners::MAX_PANEL);
+        let control = self.control.min(Corners::MAX_CONTROL);
+        Radii {
+            small: control * 2 / 3,
+            control,
+            popup: control * 4 / 3,
+            panel,
+            gap: if panel == 0 { 0 } else { 2 + (panel * 3 / 8) as i8 },
         }
     }
 }
@@ -135,8 +103,12 @@ pub struct Palette {
     pub syntax: Syntax,
 }
 
+/// Colours for code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Syntax {
+    /// Variables and everything without a colour of its own.
+    pub plain: Color32,
+    pub punct: Color32,
     pub keyword: Color32,
     pub string: Color32,
     pub type_name: Color32,
@@ -146,127 +118,129 @@ pub struct Syntax {
     pub constant: Color32,
 }
 
-const fn c(hex: u32) -> Color32 {
-    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+/// A colour's key in theme files, its label, and the colour.
+pub type Named<'a> = (&'static str, &'static str, &'a mut Color32);
+
+impl Palette {
+    /// The plate behind a selected tool button. It has to show on the frame
+    /// and on tool windows, so themes whose menus match either use another.
+    pub fn plate(&self) -> Color32 {
+        let shows = |c: &Color32| contrast(*c, self.shell) > 1.08 && contrast(*c, self.panel) > 1.08;
+        [self.raised, self.hover]
+            .into_iter()
+            .find(shows)
+            .unwrap_or_else(|| self.shell.lerp_to_gamma(self.text, 0.2))
+    }
+
+    /// The colours apart from code, in the groups they are edited in.
+    pub fn colors_mut(&mut self) -> [(&'static str, Vec<Named<'_>>); 4] {
+        [
+            (
+                "Surfaces",
+                vec![
+                    ("shell", "Window frame", &mut self.shell),
+                    ("panel", "Tool windows", &mut self.panel),
+                    ("editor", "Editor", &mut self.editor),
+                    ("raised", "Menus", &mut self.raised),
+                    ("hover", "Hover", &mut self.hover),
+                    ("caret_line", "Current line", &mut self.caret_line),
+                    ("line", "Borders", &mut self.line),
+                    ("line_soft", "Dividers", &mut self.line_soft),
+                ],
+            ),
+            (
+                "Text",
+                vec![
+                    ("text", "Text", &mut self.text),
+                    ("muted", "Labels", &mut self.muted),
+                    ("faint", "Small icons", &mut self.faint),
+                    ("line_number", "Line numbers", &mut self.line_number),
+                    ("link", "Links", &mut self.link),
+                ],
+            ),
+            (
+                "Accents",
+                vec![
+                    ("indicator", "Accent", &mut self.indicator),
+                    ("select", "Selection", &mut self.select),
+                    ("select_soft", "Soft selection", &mut self.select_soft),
+                    ("caret", "Caret", &mut self.caret),
+                    ("ok", "Success and run", &mut self.ok),
+                    ("warn", "Warning", &mut self.warn),
+                    ("error", "Error", &mut self.error),
+                ],
+            ),
+            (
+                "Changes",
+                vec![
+                    ("modified", "Changed lines", &mut self.modified),
+                    ("modified_text", "Changed files", &mut self.modified_text),
+                    ("added", "New lines", &mut self.added),
+                    ("added_text", "New files", &mut self.added_text),
+                    ("removed", "Removed", &mut self.removed),
+                ],
+            ),
+        ]
+    }
 }
 
-pub const DARK: Palette = Palette {
-    shell: c(0x2A2C30),
-    panel: c(0x222327),
-    editor: c(0x1C1D20),
-    raised: c(0x2B2D31),
-    hover: c(0x33353A),
-    line: c(0x3A3C41),
-    line_soft: c(0x303236),
-    text: c(0xDFE1E5),
-    muted: c(0xA3A7AF),
-    faint: c(0x9A9EA6),
-    select: c(0x1E5A45),
-    select_soft: c(0x1F4337),
-    caret_line: c(0x232528),
-    indicator: c(0x5BE0B0),
-    line_number: c(0x82868E),
-    caret: c(0xFFD54A),
-    link: c(0x7FDDBA),
-    ok: c(0x5BD6A2),
-    warn: c(0xE8BE4E),
-    error: c(0xF28B82),
-    modified: c(0xE2B33C),
-    modified_text: c(0xE8BE4E),
-    added: c(0x4FCB97),
-    added_text: c(0x5BD6A2),
-    removed: c(0x8E939B),
-    syntax: Syntax {
-        keyword: c(0x6FD3AA),
-        string: c(0xE2C27A),
-        type_name: c(0x7DC4E4),
-        number: c(0xE59A73),
-        comment: c(0x878C95),
-        function: c(0xF0F1F3),
-        constant: c(0xC4A7F0),
-    },
-};
+impl Syntax {
+    pub fn colors_mut(&mut self) -> [Named<'_>; 9] {
+        [
+            ("code_plain", "Variables", &mut self.plain),
+            ("code_punct", "Punctuation", &mut self.punct),
+            ("code_keyword", "Keywords", &mut self.keyword),
+            ("code_string", "Strings", &mut self.string),
+            ("code_type", "Types", &mut self.type_name),
+            ("code_number", "Numbers", &mut self.number),
+            ("code_comment", "Comments", &mut self.comment),
+            ("code_function", "Functions", &mut self.function),
+            ("code_constant", "Constants", &mut self.constant),
+        ]
+    }
+}
 
-pub const LIGHT: Palette = Palette {
-    shell: c(0xDCEDE5),
-    panel: c(0xEAF5F0),
-    editor: c(0xFAFDFB),
-    raised: c(0xFFFFFF),
-    hover: c(0xD4E9DF),
-    line: c(0xBCD8CC),
-    line_soft: c(0xCFE3DA),
-    text: c(0x0E3328),
-    muted: c(0x3F6457),
-    faint: c(0x4F7366),
-    select: c(0xBDE7D6),
-    select_soft: c(0xD0EEE2),
-    caret_line: c(0xEEF7F2),
-    indicator: c(0x0E8C60),
-    line_number: c(0x557A6D),
-    caret: c(0xA06A00),
-    link: c(0x0B7350),
-    ok: c(0x0B7A54),
-    warn: c(0x8A5A00),
-    error: c(0xC2362B),
-    modified: c(0xC08A00),
-    modified_text: c(0x8F5E00),
-    added: c(0x16A472),
-    added_text: c(0x0B7350),
-    removed: c(0x8C9A95),
-    syntax: Syntax {
-        keyword: c(0x0A6E4C),
-        string: c(0x8A5A00),
-        type_name: c(0x1D6A94),
-        number: c(0xA64B17),
-        comment: c(0x52766A),
-        function: c(0x0E3328),
-        constant: c(0x6A48B0),
-    },
-};
+fn luminance(c: Color32) -> f32 {
+    let ch = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+}
 
-pub const FOREST: Palette = Palette {
-    shell: c(0x03130D),
-    panel: c(0x082A20),
-    editor: c(0x0F3D30),
-    raised: c(0x14493A),
-    hover: c(0x17513F),
-    line: c(0x1E5C48),
-    line_soft: c(0x174D3C),
-    text: c(0xE8F3EE),
-    muted: c(0x9CC2B3),
-    faint: c(0x94BCAC),
-    select: c(0x1F6B52),
-    select_soft: c(0x185A45),
-    caret_line: c(0x123F33),
-    indicator: c(0xA8EAD3),
-    line_number: c(0x86B09F),
-    caret: c(0xFFD54A),
-    link: c(0xA8EAD3),
-    ok: c(0x5BE0B0),
-    warn: c(0xFFD54A),
-    error: c(0xFF9384),
-    modified: c(0xFFD54A),
-    modified_text: c(0xFFD54A),
-    added: c(0x5BE0B0),
-    added_text: c(0x5BE0B0),
-    removed: c(0xE3E9E7),
-    syntax: Syntax {
-        keyword: c(0x7FDDBA),
-        string: c(0xF2D16B),
-        type_name: c(0x9AD9EE),
-        number: c(0xF5B48A),
-        comment: c(0x86AE9E),
-        function: c(0xFFFFFF),
-        constant: c(0xD9C7FF),
-    },
-};
+/// How well two colours stand apart, from 1 to 21. Text needs [`READABLE`].
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
 
-/// Build the egui style for a theme and corner style.
-pub fn style(theme: Theme, corners: Corners) -> egui::Style {
-    let p = theme.palette();
+pub const READABLE: f32 = 4.5;
+
+/// Whether light text reads better than dark text on `background`.
+pub fn is_dark(background: Color32) -> bool {
+    contrast(Color32::WHITE, background) > contrast(Color32::BLACK, background)
+}
+
+/// `color`, mixed with white or black until it is readable on `background`.
+pub fn readable(color: Color32, background: Color32) -> Color32 {
+    let end = if is_dark(background) { 255.0 } else { 0.0 };
+    for step in 0..20u8 {
+        let t = f32::from(step) / 20.0;
+        let mix = |v: u8| (f32::from(v) * (1.0 - t) + end * t).round() as u8;
+        let mixed = Color32::from_rgb(mix(color.r()), mix(color.g()), mix(color.b()));
+        if contrast(mixed, background) >= READABLE {
+            return mixed;
+        }
+    }
+    Color32::from_gray(end as u8)
+}
+
+/// Build the egui style for a palette and corner rounding.
+pub fn style(p: &Palette, corners: Corners) -> egui::Style {
+    let dark = is_dark(p.editor);
     let r = corners.radii();
     let mut style = egui::Style::default();
-    let mut v = if theme.is_dark() { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
 
     v.override_text_color = Some(p.text);
     v.panel_fill = p.panel;
@@ -282,7 +256,7 @@ pub fn style(theme: Theme, corners: Corners) -> egui::Style {
     v.selection.stroke = Stroke::new(1.0, p.text);
     v.window_corner_radius = CornerRadius::same(r.popup);
     v.menu_corner_radius = CornerRadius::same(r.popup);
-    let shadow_color = if theme.is_dark() {
+    let shadow_color = if dark {
         Color32::from_black_alpha(110)
     } else {
         Color32::from_rgba_unmultiplied(14, 51, 40, 40)
@@ -295,6 +269,7 @@ pub fn style(theme: Theme, corners: Corners) -> egui::Style {
     };
     v.window_shadow = shadow;
     v.popup_shadow = shadow;
+    v.slider_trailing_fill = true;
     v.text_cursor.stroke = Stroke::new(2.0, p.caret);
 
     let control = CornerRadius::same(r.control);
@@ -338,25 +313,11 @@ pub fn style(theme: Theme, corners: Corners) -> egui::Style {
 mod tests {
     use super::*;
 
-    fn luminance(c: Color32) -> f64 {
-        let ch = |v: u8| {
-            let v = f64::from(v) / 255.0;
-            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
-    }
-
-    fn contrast(a: Color32, b: Color32) -> f64 {
-        let (x, y) = (luminance(a), luminance(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
-    }
-
     /// Text colours must stay readable (4.5:1) on every plane they are drawn on,
     /// in every theme; this guards palette edits.
     #[test]
     fn text_is_readable_on_every_plane_in_every_theme() {
-        for theme in Theme::ALL {
-            let p = theme.palette();
+        for (theme, p) in THEMES {
             let planes = [
                 ("shell", p.shell),
                 ("panel", p.panel),
@@ -373,11 +334,13 @@ mod tests {
                 };
                 for &(role, fg) in roles {
                     let ratio = contrast(fg, bg);
-                    assert!(ratio >= 4.5, "{} {role} on {plane}: {ratio:.2}", theme.name());
+                    assert!(ratio >= READABLE, "{} {role} on {plane}: {ratio:.2}", theme);
                 }
             }
             let s = p.syntax;
             for (role, fg) in [
+                ("plain", s.plain),
+                ("punctuation", s.punct),
                 ("keyword", s.keyword),
                 ("string", s.string),
                 ("type", s.type_name),
@@ -390,26 +353,50 @@ mod tests {
                 ("added", p.added_text),
             ] {
                 let ratio = contrast(fg, p.editor);
-                assert!(ratio >= 4.5, "{} {role} on editor: {ratio:.2}", theme.name());
+                assert!(ratio >= READABLE, "{} {role} on editor: {ratio:.2}", theme);
+            }
+        }
+    }
+
+    #[test]
+    fn every_text_colour_set_is_readable_on_every_theme() {
+        for (theme, p) in THEMES {
+            for set in &TEXT_COLORS {
+                for (key, _, color) in set.on(p.editor).colors_mut() {
+                    let ratio = contrast(*color, p.editor);
+                    assert!(ratio >= READABLE, "{} {key} on {theme}: {ratio:.2}", set.name);
+                }
             }
         }
     }
 
     /// The three planes must stay visibly distinct, or the layout reads as one surface.
     #[test]
+    fn selected_tool_buttons_show_in_every_theme() {
+        for (theme, p) in THEMES {
+            for under in [p.shell, p.panel] {
+                assert!(contrast(p.plate(), under) > 1.08, "{theme} plate is hidden");
+            }
+        }
+    }
+
+    #[test]
     fn the_three_planes_are_distinct_in_every_theme() {
-        for theme in Theme::ALL {
-            let p = theme.palette();
+        for (theme, p) in THEMES {
+            // Or have a line around them, on the all-black themes.
+            if contrast(p.line_soft, p.shell) > 1.35 && p.shell == p.panel && p.panel == p.editor {
+                continue;
+            }
             for (a, b) in [(p.shell, p.panel), (p.panel, p.editor)] {
-                assert!(contrast(a, b) > 1.04, "{} planes too close", theme.name());
+                assert!(contrast(a, b) > 1.04, "{} planes too close", theme);
             }
         }
     }
 
     #[test]
     fn rounder_corner_styles_never_shrink_a_radius() {
-        let [square, standard, rounded] = Corners::ALL.map(Corners::radii);
-        for (a, b) in [(square, standard), (standard, rounded)] {
+        for n in 0..Corners::MAX_PANEL {
+            let [a, b] = [n, n + 1].map(|n| Corners { panel: n, control: n }.radii());
             assert!(a.small <= b.small && a.control <= b.control && a.popup <= b.popup && a.panel <= b.panel && a.gap <= b.gap);
         }
     }

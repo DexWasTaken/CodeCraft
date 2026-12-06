@@ -13,7 +13,9 @@ A native IDE in Rust + egui with the JetBrains-style tool-window layout, built f
 cargo run -p codecraft -- C:\path\to\a\project
 ```
 
-With no path it opens the current folder. To switch folders, use **Open folder…** under the project name in the toolbar (Ctrl+Shift+O). The **Theme** menu in the toolbar switches Dark / Light / Forest and Square / Standard / Rounded corners.
+With no path it opens the current folder. To switch folders, use **Open folder…** under the project name in the toolbar (Ctrl+Shift+O). The **Theme** menu in the toolbar (the paint roller) switches between the main themes (keys 1–3 while it is open) and corner styles (4–6).
+
+**More…** in that menu, or the settings cog, opens the **Appearance** page: corner sliders, 11 themes, text colours that go with any theme, and your own of both (**Make my own from this** copies the current one, then you can name it and change every colour). Changes show at once and are kept in `%APPDATA%CodeCraftappearance.toml`; your own are files in the `themes` and `text-colours` folders next to it.
 
 ## Checks
 
@@ -67,16 +69,16 @@ The app can save its own window, which works even when the desktop is locked:
 $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OPEN="PLAN.md"; $env:CODECRAFT_CAPTURE="shot.png"; cargo run -p codecraft
 ```
 
-`CODECRAFT_OPEN` takes several files separated by `;` (the last one is active), and `CODECRAFT_BOTTOM` picks the bottom tool window (`Run`, `Terminal`, `Problems` or `Git`). `CODECRAFT_CAPTURE_MS` sets how long to wait before saving (2000 by default). `CODECRAFT_SCRIPT` plays editor input first, for example `goto:3:0|type:hello|key:Enter|key:ctrl+S` (see `crates/codecraft/src/script.rs`).
+`CODECRAFT_OPEN` takes several files separated by `;` (the last one is active), and `CODECRAFT_BOTTOM` picks the bottom tool window (`Run`, `Terminal`, `Problems` or `Git`). `CODECRAFT_CAPTURE_MS` sets how long to wait before saving (2000 by default). `CODECRAFT_SCRIPT` plays editor input first, for example `goto:3:0|type:hello|key:Enter|key:ctrl+S` (see `crates/codecraft/src/script.rs`). Captures ignore your saved appearance settings unless `CODECRAFT_CONFIG` names a settings folder to use.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `crates/codecraft-text` | Text buffer (rope, grouped undo/redo, load/save), caret movement (`cursor.rs`) and editing commands (`ops.rs`) |
-| `crates/codecraft-syntax` | Colours, folds and the outline: tree-sitter for TS, TSX, JS and Python (`tree.rs`), a line lexer for other languages (`lexer.rs`) |
-| `crates/codecraft-theme` | Theme and corner tokens, egui style |
-| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), find in file (`find.rs`) |
+| `crates/codecraft-syntax` | Colours, folds and the outline: tree-sitter for TS, TSX, JS, Python and Rust (`tree.rs`), a line lexer for other languages (`lexer.rs`) |
+| `crates/codecraft-theme` | Theme and corner tokens, egui style, the built-in themes and text colours (`presets.rs`) |
+| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), find in file (`find.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence) |
 | `assets/icon` | App icon (tile, full-bleed, transparent) |
 | `design/` | HTML sketch and screenshots |

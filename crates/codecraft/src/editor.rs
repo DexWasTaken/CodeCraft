@@ -1288,10 +1288,10 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
     }
 }
 
-fn color(p: &Palette, kind: Kind) -> Color32 {
+pub fn color(p: &Palette, kind: &Kind) -> Color32 {
     let s = p.syntax;
     match kind {
-        Kind::Text => p.text,
+        Kind::Text => s.plain,
         Kind::Keyword => s.keyword,
         Kind::String => s.string,
         Kind::Type => s.type_name,
@@ -1299,7 +1299,7 @@ fn color(p: &Palette, kind: Kind) -> Color32 {
         Kind::Comment => s.comment,
         Kind::Function => s.function,
         Kind::Constant => s.constant,
-        Kind::Punct => p.muted,
+        Kind::Punct => s.punct,
     }
 }
 
@@ -1312,7 +1312,7 @@ fn grid(painter: &egui::Painter, p: &Palette, text: &str, runs: Runs, font: &egu
         let mut plain = String::new();
         let mut add = |text: &str, size: f32, leading: f32| {
             let font = egui::FontId::new(size, font.family.clone());
-            job.append(text, leading, egui::TextFormat::simple(font, color(p, kind)));
+            job.append(text, leading, egui::TextFormat::simple(font, color(p, &kind)));
         };
         for c in text.get(range).unwrap_or_default().chars() {
             let c = match c {
@@ -1365,7 +1365,9 @@ fn highlight(p: &Palette, lang: Lang, text: &str, runs: Runs, font: &egui::FontI
         pieces.push((from..range.end, kind, leading));
     }
     for (range, kind, leading) in pieces {
-        let mut format = egui::TextFormat::simple(font.clone(), color(p, kind));
+        // Prose is not a variable.
+        let prose = kind == Kind::Text && matches!(lang, Lang::Plain | Lang::Markdown);
+        let mut format = egui::TextFormat::simple(font.clone(), if prose { p.text } else { color(p, &kind) });
         format.italics = kind == Kind::Comment;
         if let Some(piece) = text.get(range) {
             job.append(piece, leading, format);
@@ -1457,12 +1459,12 @@ fn detect_indent(lines: &[String]) -> (String, String) {
     if tabs > spaces {
         return ("Tab".into(), "\t".into());
     }
-    // The smallest step most lines are a multiple of.
+    // The smallest step most lines are a multiple of, ignoring the odd line indented by less.
     let unit = [2, 4, 3, 8]
         .into_iter()
         .find(|u| {
             let fit: usize = widths.iter().enumerate().filter(|(w, _)| *w % u == 0).map(|(_, c)| c).sum();
-            spaces > 0 && widths[*u] > 0 && fit * 10 >= spaces * 9
+            spaces > 0 && widths[*u] * 20 >= spaces && fit * 10 >= spaces * 9
         })
         .unwrap_or(4);
     (format!("{unit} spaces"), " ".repeat(unit))
@@ -1478,6 +1480,9 @@ mod tests {
         assert_eq!(detect_indent(&two).0, "2 spaces");
         let four: Vec<String> = ["def f():", "    x", "        y"].iter().map(|s| s.to_string()).collect();
         assert_eq!(detect_indent(&four), ("4 spaces".into(), "    ".into()));
+        let mut stray = vec!["    x".to_string(); 40];
+        stray.push("  x".into());
+        assert_eq!(detect_indent(&stray).0, "4 spaces");
         let tabs: Vec<String> = ["fn x() {", "\ty", "}"].iter().map(|s| s.to_string()).collect();
         assert_eq!(detect_indent(&tabs).1, "\t");
     }
@@ -1494,7 +1499,7 @@ mod tests {
 
     #[test]
     fn caches_follow_edits() {
-        let path = std::env::temp_dir().join(format!("codecraft-doc-{}.rs", std::process::id()));
+        let path = std::env::temp_dir().join(format!("codecraft-doc-{}.css", std::process::id()));
         std::fs::write(&path, "a\n/* x\ny */\nb").unwrap();
         let mut doc = Doc::new(&path, Buffer::open(&path).unwrap());
         assert_eq!(doc.states[2], syntax::State::BlockComment);
@@ -1572,6 +1577,9 @@ mod tests {
         check("/none/a.rs", "f|(a(1), \")\", ')')", Some([1, 16]));
         check("/none/a.rs", "é {\n\t// }\n\tx\n}|", Some([13, 2]));
         check("/none/a.rs", "\"|(a)\"", None);
+        // Without a tree.
+        check("/none/a.css", "a |{\n\tb: c(\"}\"); /* } */\n}", Some([2, 24]));
+        check("/none/a.css", "/* |(a) */", None);
         check("/none/a.rs", "f|(a", None);
         // Outside of one pair and inside another.
         check("/none/a.rs", "(|(a))", Some([1, 3]));
@@ -1595,7 +1603,7 @@ mod tests {
                 d.lex(Duration::ZERO);
             }
         };
-        let mut d = doc("/none/a.rs", &"a\n/* b\nc */ d\n\"e\nf\" /*\n*/\n".repeat(60));
+        let mut d = doc("/none/a.css", &"a\n/* b\nc */ d\n\"e\nf\" /*\n*/\n".repeat(60));
         let mut random = 7usize;
         for round in 0..300 {
             random = (random * 1_103_515_245 + 12_345) % (1 << 31);
@@ -1609,7 +1617,7 @@ mod tests {
             d.lex(Duration::ZERO);
             if round % 7 == 0 {
                 finish(&mut d);
-                let mut fresh = doc("/none/a.rs", &d.buffer.text());
+                let mut fresh = doc("/none/a.css", &d.buffer.text());
                 finish(&mut fresh);
                 assert_eq!(d.states, fresh.states, "round {round}");
             }
@@ -1656,6 +1664,11 @@ mod tests {
         let files = [
             ("50k lines of TypeScript", "/none/a.ts", ts.repeat(10_000)),
             ("50k lines of Rust", "/none/a.rs", rs.repeat(10_000)),
+            (
+                "50k lines of CSS",
+                "/none/a.css",
+                "a {\n  color: #fff;\n  /* b */\n  margin: 0 1px;\n}\n".repeat(10_000),
+            ),
             (
                 "a 400k-line log",
                 "/none/a.txt",

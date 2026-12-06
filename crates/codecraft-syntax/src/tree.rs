@@ -23,7 +23,7 @@ pub struct Parsed {
     /// The last finished tree, moved along with the edits since. `None` until the first one is done.
     tree: Option<Tree>,
     job: Option<Job>,
-    python: bool,
+    lang: Lang,
 }
 
 /// A parse running on another thread, and the edits made since it started.
@@ -35,12 +35,16 @@ struct Job {
 /// The tree at one moment, cheap to take and free to go to another thread.
 pub struct Snapshot {
     tree: Option<Tree>,
-    python: bool,
+    lang: Lang,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymbolKind {
     Class,
+    Struct,
+    /// A Rust `impl` block.
+    Impl,
+    /// Also a Rust trait.
     Interface,
     Enum,
     Type,
@@ -78,6 +82,7 @@ impl Parsed {
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX,
             Lang::JavaScript => tree_sitter_javascript::LANGUAGE,
             Lang::Python => tree_sitter_python::LANGUAGE,
+            Lang::Rust => tree_sitter_rust::LANGUAGE,
             _ => return None,
         };
         if text.len_bytes() > MAX_BYTES {
@@ -91,7 +96,7 @@ impl Parsed {
             language,
             tree: None,
             job: None,
-            python: lang == Lang::Python,
+            lang,
         };
         parsed.parse(text, OPEN_LIMIT);
         Some(parsed)
@@ -214,25 +219,29 @@ impl Parsed {
     fn kind(&self, node: Node, above: &[Node], text: &Rope) -> (Option<Kind>, bool) {
         let name = node.kind();
         if !node.is_named() {
-            let word = name.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ');
+            let word = name == "macro_rules!" || name.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ');
             // Quotes keep the string's colour.
             let quote = matches!(name, "\"" | "'" | "`");
             return (if word { Some(Kind::Keyword) } else { (!quote).then_some(Kind::Punct) }, false);
         }
         match name {
-            "comment" | "html_comment" | "hash_bang_line" => (Some(Kind::Comment), false),
-            "string" | "template_string" | "template_literal_type" => (Some(Kind::String), true),
-            "regex" => (Some(Kind::String), false),
+            "comment" | "html_comment" | "hash_bang_line" | "line_comment" | "block_comment" | "shebang" => (Some(Kind::Comment), false),
+            "string" | "template_string" | "template_literal_type" | "string_literal" | "char_literal" => (Some(Kind::String), true),
+            "regex" | "raw_string_literal" => (Some(Kind::String), false),
             "interpolation" | "template_substitution" | "template_type" => (Some(Kind::Text), true),
             "escape_sequence" | "format_specifier" | "type_conversion" | "html_character_reference" => (Some(Kind::Constant), true),
-            "number" | "integer" | "float" => (Some(Kind::Number), false),
-            "true" | "false" | "null" | "undefined" | "none" | "this" | "super" | "ellipsis" => (Some(Kind::Constant), false),
-            "import" => (Some(Kind::Keyword), false),
+            "number" | "integer" | "float" | "integer_literal" | "float_literal" => (Some(Kind::Number), false),
+            "super" if self.lang == Lang::Rust => (Some(Kind::Keyword), false),
+            "true" | "false" | "null" | "undefined" | "none" | "this" | "super" | "ellipsis" | "self" | "boolean_literal" => (Some(Kind::Constant), false),
+            "import" | "crate" | "mutable_specifier" => (Some(Kind::Keyword), false),
             "optional_chain" => (Some(Kind::Punct), false),
-            "type_identifier" | "predefined_type" => (Some(Kind::Type), false),
-            "identifier" | "property_identifier" | "private_property_identifier" | "shorthand_property_identifier" => {
-                (self.name_kind(node, above, text), false)
-            }
+            "type_identifier" | "predefined_type" | "primitive_type" | "fragment_specifier" | "lifetime" | "label" => (Some(Kind::Type), false),
+            "identifier"
+            | "property_identifier"
+            | "private_property_identifier"
+            | "shorthand_property_identifier"
+            | "field_identifier"
+            | "shorthand_field_identifier" => (self.name_kind(node, above, text), false),
             _ => (None, true),
         }
     }
@@ -243,6 +252,9 @@ impl Parsed {
         let mixed = word.starts_with(char::is_uppercase) && word.contains(char::is_lowercase);
         let parent = *above.last()?;
         let is = |outer: Node, field: &str, inner: Node| outer.child_by_field_name(field) == Some(inner);
+        if self.lang == Lang::Rust {
+            return self.rust_name_kind(node, above, text, &word);
+        }
         match parent.kind() {
             "class_declaration" | "class" | "class_definition" if is(parent, "name", node) => return Some(Kind::Type),
             "new_expression" if is(parent, "constructor", node) => return Some(Kind::Type),
@@ -268,7 +280,7 @@ impl Parsed {
             _ => (node, Some(parent)),
         };
         let called = call.is_some_and(|call| matches!(call.kind(), "call_expression" | "call") && is(call, "function", callee));
-        if self.python && (word == "self" || word == "cls") {
+        if self.lang == Lang::Python && (word == "self" || word == "cls") {
             Some(Kind::Constant)
         } else if mixed {
             Some(Kind::Type)
@@ -281,10 +293,49 @@ impl Parsed {
         }
     }
 
+    fn rust_name_kind(&self, node: Node, above: &[Node], text: &Rope, word: &str) -> Option<Kind> {
+        if matches!(word, "Some" | "None" | "Ok" | "Err") {
+            return Some(Kind::Constant);
+        }
+        if word.starts_with(char::is_uppercase) {
+            let mixed = word.contains(char::is_lowercase);
+            return if mixed {
+                Some(Kind::Type)
+            } else {
+                (word.len() > 1).then_some(Kind::Constant)
+            };
+        }
+        // `f(…)`, `a.f(…)`, `a::f(…)`, `f::<T>(…)` and `f!(…)`: step out to what is called.
+        let mut callee = node;
+        for &outer in above.iter().rev() {
+            let is = |field: &str| outer.child_by_field_name(field) == Some(callee);
+            let function = match outer.kind() {
+                "field_expression" if is("field") => false,
+                "scoped_identifier" if is("name") => false,
+                "generic_function" if is("function") => false,
+                "call_expression" => is("function"),
+                "macro_invocation" => is("macro"),
+                "function_item" | "function_signature_item" | "macro_definition" => is("name"),
+                "attribute" => !is("value"),
+                // Inside a macro call there are only loose tokens, so go by what comes next.
+                "token_tree" => {
+                    let next = |i: usize| text.get_byte(node.end_byte() + i);
+                    next(0) == Some(b'(') || (next(0) == Some(b'!') && next(1) != Some(b'='))
+                }
+                _ => return None,
+            };
+            if function {
+                return Some(Kind::Function);
+            }
+            callee = outer;
+        }
+        None
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             tree: self.tree.clone(),
-            python: self.python,
+            lang: self.lang,
         }
     }
 }
@@ -312,7 +363,7 @@ impl Snapshot {
                 let row = name.start_position().row;
                 let byte = text.line_to_byte(row)..name.start_byte();
                 out.symbols.push(Symbol {
-                    name: slice(text, name),
+                    name: if kind == SymbolKind::Impl { impl_name(text, node) } else { slice(text, name) },
                     kind,
                     depth: around.len(),
                     line: row,
@@ -325,11 +376,14 @@ impl Snapshot {
             if start == end {
                 return match node.kind() {
                     "export_statement" | "lexical_declaration" | "variable_declaration" => true,
-                    "expression_statement" => self.python,
+                    "expression_statement" => self.lang == Lang::Python,
                     _ => false,
                 };
             }
-            if matches!(node.kind(), "comment" | "jsx_element" | "string" | "template_string") {
+            if matches!(
+                node.kind(),
+                "comment" | "block_comment" | "jsx_element" | "string" | "string_literal" | "raw_string_literal" | "template_string"
+            ) {
                 fold(start, end - 1);
             }
             // Brackets fold what is between them; the closing line stays.
@@ -340,7 +394,7 @@ impl Snapshot {
                 match child.kind() {
                     // A Python block has no closing line: everything under its header folds.
                     ":" => header = child.start_position().row,
-                    "block" => fold(header, child.end_position().row),
+                    "block" if self.lang == Lang::Python => fold(header, child.end_position().row),
                     "{" | "[" | "(" | "${" => open.push(child.start_position().row),
                     "}" | "]" | ")" => {
                         if let Some(row) = open.pop() {
@@ -425,6 +479,19 @@ fn slice(text: &Rope, node: Node) -> String {
     text.get_byte_slice(node.byte_range()).map(|s| s.to_string()).unwrap_or_default()
 }
 
+/// `impl Trait for Type`, without the generics of the `impl` itself and on one line.
+fn impl_name(text: &Rope, node: Node) -> String {
+    let part = |field| {
+        let part = node.child_by_field_name(field).map(|n| slice(text, n))?;
+        Some(part.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    let of = part("type").unwrap_or_default();
+    match part("trait") {
+        Some(name) => format!("impl {name} for {of}"),
+        None => format!("impl {of}"),
+    }
+}
+
 /// The function a variable or field holds: `const f = () => …`.
 fn function_value(node: Node) -> Option<Node> {
     node.child_by_field_name("value")
@@ -437,10 +504,17 @@ fn symbol<'t>(node: Node<'t>, above: &[Node<'t>], depth: usize) -> Option<(Symbo
     let name = || node.child_by_field_name("name");
     let kind = match node.kind() {
         "class_declaration" | "abstract_class_declaration" | "class_definition" => SymbolKind::Class,
-        "interface_declaration" => SymbolKind::Interface,
-        "enum_declaration" => SymbolKind::Enum,
-        "type_alias_declaration" => SymbolKind::Type,
+        "struct_item" | "union_item" => SymbolKind::Struct,
+        "impl_item" => return Some((SymbolKind::Impl, node.child_by_field_name("type")?)),
+        "interface_declaration" | "trait_item" => SymbolKind::Interface,
+        "enum_declaration" | "enum_item" => SymbolKind::Enum,
+        "type_alias_declaration" | "type_item" => SymbolKind::Type,
         "internal_module" | "module" => SymbolKind::Namespace,
+        // `mod x;` only points at another file.
+        "mod_item" if node.child_by_field_name("body").is_some() => SymbolKind::Namespace,
+        "function_item" | "function_signature_item" if matches!(around(1), "impl_item" | "trait_item") => SymbolKind::Method,
+        "function_item" | "function_signature_item" | "macro_definition" => SymbolKind::Function,
+        "const_item" | "static_item" if matches!(around(0), "source_file" | "declaration_list") => SymbolKind::Variable,
         "function_declaration" | "generator_function_declaration" | "function_signature" => SymbolKind::Function,
         "method_definition" | "abstract_method_signature" if around(0) == "class_body" => SymbolKind::Method,
         "function_definition" => {
@@ -576,6 +650,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rust_colours() {
+        let got = kinds(
+            Lang::Rust,
+            "#[derive(Debug)]\n/// Doc\npub fn load<'a>(x: &'a mut str) -> Option<u8> {\n    let y = crate::db::get(1, 'c', r#\"raw \" x\"#);\n    println!(\"a\\n{}\", self.run(y), vec![z]);\n    it.sum::<u8>(); /* a /* b */ c */ Some(LIMIT) != b.field\n}",
+        );
+        has(
+            &got,
+            &[
+                ("derive", Kind::Function),
+                ("Debug", Kind::Type),
+                ("/// Doc", Kind::Comment),
+                ("load", Kind::Function),
+                ("'a", Kind::Type),
+                ("mut", Kind::Keyword),
+                ("u8", Kind::Type),
+                ("crate", Kind::Keyword),
+                ("get", Kind::Function),
+                ("1", Kind::Number),
+                ("'c'", Kind::String),
+                ("r#\"raw \" x\"#", Kind::String),
+                ("println", Kind::Function),
+                ("\\n", Kind::Constant),
+                ("self", Kind::Constant),
+                ("run", Kind::Function),
+                ("vec", Kind::Function),
+                ("z", Kind::Text),
+                ("sum", Kind::Function),
+                ("/* a /* b */ c */", Kind::Comment),
+                ("Some", Kind::Constant),
+                ("LIMIT", Kind::Constant),
+                ("field", Kind::Text),
+            ],
+        );
+    }
+
+    #[test]
+    fn rust_structure() {
+        let s = structure(
+            Lang::Rust,
+            "mod other;\nconst A: u8 = 1;\nstruct S<T> {\n    x: T,\n}\nimpl<T: Copy> fmt::Display for S<T> {\n    const B: u8 = 2;\n    fn run(\n        &self,\n    ) {\n        const IN: u8 = 1;\n        if x {\n            y\n        }\n    }\n}\nimpl S<u8> {}\ntrait R { }\nmod tests {\n    fn go() {}\n}\nmacro_rules! m {\n    () => {};\n}\n",
+        );
+        assert_eq!(
+            outline(&s),
+            [
+                (0, "A", SymbolKind::Variable),
+                (0, "S", SymbolKind::Struct),
+                (0, "impl fmt::Display for S<T>", SymbolKind::Impl),
+                (1, "B", SymbolKind::Variable),
+                (1, "run", SymbolKind::Method),
+                (0, "impl S<u8>", SymbolKind::Impl),
+                (0, "R", SymbolKind::Interface),
+                (0, "tests", SymbolKind::Namespace),
+                (1, "go", SymbolKind::Function),
+                (0, "m", SymbolKind::Function),
+            ]
+        );
+        assert_eq!(s.folds, Folds::from([(2, 3), (5, 14), (7, 8), (9, 13), (11, 12), (18, 19), (21, 22)]));
+    }
+
     fn structure(lang: Lang, text: &str) -> Structure {
         let rope = Rope::from_str(text);
         parsed(lang, &rope).snapshot().structure(&rope)
@@ -653,7 +787,7 @@ mod tests {
 
     #[test]
     fn broken_code_still_parses() {
-        for lang in [Lang::TypeScript, Lang::Tsx, Lang::JavaScript, Lang::Python] {
+        for lang in [Lang::TypeScript, Lang::Tsx, Lang::JavaScript, Lang::Python, Lang::Rust] {
             for text in ["", "\n", "def f(:\n  '''", "class { ` ${ <a", "é › 😀 \t )}]", "if x:\n"] {
                 let rope = Rope::from_str(text);
                 let parsed = parsed(lang, &rope);
@@ -697,6 +831,7 @@ mod tests {
         check(Lang::TypeScript, "for (;;) { x(')') }", &[(4, 7), (9, 18), (12, 16)]);
         check(Lang::Python, "x = {1: (2, [')'])}", &[(4, 18), (8, 17), (12, 16)]);
         check(Lang::Python, "def f(a): # )", &[(5, 7)]);
+        check(Lang::Rust, "fn f() { m!(a[0], ')') }", &[(4, 5), (7, 23), (11, 21), (13, 15)]);
     }
 
     /// `cargo test --release -p codecraft-syntax -- --ignored --nocapture`

@@ -3,11 +3,13 @@
 //! Git status in the tree, tabs, gutter and toolbar, and reloading what other programs change on disk.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod appearance;
 mod colors;
 mod editor;
 mod find;
 mod git;
 mod icons;
+mod look;
 mod script;
 mod tree;
 mod watch;
@@ -18,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use codecraft_syntax as syntax;
 use codecraft_text::{Buffer, TextError};
-use codecraft_theme::{Corners, Palette, Theme};
+use codecraft_theme::{Corners, Palette, THEMES};
 use egui::{Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use git::{Change, Repo};
@@ -122,9 +124,15 @@ struct App {
     /// The user chose to discard unsaved changes and quit.
     allow_close: bool,
     active: Option<usize>,
-    theme: Theme,
-    corners: Corners,
-    applied: Option<(Theme, Corners)>,
+    look: look::Look,
+    store: look::Store,
+    /// The colours of `look` for this frame, and what egui's style was last made from.
+    palette: Palette,
+    applied: Option<(Palette, Corners)>,
+    /// Around panels. Held while the mouse is down, so a corner slider stays under the pointer.
+    gap: i8,
+    /// The Appearance tab, after the files. It shows while no file is active.
+    page: Option<appearance::Page>,
     show_project: bool,
     show_outline: bool,
     show_bottom: bool,
@@ -167,6 +175,7 @@ impl App {
             .egui_ctx
             .load_texture("mark", egui::ColorImage::from_rgba_unmultiplied([2, 2], &pixels), egui::TextureOptions::LINEAR);
         let watch = watch::Watch::new(&root, &cc.egui_ctx);
+        let (store, look) = look::Store::open();
         let mut app = App {
             root,
             tree,
@@ -183,9 +192,12 @@ impl App {
             tab_shown: (None, 0, 0.0),
             allow_close: false,
             active: None,
-            theme: Theme::default(),
-            corners: Corners::default(),
+            palette: look.palette(),
+            look,
+            store,
+            page: None,
             applied: None,
+            gap: 0,
             show_project: true,
             show_outline: false,
             show_bottom: true,
@@ -208,15 +220,15 @@ impl App {
     fn with_capture_env(mut self) -> Self {
         if let Some(theme) = std::env::var("CODECRAFT_THEME")
             .ok()
-            .and_then(|t| Theme::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(&t)))
+            .and_then(|t| THEMES.into_iter().find(|x| x.0.eq_ignore_ascii_case(&t)))
         {
-            self.theme = theme;
+            self.look.theme.name = theme.0.to_owned();
         }
         if let Some(corners) = std::env::var("CODECRAFT_CORNERS")
             .ok()
-            .and_then(|t| Corners::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(&t)))
+            .and_then(|t| Corners::PRESETS.into_iter().find(|x| x.0.eq_ignore_ascii_case(&t)))
         {
-            self.corners = corners;
+            self.look.corners = corners.1;
         }
         if let Some(bottom) = std::env::var("CODECRAFT_BOTTOM")
             .ok()
@@ -255,6 +267,21 @@ impl App {
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("Couldn't open {}: {e}", path.display())),
+        }
+    }
+
+    fn open_page(&mut self) {
+        self.page.get_or_insert_default();
+        self.active = None;
+    }
+
+    fn close_page(&mut self) {
+        self.page = None;
+        if self.active.is_none() {
+            self.active = self.tabs.len().checked_sub(1);
+        }
+        if let Some(tab) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+            tab.focus = true;
         }
     }
 
@@ -463,7 +490,7 @@ impl App {
     /// A dialog with buttons from right to left, the first one highlighted. Returns the clicked button
     /// and whether the dialog was dismissed (Escape or a click outside).
     fn dialog(&self, ctx: &egui::Context, id: &str, title: &str, body: &str, buttons: &[&str]) -> (Option<usize>, bool) {
-        let p = self.theme.palette();
+        let p = self.palette;
         let frame = Frame::new()
             .fill(p.raised)
             .stroke(Stroke::new(1.0, p.line))
@@ -568,8 +595,11 @@ impl App {
         } else if save && let Some(i) = self.active {
             self.save(i, ctx);
         }
-        if close && let Some(i) = self.active {
-            self.close(i);
+        if close {
+            match self.active {
+                Some(i) => self.close(i),
+                None => self.close_page(),
+            }
         }
     }
 
@@ -644,22 +674,22 @@ impl App {
     }
 
     fn radii(&self) -> codecraft_theme::Radii {
-        self.corners.radii()
+        self.look.corners.radii()
     }
 
     /// Radius for widgets that become pills in the Rounded style.
     fn pill(&self) -> u8 {
-        if self.corners == Corners::Rounded { 255 } else { self.radii().control }
+        if self.look.corners.pills() { 255 } else { self.radii().control }
     }
 
     fn island(&self, fill: Color32) -> Frame {
         let r = self.radii();
-        let p = self.theme.palette();
+        let p = self.palette;
         let frame = Frame::new()
             .fill(fill)
             .corner_radius(CornerRadius::same(r.panel))
-            .outer_margin(Margin::same(r.gap));
-        if r.gap > 0 { frame.stroke(Stroke::new(1.0, p.line_soft)) } else { frame }
+            .outer_margin(Margin::same(self.gap));
+        if self.gap > 0 { frame.stroke(Stroke::new(1.0, p.line_soft)) } else { frame }
     }
 
     /// Draw a panel's content, then cut its corners round again: egui only clips to rectangles, so
@@ -668,7 +698,7 @@ impl App {
         // The frame's 1-point border sits just outside the content.
         let rect = ui.max_rect().expand(1.0);
         content(self, ui);
-        let (p, radius) = (self.theme.palette(), self.radii().panel);
+        let (p, radius) = (self.palette, self.radii().panel);
         if radius == 0 {
             return;
         }
@@ -697,7 +727,7 @@ impl App {
     }
 
     fn widget_style(&self, height: f32) -> ChipStyle {
-        let p = self.theme.palette();
+        let p = self.palette;
         ChipStyle {
             height,
             pad: 8.0,
@@ -742,9 +772,20 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.tick_capture(ui);
-        if self.applied != Some((self.theme, self.corners)) {
-            ui.ctx().set_global_style(codecraft_theme::style(self.theme, self.corners));
-            self.applied = Some((self.theme, self.corners));
+        self.palette = self.look.palette();
+        let now = (self.palette, self.look.corners);
+        if self.applied != Some(now) {
+            ui.ctx().set_global_style(codecraft_theme::style(&now.0, now.1));
+            self.applied = Some(now);
+        }
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.gap = self.radii().gap;
+        }
+        // Not on every step of a drag.
+        if !ui.input(|i| i.pointer.any_down())
+            && let Err(e) = self.store.sync(&self.look)
+        {
+            self.error = Some(format!("Couldn't save the appearance settings: {e}"));
         }
         let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.focused {
@@ -761,8 +802,8 @@ impl eframe::App for App {
         self.tick_folder(ui.ctx(), frame);
         self.shortcuts(ui.ctx());
 
-        let p = self.theme.palette();
-        let square = self.corners == Corners::Square;
+        let p = self.palette;
+        let square = self.look.corners.joined();
         ui.painter().rect_filled(ui.max_rect(), 0.0, p.shell);
 
         egui::Panel::top("toolbar")
@@ -849,7 +890,7 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         let r = self.pill();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -925,7 +966,9 @@ impl App {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings (arrive in M9)", Tone::Normal);
+                if icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings: Appearance", Tone::Normal).clicked() {
+                    self.open_page();
+                }
                 icons::icon_button(ui, &p, r, 30.0, Icon::Search, "Find anything (arrives in M2)", Tone::Normal);
                 let roller = icons::icon_button(ui, &p, r, 30.0, Icon::Roller, "Theme and corners", Tone::Normal);
                 egui::Popup::menu(&roller).align(egui::RectAlign::BOTTOM_END).show(|ui| self.theme_menu(ui));
@@ -950,16 +993,23 @@ impl App {
         });
     }
 
-    /// The theme and corner-style menu under the paint roller. Keys 1–3 pick a theme.
+    /// The theme and corner menu under the paint roller: the first three themes (also on keys 1–3),
+    /// the current one when it is another, the corner styles (keys 4–6), and the way to the Appearance page.
     fn theme_menu(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         ui.set_width(212.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         for (n, key) in [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3].into_iter().enumerate() {
             if ui.input(|i| i.key_pressed(key))
-                && let Some(theme) = Theme::ALL.get(n)
+                && let Some(theme) = THEMES.get(n)
             {
-                self.theme = *theme;
+                self.look.theme.name = theme.0.to_owned();
+                ui.close();
+            }
+        }
+        for (key, corners) in [egui::Key::Num4, egui::Key::Num5, egui::Key::Num6].into_iter().zip(Corners::PRESETS) {
+            if ui.input(|i| i.key_pressed(key)) {
+                self.look.corners = corners.1;
                 ui.close();
             }
         }
@@ -969,10 +1019,11 @@ impl App {
             ui.painter().galley(pos2(rect.left() + 8.0, rect.bottom() - 6.0 - g.size().y), g, p.muted);
         };
         heading(ui, "Theme");
-        for (n, theme) in Theme::ALL.into_iter().enumerate() {
-            let tp = theme.palette();
-            let swatches = [tp.editor, tp.shell, if theme == Theme::Forest { tp.caret } else { tp.indicator }];
-            if self.menu_row(ui, Some(n + 1), theme.name(), self.theme == theme, |ui, right, y| {
+        let themes = self.look.themes().enumerate().filter(|(n, t)| *n < 3 || t.0 == self.look.theme.name);
+        let themes: Vec<(usize, String, Palette)> = themes.map(|(n, t)| (n, t.0.to_owned(), *t.1)).collect();
+        for (n, name, tp) in themes {
+            let swatches = [tp.editor, tp.shell, if name == "Forest" { tp.caret } else { tp.indicator }];
+            if self.menu_row(ui, (n < 3).then_some(n + 1), &name, self.look.theme.name == name, |ui, right, y| {
                 for (i, c) in swatches.into_iter().rev().enumerate() {
                     let r = Rect::from_center_size(pos2(right - 5.0 - i as f32 * 13.0, y), vec2(10.0, 10.0));
                     ui.painter().rect_filled(r, 3.0, c);
@@ -980,36 +1031,41 @@ impl App {
                         .rect_stroke(r, 3.0, Stroke::new(1.0, Color32::from_gray(127).gamma_multiply(0.35)), egui::StrokeKind::Inside);
                 }
             }) {
-                self.theme = theme;
+                self.look.theme.name = name;
                 ui.close();
             }
         }
-        ui.add_space(4.0);
-        let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-        ui.painter()
-            .hline(sep.shrink2(vec2(2.0, 0.0)).x_range(), sep.center().y, Stroke::new(1.0, p.line_soft));
-        ui.add_space(4.0);
+        let divider = |ui: &mut Ui| {
+            ui.add_space(4.0);
+            let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+            ui.painter()
+                .hline(sep.shrink2(vec2(2.0, 0.0)).x_range(), sep.center().y, Stroke::new(1.0, p.line_soft));
+            ui.add_space(4.0);
+        };
+        divider(ui);
         heading(ui, "Corners");
-        for corners in Corners::ALL {
-            let on = self.corners == corners;
-            if self.menu_row(ui, None, corners.name(), on, |ui, right, y| {
+        for ((n, (name, corners)), radius) in (4..).zip(Corners::PRESETS).zip([0.0, 5.0, 12.0]) {
+            let on = self.look.corners == corners;
+            if self.menu_row(ui, Some(n), name, on, |ui, right, y| {
                 let color = if on { p.text } else { p.muted };
-                let radius = match corners {
-                    Corners::Square => 0.0,
-                    Corners::Standard => 5.0,
-                    Corners::Rounded => 12.0,
-                };
                 corner_glyph(ui.painter(), pos2(right - 14.0, y - 7.0), radius, Stroke::new(1.75, color));
             }) {
-                self.corners = corners;
+                self.look.corners = corners;
                 ui.close();
             }
+        }
+        divider(ui);
+        if self.menu_row(ui, None, "More…", false, |ui, right, y| {
+            icons::paint(ui, Icon::ChevR, pos2(right - 7.0, y), 14.0, p.muted)
+        }) {
+            self.open_page();
+            ui.close();
         }
     }
 
     /// One radio row of the theme menu; `extra` draws at the right edge. Returns true when picked.
     fn menu_row(&self, ui: &mut Ui, num: Option<usize>, name: &str, on: bool, extra: impl FnOnce(&Ui, f32, f32)) -> bool {
-        let p = self.theme.palette();
+        let p = self.palette;
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
         let radius = self.radii().control;
@@ -1065,7 +1121,7 @@ impl App {
     }
 
     fn stripe_left(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         let r = self.pill();
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -1090,7 +1146,7 @@ impl App {
     }
 
     fn stripe_right(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         let r = self.pill();
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -1108,7 +1164,7 @@ impl App {
     }
 
     fn panel_head(&self, ui: &mut Ui, title: &str) -> bool {
-        let p = self.theme.palette();
+        let p = self.palette;
         let mut hide = false;
         ui.allocate_ui_with_layout(vec2(ui.available_width(), HEAD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.add_space(12.0);
@@ -1128,7 +1184,7 @@ impl App {
     }
 
     fn project(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         if self.panel_head(ui, "Project") {
             self.show_project = false;
         }
@@ -1139,7 +1195,7 @@ impl App {
             p: &p,
             repo: self.repo.as_ref(),
             selected: selected.as_deref(),
-            pill: self.corners == Corners::Rounded,
+            pill: self.look.corners.pills(),
             root_hint: &hint,
         };
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1155,19 +1211,21 @@ impl App {
 
     /// The active file's classes, functions and methods; a click jumps there.
     fn outline(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         if self.panel_head(ui, "Outline") {
             self.show_outline = false;
         }
-        let pill = self.corners == Corners::Rounded;
+        let pill = self.look.corners.pills();
         let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) else {
             empty_state(ui, &p, "No file is open.");
             return;
         };
         if doc.symbols.is_empty() {
             let text = match doc.lang {
-                syntax::Lang::TypeScript | syntax::Lang::Tsx | syntax::Lang::JavaScript | syntax::Lang::Python => "Nothing to list in this file.",
-                _ => "Outlines work for TypeScript, JavaScript and Python.",
+                syntax::Lang::TypeScript | syntax::Lang::Tsx | syntax::Lang::JavaScript | syntax::Lang::Python | syntax::Lang::Rust => {
+                    "Nothing to list in this file."
+                }
+                _ => "Outlines work for TypeScript, JavaScript, Python and Rust.",
             };
             empty_state(ui, &p, text);
             return;
@@ -1208,7 +1266,7 @@ impl App {
     }
 
     fn bottom_window(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         let changes = self.repo.as_ref().map_or(0, |r| r.files.len());
         let mut hide = false;
         ui.allocate_ui_with_layout(vec2(ui.available_width(), HEAD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1226,7 +1284,7 @@ impl App {
                 }
                 let style = ChipStyle {
                     pad: 10.0,
-                    fill: on.then_some(p.raised),
+                    fill: on.then_some(p.plate()),
                     ..self.widget_style(28.0)
                 };
                 let resp = icons::chip(ui, &p, &style, tool.name(), parts);
@@ -1264,7 +1322,7 @@ impl App {
     }
 
     fn run_body(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         let r = self.radii().small;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
@@ -1287,7 +1345,7 @@ impl App {
     }
 
     fn git_body(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         let Some(repo) = &self.repo else {
             empty_state(ui, &p, "This folder is not in a Git repository, or Git is not installed.");
             return;
@@ -1330,7 +1388,7 @@ impl App {
     }
 
     fn status(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         let style = ChipStyle {
             height: 20.0,
             pad: 7.0,
@@ -1396,10 +1454,14 @@ impl App {
     }
 
     fn editor(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         self.tab_bar(ui);
 
         let Some(active) = self.active else {
+            if let Some(page) = &mut self.page {
+                page.show(ui, &mut self.look, &p, self.store.dir());
+                return;
+            }
             ui.centered_and_justified(|ui| {
                 ui.label(egui::RichText::new("Open a file from the Project tool window, or another folder with Ctrl+Shift+O").color(p.muted));
             });
@@ -1443,10 +1505,10 @@ impl App {
     }
 
     fn tab_bar(&mut self, ui: &mut Ui) {
-        let p = self.theme.palette();
+        let p = self.palette;
         let r = self.radii();
-        let square = self.corners == Corners::Square;
-        let rounded = self.corners == Corners::Rounded;
+        let square = self.look.corners.joined();
+        let rounded = self.look.corners.pills();
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), TABS_H), Sense::hover());
         ui.painter().rect_filled(
             bar,
@@ -1468,10 +1530,13 @@ impl App {
         };
         let gap = if square { 0.0 } else { 2.0 };
         let view = bar.shrink2(vec2(inset, 0.0));
+        let page = self.page.as_ref().map(|_| "Appearance");
         let names: Vec<_> = self
             .tabs
             .iter()
-            .map(|t| ui.painter().layout_no_wrap(t.name.clone(), icons::ui_font(13.0), Color32::PLACEHOLDER))
+            .map(|t| t.name.as_str())
+            .chain(page)
+            .map(|name| ui.painter().layout_no_wrap(name.to_owned(), icons::ui_font(13.0), Color32::PLACEHOLDER))
             .collect();
         // Badge, name and close button with their padding.
         let widths: Vec<f32> = names.iter().map(|g| 12.0 + 15.0 + 7.0 + g.size().x + 7.0 + 18.0 + 10.0).collect();
@@ -1481,8 +1546,9 @@ impl App {
         }
         // Bring the active tab into view when it, the number of tabs or the room changes, not while
         // the user scrolls.
-        let shown = (self.active, self.tabs.len(), view.width());
-        let reveal = if self.tab_shown == shown { None } else { self.active };
+        let current = self.active.or(page.map(|_| self.tabs.len()));
+        let shown = (current, names.len(), view.width());
+        let reveal = if self.tab_shown == shown { None } else { current };
         self.tab_shown = shown;
         self.tab_scroll = scroll_tabs(&widths, gap, view.width(), self.tab_scroll, reveal);
         let more_right = widths.iter().map(|w| w + gap).sum::<f32>() - gap - self.tab_scroll > view.width() + 0.5;
@@ -1494,9 +1560,14 @@ impl App {
         let top = bar.top() + inset;
         let mut close = None;
         let mut pick = None;
-        for (i, ((tab, g), w)) in self.tabs.iter().zip(names).zip(widths).enumerate() {
-            let active = self.active == Some(i);
-            let path = tab.buffer.path().map(Path::to_path_buf).unwrap_or_default();
+        // The last one without a file is the Appearance page.
+        let tabs = self.tabs.iter().map(Some).chain(page.map(|_| None));
+        for (i, ((tab, g), w)) in tabs.zip(names).zip(widths).enumerate() {
+            let active = current == Some(i);
+            let name = tab.map_or("Appearance", |t| t.name.as_str());
+            let modified = tab.is_some_and(|t| t.buffer.is_modified());
+            let missing = tab.is_some_and(|t| t.buffer.is_missing());
+            let path = tab.and_then(|t| t.buffer.path()).map(Path::to_path_buf).unwrap_or_default();
             let change = self.change(&path);
             let rect = Rect::from_min_max(pos2(x, top), pos2(x + w, bar.bottom()));
             x += w + gap;
@@ -1506,7 +1577,7 @@ impl App {
             let id = ui.scope_id().with(("tab", i));
             let resp = ui.interact(rect, id, Sense::click());
             let x_rect = Rect::from_center_size(pos2(rect.right() - 10.0 - 9.0, rect.center().y), vec2(18.0, 18.0));
-            let x_resp = ui.interact(x_rect, id.with("x"), Sense::click()).on_hover_text(format!("Close {}", tab.name));
+            let x_resp = ui.interact(x_rect, id.with("x"), Sense::click()).on_hover_text(format!("Close {name}"));
             let radius = if square {
                 CornerRadius::ZERO
             } else {
@@ -1526,7 +1597,12 @@ impl App {
                 ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, p.line_soft));
             }
             let y = rect.center().y;
-            icons::file_badge(ui, &p, &path, pos2(rect.left() + 12.0 + 7.5, y));
+            let badge = pos2(rect.left() + 12.0 + 7.5, y);
+            if tab.is_some() {
+                icons::file_badge(ui, &p, &path, badge);
+            } else {
+                icons::paint(ui, Icon::Gear, badge, 15.0, p.muted);
+            }
             let color = match change {
                 Some(Change::Modified) => p.modified_text,
                 Some(Change::Added) => p.added_text,
@@ -1535,14 +1611,14 @@ impl App {
             };
             let name_x = rect.left() + 34.0..=rect.left() + 34.0 + g.size().x;
             ui.painter().galley(pos2(rect.left() + 34.0, y - g.size().y / 2.0), g, color);
-            if tab.buffer.is_missing() {
+            if missing {
                 ui.painter().hline(name_x, y + 1.0, Stroke::new(1.0, color));
                 resp.clone().on_hover_text("Deleted from disk. Saving creates it again.");
             }
             if x_resp.hovered() {
                 ui.painter().rect_filled(x_rect, r.small, p.raised);
             }
-            if tab.buffer.is_modified() && !x_resp.hovered() {
+            if modified && !x_resp.hovered() {
                 // Unsaved changes: a dot where the close button is, until the pointer reaches it.
                 ui.painter().circle_filled(x_rect.center(), 4.0, p.text);
             } else {
@@ -1558,13 +1634,13 @@ impl App {
                 ui.painter().rect_filled(underline, if square { 0.0 } else { 2.0 }, p.indicator);
             }
             let mut state = change.map(|c| format!(", {}", c.label())).unwrap_or_default();
-            if tab.buffer.is_modified() {
+            if modified {
                 state.push_str(", unsaved changes");
             }
-            if tab.buffer.is_missing() {
+            if missing {
                 state.push_str(", deleted from disk");
             }
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, format!("{}{state}", tab.name)));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, format!("{name}{state}")));
             if x_resp.clicked() || resp.middle_clicked() {
                 close = Some(i);
             } else if resp.clicked() {
@@ -1579,12 +1655,19 @@ impl App {
         if more_right {
             fade(ui.painter(), edge(view.right() - 24.0), Color32::TRANSPARENT, p.panel);
         }
-        if let Some(i) = pick {
-            self.active = Some(i);
-            self.tabs[i].focus = true;
+        let files = self.tabs.len();
+        match pick {
+            Some(i) if i < files => {
+                self.active = Some(i);
+                self.tabs[i].focus = true;
+            }
+            Some(_) => self.open_page(),
+            None => {}
         }
-        if let Some(i) = close {
-            self.close(i);
+        match close {
+            Some(i) if i < files => self.close(i),
+            Some(_) => self.close_page(),
+            None => {}
         }
     }
 }

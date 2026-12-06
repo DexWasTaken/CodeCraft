@@ -115,7 +115,7 @@ pub fn icon_button(ui: &mut Ui, p: &Palette, radius: u8, side: f32, icon: Icon, 
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, tone != Tone::Disabled, selected, label));
     let hot = tone != Tone::Disabled && (resp.hovered() || resp.has_focus());
     if selected {
-        ui.painter().rect_filled(rect, radius, p.raised);
+        ui.painter().rect_filled(rect, radius, p.plate());
     } else if hot {
         ui.painter().rect_filled(rect, radius, p.hover);
     }
@@ -177,6 +177,8 @@ pub fn file_badge(ui: &Ui, p: &Palette, path: &Path, center: egui::Pos2) {
 pub fn symbol_badge(ui: &Ui, p: &Palette, kind: SymbolKind, center: egui::Pos2) {
     let (letter, color) = match kind {
         SymbolKind::Class => ("C", p.syntax.type_name),
+        SymbolKind::Struct => ("S", p.syntax.type_name),
+        SymbolKind::Impl => ("{}", p.muted),
         SymbolKind::Interface => ("I", p.syntax.type_name),
         SymbolKind::Enum => ("E", p.syntax.type_name),
         SymbolKind::Type => ("T", p.syntax.type_name),
