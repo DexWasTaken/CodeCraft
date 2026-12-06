@@ -1,17 +1,20 @@
 //! CodeCraft desktop app: the main window with the JetBrains-style layout.
-//! M0: themes and corner styles, project tree, tabs, an editor with syntax colours and colour boxes,
-//! Git status in the tree, tabs, gutter and toolbar, and reloading what other programs change on disk.
+//! It holds the project tree, tabs, editor views and tool windows, runs commands, and keeps Git status
+//! and the files on disk in step.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appearance;
 mod colors;
+mod commands;
 mod editor;
 mod find;
 mod git;
 mod history;
 mod icons;
+mod index;
 mod layout;
 mod look;
+mod results;
 mod script;
 mod search;
 mod tree;
@@ -26,6 +29,7 @@ use codecraft_text::{Buffer, TextError};
 use codecraft_theme::{Corners, Palette, THEMES};
 use egui::{Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
+use commands::Command;
 use git::{Change, Repo};
 use icons::{ChipStyle, Icon, Part, Tone};
 use layout::Layout;
@@ -40,7 +44,13 @@ const CRUMBS_H: f32 = 28.0;
 const GIT_EVERY: Duration = Duration::from_secs(2);
 /// How soon to look again at a file another program still has locked.
 const DISK_RETRY: Duration = Duration::from_secs(1);
-const OPEN_FOLDER: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::O);
+/// How long a note stays in the status bar.
+const NOTE_TIME: Duration = Duration::from_secs(5);
+/// Places to go back to past this many are forgotten.
+const MAX_TRAIL: usize = 100;
+
+/// A file, and a line and column (from 0) in it.
+type Place = (PathBuf, usize, usize);
 
 fn main() -> eframe::Result {
     let root = std::env::args_os()
@@ -77,6 +87,7 @@ type GitFacts = (Option<Repo>, Vec<(PathBuf, Option<Vec<String>>)>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Bottom {
+    Find,
     Run,
     Terminal,
     Problems,
@@ -85,10 +96,11 @@ enum Bottom {
 }
 
 impl Bottom {
-    const ALL: [Bottom; 5] = [Bottom::Run, Bottom::Terminal, Bottom::Problems, Bottom::Git, Bottom::History];
+    const ALL: [Bottom; 6] = [Bottom::Find, Bottom::Run, Bottom::Terminal, Bottom::Problems, Bottom::Git, Bottom::History];
 
     fn name(self) -> &'static str {
         match self {
+            Bottom::Find => "Find",
             Bottom::Run => "Run",
             Bottom::Terminal => "Terminal",
             Bottom::Problems => "Problems",
@@ -99,6 +111,7 @@ impl Bottom {
 
     fn icon(self) -> Icon {
         match self {
+            Bottom::Find => Icon::Search,
             Bottom::Run => Icon::Play,
             Bottom::Terminal => Icon::Term,
             Bottom::Problems => Icon::Alert,
@@ -116,6 +129,16 @@ struct App {
     find: find::Find,
     history: history::History,
     search: search::Search,
+    index: index::Index,
+    results: results::Results,
+    /// A question about a name, with the file, revision and caret it was asked at.
+    asked: Option<(mpsc::Receiver<index::Answer>, (PathBuf, u64, usize))>,
+    /// Places left by a jump, the latest last, and those gone back from.
+    back: Vec<Place>,
+    forward: Vec<Place>,
+    double_shift: commands::DoubleShift,
+    /// Open Find anything on this frame.
+    find_now: bool,
     /// Files shown before, the latest first.
     recent: Vec<PathBuf>,
     pending_close: Option<Close>,
@@ -164,6 +187,8 @@ struct App {
     focused: bool,
     mark: egui::TextureHandle,
     error: Option<String>,
+    /// Something to know that isn't an error, and since when it shows.
+    note: Option<(String, Instant)>,
     capture: Option<Capture>,
     script: Option<script::Script>,
 }
@@ -195,6 +220,14 @@ impl App {
         let watch = watch::Watch::new(&root, &cc.egui_ctx);
         let (store, look) = look::Store::open();
         let mut app = App {
+            index: index::Index::new(&root, store.dir().map(|d| d.join("index")), &cc.egui_ctx),
+            results: results::Results::default(),
+            asked: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            double_shift: commands::DoubleShift::default(),
+            find_now: false,
+            note: None,
             root,
             tree,
             tabs: Vec::new(),
@@ -279,7 +312,141 @@ impl App {
         self
     }
 
+    /// Show a file, and remember where the user was.
     fn open(&mut self, path: &Path) {
+        if self.active.and_then(|i| self.tabs.get(i)).is_some_and(|t| t.path() != Some(path)) {
+            self.leave();
+        }
+        self.show_file(path);
+    }
+
+    /// Where the caret is.
+    fn here(&self) -> Option<Place> {
+        let doc = self.active.and_then(|i| self.tabs.get(i))?;
+        let (line, col) = codecraft_text::cursor::line_col(&doc.buffer, doc.sel.head);
+        Some((doc.path()?.to_path_buf(), line, col))
+    }
+
+    /// Remember where the caret is, to go back to after a jump.
+    fn leave(&mut self) {
+        if let Some(here) = self.here() {
+            remember(&mut self.back, here);
+            self.forward.clear();
+        }
+    }
+
+    /// Go to a line and column (from 0) in a file.
+    fn jump(&mut self, path: &Path, line: usize, col: usize) {
+        self.leave();
+        self.visit(path, line, col);
+    }
+
+    fn visit(&mut self, path: &Path, line: usize, col: usize) {
+        self.show_file(path);
+        if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)).filter(|t| t.path() == Some(path)) {
+            doc.go_to(line, col);
+        }
+    }
+
+    /// Go back to where the last jump started, or forward again.
+    fn retrace(&mut self, forward: bool) {
+        let here = self.here();
+        loop {
+            let from = if forward { &mut self.forward } else { &mut self.back };
+            let Some((path, line, col)) = from.pop() else { return };
+            let same = here.as_ref().is_some_and(|h| h.0 == path && h.1 == line);
+            if same || !(path.is_file() || self.tabs.iter().any(|t| t.path() == Some(&path))) {
+                continue;
+            }
+            if let Some(here) = here {
+                remember(if forward { &mut self.back } else { &mut self.forward }, here);
+            }
+            return self.visit(&path, line, col);
+        }
+    }
+
+    fn say(&mut self, note: impl Into<String>) {
+        self.note = Some((note.into(), Instant::now()));
+    }
+
+    /// The text of every open file.
+    fn open_texts(&self) -> Vec<index::Open> {
+        let text = |t: &editor::Doc| Some((t.path()?.to_path_buf(), t.buffer.rope().clone(), t.buffer.is_modified()));
+        self.tabs.iter().filter_map(text).collect()
+    }
+
+    /// Look up where the name at the caret is defined, or used.
+    fn ask(&mut self, usages: bool, ctx: &egui::Context) {
+        let Some(((path, line, col), doc)) = self.here().zip(self.active.and_then(|i| self.tabs.get(i))) else {
+            return;
+        };
+        if !codecraft_model::File::is_code(doc.lang) {
+            return self.say("Definitions and usages work for TypeScript, JavaScript, Python and Rust.");
+        }
+        let place = (path.clone(), doc.buffer.revision(), doc.sel.head);
+        let question = index::Question {
+            path,
+            line,
+            col,
+            open: self.open_texts(),
+            usages,
+        };
+        self.asked = Some((self.index.ask(question, ctx), place));
+        self.note = None;
+        if usages && !self.index.project().ready {
+            self.results.wait();
+            self.show_window(Bottom::Find);
+        }
+    }
+
+    /// Show the answer to the last question.
+    fn tick_answer(&mut self) {
+        let Some((rx, asked_at)) = &self.asked else { return };
+        let answer = match rx.try_recv() {
+            Ok(answer) => answer,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => return self.asked = None,
+        };
+        let doc = self.active.and_then(|i| self.tabs.get(i));
+        let moved = doc.is_none_or(|d| d.path() != Some(&asked_at.0) || (d.buffer.revision(), d.sel.head) != (asked_at.1, asked_at.2));
+        self.asked = None;
+        match answer {
+            index::Answer::Usages(name, _) if name.is_empty() => self.say("There is no name at the caret."),
+            index::Answer::Usages(name, spots) => {
+                self.results.show_usages(name, spots);
+                self.show_window(Bottom::Find);
+            }
+            // Never pull someone away who went on with something else.
+            index::Answer::Definition { .. } if moved || self.dialog_open() => {}
+            index::Answer::Definition { name, .. } if name.is_empty() => self.say("There is no name at the caret."),
+            index::Answer::Definition {
+                spots, guess, ready: false, ..
+            } if guess || spots.is_empty() => {
+                self.say("Still indexing the project. Try again in a moment.");
+            }
+            index::Answer::Definition { name, spots, guess, .. } => match spots.as_slice() {
+                [] => self.say(format!("“{name}” isn't defined in this project.")),
+                [spot] => {
+                    let (path, line, col) = (spot.path.clone(), spot.line, spot.col);
+                    self.jump(&path, line, col);
+                    if guess {
+                        self.say(format!("Found by name only: the type in front of “{name}” isn't known."));
+                    }
+                }
+                _ if guess => self
+                    .search
+                    .choose(format!("Everything called {name}, as the type in front of it isn't known"), spots),
+                _ => self.search.choose(format!("Definitions of {name}"), spots),
+            },
+        }
+    }
+
+    fn show_window(&mut self, tool: Bottom) {
+        self.bottom = tool;
+        self.show_bottom = true;
+    }
+
+    fn show_file(&mut self, path: &Path) {
         if let Some(i) = self.tabs.iter().position(|t| t.buffer.path() == Some(path)) {
             self.show_tab(i);
             return;
@@ -316,7 +483,7 @@ impl App {
 
     /// Show Find anything and do what is picked there.
     fn find_anything(&mut self, ctx: &egui::Context) {
-        use search::{Action, Go};
+        use search::Go;
         if !self.search.open {
             return;
         }
@@ -324,76 +491,100 @@ impl App {
             self.search.close();
             return;
         }
-        let unsaved = self.tabs.iter().filter(|t| t.buffer.is_modified());
         let scope = search::Scope {
             root: &self.root,
             look: &self.look,
             recent: &self.recent,
-            unsaved: unsaved.filter_map(|t| Some((t.path()?.to_path_buf(), t.buffer.rope().clone()))).collect(),
+            project: self.index.project(),
+            open: self.open_texts(),
         };
         let Some(go) = self.search.show(ctx, &self.palette, self.look.corners, &scope) else {
             return;
         };
         ctx.request_repaint();
-        let action = match go {
-            Go::Action(action) => action,
-            Go::Theme(name) => return self.look.theme.name = name,
-            Go::Text(name) => return self.look.text.name = name,
-            Go::Corners(corners) => return self.look.corners = corners,
-            Go::File(path) => return self.open(&path),
-            Go::Place(path, line, col) => {
-                self.open(&path);
-                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)).filter(|t| t.path() == Some(&path)) {
-                    doc.go_to(line, col);
-                }
-                return;
-            }
+        match go {
+            Go::Command(command) => self.run(command, ctx),
+            Go::Theme(name) => self.look.theme.name = name,
+            Go::Text(name) => self.look.text.name = name,
+            Go::Corners(corners) => self.look.corners = corners,
+            Go::File(path) => self.open(&path),
+            Go::Place(path, line, col) => self.jump(&path, line, col),
             Go::Line(line) => {
+                self.leave();
                 if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
                     doc.go_to(line, 0);
                 }
-                return;
             }
-        };
-        let show = |app: &mut App, tool| {
-            app.bottom = tool;
-            app.show_bottom = true;
-        };
-        match action {
-            Action::Save => {
+        }
+    }
+
+    /// Do what a shortcut, a menu or Find anything asks for.
+    fn run(&mut self, command: Command, ctx: &egui::Context) {
+        let doc = self.active.and_then(|i| self.tabs.get_mut(i));
+        match command {
+            Command::FindAnything => {
+                self.search.start();
+                if self.watch.is_none() {
+                    self.index.rescan();
+                }
+            }
+            Command::Save => {
                 if let Some(i) = self.active {
                     self.save(i, ctx);
                 }
             }
-            Action::SaveAll => {
+            Command::SaveAll => {
                 self.save_all(ctx);
             }
-            Action::CloseTab => match self.active {
+            Command::CloseTab => match self.active {
                 Some(i) => self.close(i),
                 None => self.close_page(),
             },
-            Action::OpenFolder => self.pick_folder = true,
-            Action::Find | Action::Replace => {
-                if let Some(doc) = self.active.and_then(|i| self.tabs.get(i)) {
-                    self.find.start(doc, action == Action::Replace);
+            Command::OpenFolder => self.pick_folder = true,
+            Command::Find | Command::Replace => {
+                if let Some(doc) = doc {
+                    self.find.start(doc, command == Command::Replace);
                 }
             }
-            Action::Split => self.toggle_split(),
-            Action::Layout(layout) => self.set_layout(layout),
-            Action::SwitchSide => self.next_view(),
-            Action::FoldAll | Action::UnfoldAll => {
-                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
-                    doc.fold(action == Action::FoldAll, true);
+            Command::FindNext | Command::FindPrevious => {
+                if let Some(doc) = doc {
+                    self.find.step(doc, command == Command::FindPrevious);
                 }
             }
-            Action::Project => self.show_project = !self.show_project,
-            Action::Outline => self.show_outline = !self.show_outline,
-            Action::Run => show(self, Bottom::Run),
-            Action::Terminal => show(self, Bottom::Terminal),
-            Action::Problems => show(self, Bottom::Problems),
-            Action::Git => show(self, Bottom::Git),
-            Action::History => show(self, Bottom::History),
-            Action::Appearance => self.open_page(),
+            Command::FindInFiles => {
+                let (project, open) = (self.index.project(), self.open_texts());
+                let scope = results::Scope {
+                    project: &project,
+                    open: &open,
+                    asking: false,
+                };
+                self.results.find(self.active.and_then(|i| self.tabs.get(i)), &scope, ctx);
+                self.show_window(Bottom::Find);
+            }
+            Command::Definition => self.ask(false, ctx),
+            Command::Usages => self.ask(true, ctx),
+            Command::Back => self.retrace(false),
+            Command::Forward => self.retrace(true),
+            Command::Split => self.toggle_split(),
+            Command::Layout(layout) => self.set_layout(layout),
+            Command::SwitchSide => self.next_view(),
+            Command::Project => self.show_project = !self.show_project,
+            Command::Outline => self.show_outline = !self.show_outline,
+            Command::Results => self.show_window(Bottom::Find),
+            Command::Run => self.show_window(Bottom::Run),
+            Command::Terminal => self.show_window(Bottom::Terminal),
+            Command::Problems => self.show_window(Bottom::Problems),
+            Command::Git => self.show_window(Bottom::Git),
+            Command::History => self.show_window(Bottom::History),
+            Command::Appearance => self.open_page(),
+            Command::ZoomIn => egui::gui_zoom::zoom_in(ctx),
+            Command::ZoomOut => egui::gui_zoom::zoom_out(ctx),
+            Command::ZoomReset => ctx.set_zoom_factor(1.0),
+            Command::Edit(edit) => {
+                if let Some(error) = doc.and_then(|d| d.run(edit)) {
+                    self.error = Some(error);
+                }
+            }
         }
     }
 
@@ -563,6 +754,7 @@ impl App {
         let mut changed = false;
         while let Some(batch) = self.watch.as_ref().and_then(watch::Watch::next) {
             changed = true;
+            self.index.changed(&batch);
             if batch.rescan {
                 self.tree.refresh(None);
             } else if !batch.dirs.is_empty() {
@@ -677,6 +869,11 @@ impl App {
         let Some(root) = self.next_root.take() else { return };
         self.keep_unsaved();
         self.search = search::Search::default();
+        self.index = index::Index::new(&root, self.store.dir().map(|d| d.join("index")), ctx);
+        self.results = results::Results::default();
+        self.asked = None;
+        self.back.clear();
+        self.forward.clear();
         self.recent.clear();
         self.tabs.clear();
         self.views.clear();
@@ -766,70 +963,55 @@ impl App {
         ok
     }
 
-    /// Saving, finding, opening a folder and closing a tab work wherever the focus is, except in a dialog.
+    /// Commands work wherever the focus is, except in a dialog. The editor does its own in between the
+    /// text that is typed.
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        use egui::{Key, KeyboardShortcut, Modifiers};
-        let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
-        if self.search.open && key(Modifiers::COMMAND, Key::K) {
-            self.search.close();
+        use egui::{Event, PointerButton};
+        let find_now = std::mem::take(&mut self.find_now);
+        let dialog = self.dialog_open();
+        let mut commands = Vec::new();
+        ctx.input_mut(|i| {
+            i.events.retain(|event| {
+                let command = match event {
+                    Event::Key {
+                        key, pressed: true, modifiers, ..
+                    } => commands::on_key(*key, *modifiers),
+                    _ => None,
+                };
+                let ours = command.filter(|c| !matches!(c, Command::Edit(_)) && (!dialog || *c == Command::FindAnything));
+                commands.extend(ours);
+                ours.is_none()
+            });
+            for (button, command) in [(PointerButton::Extra1, Command::Back), (PointerButton::Extra2, Command::Forward)] {
+                if i.pointer.button_pressed(button) {
+                    commands.push(command);
+                }
+            }
+        });
+        if find_now {
+            commands.push(Command::FindAnything);
+        }
+        if self.search.open && !find_now && commands.contains(&Command::FindAnything) {
+            return self.search.close();
+        }
+        for command in commands {
+            // One may have opened a dialog.
+            if !self.dialog_open() {
+                self.run(command, ctx);
+            }
         }
         if self.dialog_open() {
             return;
         }
-        if key(Modifiers::COMMAND, Key::K) {
-            self.search.start(&self.root, ctx);
-            return;
-        }
-        let zoom = Modifiers::COMMAND | Modifiers::ALT;
-        if key(zoom, Key::Equals) || key(zoom, Key::Plus) {
-            egui::gui_zoom::zoom_in(ctx);
-        } else if key(zoom, Key::Minus) {
-            egui::gui_zoom::zoom_out(ctx);
-        } else if key(zoom, Key::Num0) {
-            ctx.set_zoom_factor(1.0);
-        }
-        if key(Modifiers::COMMAND, Key::Backslash) {
-            self.toggle_split();
-        }
-        if key(Modifiers::NONE, Key::F6) {
-            self.next_view();
-        }
-        if key(Modifiers::ALT, Key::Num7) {
-            self.show_outline = !self.show_outline;
-        }
-        if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
-            if key(Modifiers::COMMAND, Key::F) {
-                self.find.start(doc, false);
-            }
-            if key(Modifiers::COMMAND, Key::R) || key(Modifiers::COMMAND, Key::H) {
-                self.find.start(doc, true);
-            }
-            if key(Modifiers::SHIFT, Key::F3) {
-                self.find.step(doc, true);
-            } else if key(Modifiers::NONE, Key::F3) {
-                self.find.step(doc, false);
-            }
-            // Escape closes an open menu or colour picker before the find bar.
-            if self.find.open && !doc.picker_open() && !egui::Popup::is_any_open(ctx) && key(Modifiers::NONE, Key::Escape) {
-                self.find.close(doc);
-            }
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&OPEN_FOLDER)) {
-            self.pick_folder = true;
-        }
-        let save_all = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)));
-        let save = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)));
-        let close = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F4)));
-        if save_all {
-            self.save_all(ctx);
-        } else if save && let Some(i) = self.active {
-            self.save(i, ctx);
-        }
-        if close {
-            match self.active {
-                Some(i) => self.close(i),
-                None => self.close_page(),
-            }
+        // Escape closes an open menu or colour picker before the find bar.
+        if self.find.open
+            && !self.results.focused
+            && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
+            && !doc.picker_open()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.find.close(doc);
         }
     }
 
@@ -977,23 +1159,10 @@ impl eframe::App for App {
         if !cfg!(target_os = "macos") {
             drop_alt_text(&mut raw.events);
         }
-        let Some(step) = self.script.as_mut().and_then(script::Script::next) else {
-            return;
-        };
-        match step {
-            script::Step::Events(events) => {
-                raw.events.extend(events);
-            }
-            script::Step::Wait(_) => {}
-            script::Step::Folder(path) => self.open_folder(path, ctx),
-            script::Step::Select(l1, c1, l2, c2) => {
-                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
-                    let anchor = codecraft_text::cursor::pos(&doc.buffer, l1, c1);
-                    let head = codecraft_text::cursor::pos(&doc.buffer, l2, c2);
-                    doc.sel = codecraft_text::Selection::new(anchor, head);
-                    doc.focus = true;
-                }
-            }
+        self.script_step(ctx, raw);
+        let now = Instant::now();
+        for event in &raw.events {
+            self.find_now |= self.double_shift.saw(event, now);
         }
     }
 
@@ -1026,6 +1195,7 @@ impl eframe::App for App {
             // The watcher covers the project folder; this catches open files outside it.
             self.check_files();
             if self.watch.is_none() {
+                self.index.rescan();
                 self.tree.refresh(None);
             }
         }
@@ -1037,6 +1207,7 @@ impl eframe::App for App {
             ui.ctx().request_repaint_after(wait);
         }
         self.shortcuts(ui.ctx());
+        self.tick_answer();
 
         let p = self.palette;
         let square = self.look.corners.joined();
@@ -1106,6 +1277,28 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Play the next step of a developer script.
+    fn script_step(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some(step) = self.script.as_mut().and_then(script::Script::next) else {
+            return;
+        };
+        match step {
+            script::Step::Events(events) => {
+                raw.events.extend(events);
+            }
+            script::Step::Wait(_) => {}
+            script::Step::Folder(path) => self.open_folder(path, ctx),
+            script::Step::Select(l1, c1, l2, c2) => {
+                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+                    let anchor = codecraft_text::cursor::pos(&doc.buffer, l1, c1);
+                    let head = codecraft_text::cursor::pos(&doc.buffer, l2, c2);
+                    doc.sel = codecraft_text::Selection::new(anchor, head);
+                    doc.focus = true;
+                }
+            }
+        }
+    }
+
     fn tick_capture(&mut self, ui: &Ui) {
         let Some(capture) = &mut self.capture else { return };
         if capture.requested {
@@ -1152,7 +1345,7 @@ impl App {
             )
             .on_hover_text(self.root.display().to_string());
             egui::Popup::menu(&chip).show(|ui| {
-                let keys = ui.ctx().format_shortcut(&OPEN_FOLDER);
+                let keys = commands::keys(Command::OpenFolder);
                 let button = egui::Button::new("Open folder…").shortcut_text(keys).min_size(vec2(220.0, 28.0));
                 if ui.add(button).clicked() {
                     self.pick_folder = true;
@@ -1182,12 +1375,18 @@ impl App {
                 if m + a + d > 0 {
                     ui.add_space(6.0);
                     let mut parts = Vec::new();
-                    for (n, color) in [(m, p.modified), (a, p.added), (d, p.removed)].into_iter().filter(|(n, _)| *n > 0) {
+                    // A narrow window only has room for the numbers.
+                    let words = ui.ctx().content_rect().width() >= 1100.0;
+                    let counts = [(m, p.modified, "modified"), (a, p.added, "added"), (d, p.removed, "removed")];
+                    for (n, color, word) in counts.into_iter().filter(|c| c.0 > 0) {
                         if !parts.is_empty() {
                             parts.push(Part::Gap(10.0));
                         }
                         parts.push(Part::Dot(8.0, color));
                         parts.push(Part::Text(n.to_string(), icons::semibold(13.0), p.text));
+                        if words {
+                            parts.push(Part::Text(word.to_owned(), icons::ui_font(13.0), p.muted));
+                        }
                     }
                     let style = ChipStyle {
                         pad: 10.0,
@@ -1206,8 +1405,9 @@ impl App {
                 if icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings: Appearance", Tone::Normal).clicked() {
                     self.open_page();
                 }
-                if icons::icon_button(ui, &p, r, 30.0, Icon::Search, "Find anything (Ctrl+K)", Tone::Normal).clicked() {
-                    self.search.start(&self.root, ui.ctx());
+                let tip = commands::tip("Find anything", Command::FindAnything);
+                if icons::icon_button(ui, &p, r, 30.0, Icon::Search, &tip, Tone::Normal).clicked() {
+                    self.run(Command::FindAnything, ui.ctx());
                 }
                 let roller = icons::icon_button(ui, &p, r, 30.0, Icon::Roller, "Theme and corners", Tone::Normal);
                 egui::Popup::menu(&roller).align(egui::RectAlign::BOTTOM_END).show(|ui| self.theme_menu(ui));
@@ -1422,7 +1622,8 @@ impl App {
             }
             icons::icon_button(ui, &p, r, 30.0, Icon::Db, "Database (not planned for v1)", Tone::Normal);
             let tone = if self.show_outline { Tone::Active } else { Tone::Normal };
-            if icons::icon_button(ui, &p, r, 30.0, Icon::Struct, "Outline (Alt+7)", tone).clicked() {
+            let tip = commands::tip("Outline", Command::Outline);
+            if icons::icon_button(ui, &p, r, 30.0, Icon::Struct, &tip, tone).clicked() {
                 self.show_outline = !self.show_outline;
             }
         });
@@ -1526,7 +1727,10 @@ impl App {
                 }
             });
         if let Some((line, col)) = go {
-            doc.go_to(line, col);
+            self.leave();
+            if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+                doc.go_to(line, col);
+            }
         }
     }
 
@@ -1574,6 +1778,7 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(body.intersect(ui.clip_rect()));
         match self.bottom {
+            Bottom::Find => self.find_body(&mut child),
             Bottom::Run => self.run_body(&mut child),
             Bottom::Terminal => empty_state(&mut child, &p, "The terminal arrives in milestone M5 (see PLAN.md), with run configurations."),
             Bottom::Problems => empty_state(
@@ -1590,6 +1795,30 @@ impl App {
             }
         }
         ui.advance_cursor_after_rect(body);
+    }
+
+    fn find_body(&mut self, ui: &mut Ui) {
+        let (project, open) = (self.index.project(), self.open_texts());
+        let scope = results::Scope {
+            project: &project,
+            open: &open,
+            asking: self.asked.is_some(),
+        };
+        match self.results.show(ui, &self.palette, self.radii().small, &scope) {
+            Some(results::Go::Jump(jump)) => {
+                let (line, col) = jump.line_col();
+                self.jump(&jump.path, line, col);
+                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)).filter(|t| t.path() == Some(&jump.path)) {
+                    jump.show(doc);
+                }
+            }
+            Some(results::Go::Editor) => {
+                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+                    doc.focus = true;
+                }
+            }
+            None => {}
+        }
     }
 
     fn run_body(&mut self, ui: &mut Ui) {
@@ -1698,8 +1927,24 @@ impl App {
                     vec![Part::Icon(Icon::Alert, 12.0, p.error), Part::Text(error.clone(), font.clone(), p.error)],
                 );
             }
+            if let Some((note, since)) = &self.note {
+                let left = NOTE_TIME.saturating_sub(since.elapsed());
+                if !left.is_zero() {
+                    icons::chip(ui, &p, &style, note, vec![Part::Text(note.clone(), font.clone(), p.text)]);
+                    ui.ctx().request_repaint_after(left);
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                if let Some((done, total)) = self.index.progress() {
+                    let text = if total == 0 {
+                        "Indexing…".to_owned()
+                    } else {
+                        format!("Indexing {done} of {total}")
+                    };
+                    icons::chip(ui, &p, &style, &text, vec![Part::Text(text.clone(), font.clone(), p.muted)]);
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
+                }
                 if let Some(repo) = &self.repo {
                     icons::chip(
                         ui,
@@ -1737,7 +1982,12 @@ impl App {
                 return;
             }
             ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("Ctrl+K finds any file, symbol or action. Ctrl+Shift+O opens another folder.").color(p.muted));
+                let keys = [Command::FindAnything, Command::OpenFolder].map(commands::keys);
+                let text = format!(
+                    "{} or double Shift finds any file, symbol or action. {} opens another folder.",
+                    keys[0], keys[1]
+                );
+                ui.label(egui::RichText::new(text).color(p.muted));
             });
             return;
         };
@@ -1833,6 +2083,9 @@ impl App {
         }
         if outcome.focused && !main && !moving {
             self.go_to_view(side);
+        }
+        if outcome.definition {
+            self.ask(false, ui.ctx());
         }
     }
 
@@ -2000,7 +2253,12 @@ impl App {
         }
         let files = self.tabs.len();
         match pick {
-            Some(i) if i < files => self.show_tab(i),
+            Some(i) if i < files => {
+                if self.active != Some(i) {
+                    self.leave();
+                }
+                self.show_tab(i);
+            }
             Some(_) => self.open_page(),
             None => {}
         }
@@ -2009,6 +2267,17 @@ impl App {
             Some(_) => self.close_page(),
             None => {}
         }
+    }
+}
+
+/// Add a place to go back to, once for every line.
+fn remember(trail: &mut Vec<Place>, place: Place) {
+    if trail.last().is_some_and(|last| last.0 == place.0 && last.1 == place.1) {
+        trail.pop();
+    }
+    trail.push(place);
+    if trail.len() > MAX_TRAIL {
+        trail.remove(0);
     }
 }
 

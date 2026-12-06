@@ -1,83 +1,33 @@
 //! Find anything (Ctrl+K): files, symbols, actions, settings and text in the project, from one field.
-//! The file and symbol lists are made in the background each time it opens; files that didn't change
-//! since aren't parsed again.
+//! The files and symbols come from the project index. The same window is used to pick one of several
+//! definitions.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
-use codecraft_syntax::{Lang, Parsed, Symbol, SymbolKind};
-use codecraft_text::Rope;
+use codecraft_syntax::SymbolKind;
 use codecraft_theme::{Corners, Palette};
 use egui::{Key, Modifiers, Sense, Stroke, Ui, pos2, vec2};
 
+use crate::commands::{self, Command, Entry};
 use crate::icons::{self, Icon};
-use crate::layout::Layout;
+use crate::index::{self, Open, Project, Spot};
 use crate::look::Look;
-use crate::{git, tree};
 
-const MAX_FILES: usize = 50_000;
-/// Larger files are searched for neither symbols nor text.
-const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_LINES: usize = 30;
+/// More definitions than this aren't listed until the filter narrows them down.
+const MAX_CHOICES: usize = 200;
 /// Text is searched for from this many characters, after a pause in typing.
 const MIN_TEXT: usize = 3;
 const PAUSE: Duration = Duration::from_millis(150);
 const ROW_H: f32 = 30.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    Save,
-    SaveAll,
-    CloseTab,
-    OpenFolder,
-    Find,
-    Replace,
-    Split,
-    Layout(Layout),
-    SwitchSide,
-    FoldAll,
-    UnfoldAll,
-    Project,
-    Outline,
-    Run,
-    Terminal,
-    Problems,
-    Git,
-    History,
-    Appearance,
-}
-
-const ACTIONS: [(Action, &str, &str); 21] = [
-    (Action::Save, "Save", "Ctrl+S"),
-    (Action::SaveAll, "Save all", "Ctrl+Shift+S"),
-    (Action::Find, "Find in file", "Ctrl+F"),
-    (Action::Replace, "Replace in file", "Ctrl+R"),
-    (Action::Split, "Split the editor, or go back to one view", "Ctrl+\\"),
-    (Action::SwitchSide, "Switch to the next view", "F6"),
-    (Action::History, "Local history", ""),
-    (Action::OpenFolder, "Open folder…", "Ctrl+Shift+O"),
-    (Action::Appearance, "Appearance: themes, text colours and corners", ""),
-    (Action::CloseTab, "Close tab", "Ctrl+F4"),
-    (Action::FoldAll, "Fold all", "Ctrl+Shift+-"),
-    (Action::UnfoldAll, "Unfold all", "Ctrl+Shift+="),
-    (Action::Layout(Layout::Top), "Split in three: left, right and top", ""),
-    (Action::Layout(Layout::Bottom), "Split in three: left, right and bottom", ""),
-    (Action::Layout(Layout::Four), "Split in four: one view in each corner", ""),
-    (Action::Project, "Show or hide the project tree", ""),
-    (Action::Outline, "Show or hide the outline", "Alt+7"),
-    (Action::Run, "Run window", ""),
-    (Action::Terminal, "Terminal window", ""),
-    (Action::Problems, "Problems window", ""),
-    (Action::Git, "Git window", ""),
-];
-
 /// What the user picked.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Go {
-    Action(Action),
+    Command(Command),
     Theme(String),
     Text(String),
     Corners(Corners),
@@ -94,7 +44,7 @@ struct Hit {
     title: String,
     detail: String,
     /// At the right edge.
-    keys: &'static str,
+    keys: String,
     symbol: Option<SymbolKind>,
 }
 
@@ -104,35 +54,22 @@ impl Hit {
             go,
             title,
             detail,
-            keys: "",
+            keys: String::new(),
             symbol: None,
         }
     }
 
-    fn action((action, title, keys): &(Action, &str, &'static str)) -> Hit {
+    fn command(entry: &Entry) -> Hit {
         Hit {
-            keys,
-            ..Hit::new(Go::Action(*action), (*title).to_owned(), String::new())
+            keys: entry.keys(),
+            ..Hit::new(Go::Command(entry.command), entry.title.to_owned(), String::new())
         }
     }
 }
 
 struct Section {
-    title: &'static str,
+    title: String,
     hits: Vec<Hit>,
-}
-
-/// Paths, with how they look from the project folder.
-type Files = Arc<Vec<(PathBuf, String)>>;
-/// Symbols with the index of their file.
-type Symbols = Arc<Vec<(usize, Symbol)>>;
-type Cache = Arc<Mutex<HashMap<PathBuf, (SystemTime, Vec<Symbol>)>>>;
-
-enum Found {
-    Files(Files),
-    Symbols(Files, Symbols),
-    /// Text found, for which search.
-    Lines(u64, Vec<Hit>),
 }
 
 #[derive(Default)]
@@ -145,14 +82,15 @@ pub struct Search {
     /// `sections` is out of date.
     stale: bool,
     sections: Vec<Section>,
-    files: Files,
-    symbols: (Files, Symbols),
+    /// What `sections` was made from.
+    project: Arc<Project>,
     lines: Vec<Hit>,
-    cache: Cache,
-    channel: Option<(mpsc::Sender<Found>, mpsc::Receiver<Found>)>,
+    /// Text that is being looked for arrives here.
+    searching: Option<mpsc::Receiver<Vec<Hit>>>,
     /// Goes up with every text search, so older ones stop.
     turn: Arc<AtomicU64>,
-    searching: bool,
+    /// Pick one of these, under this title, rather than find anything.
+    choices: Option<(String, Vec<Hit>)>,
 }
 
 /// What the app knows that results depend on.
@@ -161,49 +99,58 @@ pub struct Scope<'a> {
     pub look: &'a Look,
     /// Recently shown files, the latest first.
     pub recent: &'a [PathBuf],
-    /// Open files with unsaved changes: their text wins over what is on disk.
-    pub unsaved: Vec<(PathBuf, Rope)>,
+    pub project: Arc<Project>,
+    /// Open files: their text wins over what is on disk.
+    pub open: Vec<Open>,
 }
 
 impl Search {
-    pub fn start(&mut self, root: &Path, ctx: &egui::Context) {
+    pub fn start(&mut self) {
         self.open = true;
         self.query.clear();
         self.lines.clear();
-        self.searching = false;
+        self.searching = None;
+        self.choices = None;
         self.picked = 0;
         self.stale = true;
-        let (tx, rx) = mpsc::channel();
-        self.channel = Some((tx.clone(), rx));
-        let (root, ctx, cache) = (root.to_path_buf(), ctx.clone(), self.cache.clone());
-        std::thread::spawn(move || {
-            let files: Files = Arc::new(list_files(&root));
-            let _ = tx.send(Found::Files(files.clone()));
-            ctx.request_repaint();
-            let symbols = list_symbols(&files, &cache);
-            let _ = tx.send(Found::Symbols(files, Arc::new(symbols)));
-            ctx.request_repaint();
-        });
+        self.reveal = true;
+    }
+
+    /// Let the user pick one of several places.
+    pub fn choose(&mut self, title: String, spots: Vec<Spot>) {
+        self.start();
+        let hit = |s: Spot| {
+            let title = crate::editor::expand_tabs(s.text.trim()).chars().take(160).collect::<String>();
+            let title = if title.is_empty() { s.rel.clone() } else { title };
+            Hit::new(Go::Place(s.path, s.line, s.col), title, format!("{}:{}", s.rel, s.line + 1))
+        };
+        self.choices = Some((title, spots.into_iter().map(hit).collect()));
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.turn.fetch_add(1, Ordering::Relaxed);
-        self.channel = None;
+        self.searching = None;
+        self.choices = None;
     }
 
-    fn poll(&mut self) {
-        while let Some(found) = self.channel.as_ref().and_then(|c| c.1.try_recv().ok()) {
-            match found {
-                Found::Files(files) => self.files = files,
-                Found::Symbols(files, symbols) => self.symbols = (files, symbols),
-                Found::Lines(turn, lines) if turn == self.turn.load(Ordering::Relaxed) => {
-                    self.lines = lines;
-                    self.searching = false;
-                }
-                Found::Lines(..) => {}
+    fn poll(&mut self, scope: &Scope, ctx: &egui::Context) {
+        match self.searching.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(lines)) => {
+                self.lines = lines;
+                self.searching = None;
+                self.stale = true;
             }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => self.searching = None,
+            _ => {}
+        }
+        if !Arc::ptr_eq(&self.project, &scope.project) {
+            let first = self.project.files.is_empty() && !scope.project.files.is_empty();
+            self.project = scope.project.clone();
             self.stale = true;
+            if first {
+                self.search_text(scope, ctx);
+            }
         }
     }
 
@@ -211,19 +158,19 @@ impl Search {
     fn search_text(&mut self, scope: &Scope, ctx: &egui::Context) {
         let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
         self.lines.clear();
+        self.searching = None;
         let query = self.query.trim().to_owned();
-        self.searching = query.chars().count() >= MIN_TEXT && !query.starts_with(':');
-        let Some((tx, _)) = self.channel.as_ref().filter(|_| self.searching) else {
+        if query.chars().count() < MIN_TEXT || query.starts_with(':') || self.choices.is_some() {
             return;
-        };
-        let (tx, files, unsaved, ctx, now) = (tx.clone(), self.files.clone(), scope.unsaved.clone(), ctx.clone(), self.turn.clone());
-        let root = scope.root.to_path_buf();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.searching = Some(rx);
+        let (files, open, ctx, now) = (scope.project.files.clone(), scope.open.clone(), ctx.clone(), self.turn.clone());
         std::thread::spawn(move || {
             std::thread::sleep(PAUSE);
             let current = || now.load(Ordering::Relaxed) == turn;
-            let files = if files.is_empty() && current() { Arc::new(list_files(&root)) } else { files };
-            if let Some(lines) = find_lines(&files, &unsaved, &query, current) {
-                let _ = tx.send(Found::Lines(turn, lines));
+            if let Some(lines) = find_lines(&files, &open, &query, current) {
+                let _ = tx.send(lines);
                 ctx.request_repaint();
             }
         });
@@ -238,30 +185,35 @@ impl Search {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             Hit::new(Go::File(path.to_path_buf()), name, folder)
         };
-        let mut parts: Vec<(&'static str, Vec<Hit>)> = Vec::new();
-        if query.is_empty() {
+        let mut parts: Vec<(&str, Vec<Hit>)> = Vec::new();
+        if let Some((title, hits)) = &self.choices {
+            let fits = |h: &&Hit| query.is_empty() || file_score(&query, &h.title).or_else(|| file_score(&query, &h.detail)).is_some();
+            parts.push((title, hits.iter().filter(fits).take(MAX_CHOICES).cloned().collect()));
+        } else if query.is_empty() {
             // The latest is the one on screen.
             parts.push(("Recent files", scope.recent.iter().skip(1).take(6).map(|p| file(p)).collect()));
-            parts.push(("Actions", ACTIONS.iter().take(9).map(Hit::action).collect()));
+            parts.push(("Actions", commands::ALL.iter().take(commands::SUGGESTED).map(Hit::command).collect()));
         } else if let Some(line) = query.strip_prefix(':') {
             let line = line.trim().parse::<usize>().ok().filter(|l| *l > 0);
             let hit = line.map(|l| Hit::new(Go::Line(l - 1), format!("Go to line {l}"), String::new()));
             parts.push(("Line", hit.into_iter().collect()));
         } else {
-            let files = best(6, self.files.iter(), |(_, rel)| file_score(&query, rel));
+            let files = best(6, self.project.files.iter(), |(_, rel)| file_score(&query, rel));
             let files = (files.0, "Files", files.1.into_iter().map(|(path, _)| file(path)).collect());
-            let symbols = best(6, self.symbols.1.iter(), |(_, s)| score(&query, &s.name));
-            let place = |(i, s): &(usize, Symbol)| {
-                let (path, rel) = self.symbols.0.get(*i)?;
-                let go = Go::Place(path.clone(), s.line, s.col);
-                Some(Hit {
-                    symbol: Some(s.kind),
-                    ..Hit::new(go, s.name.clone(), format!("{rel}:{}", s.line + 1))
-                })
-            };
-            let symbols = (symbols.0, "Symbols", symbols.1.into_iter().filter_map(place).collect());
+            let all = self.project.model.files().iter();
+            let all = all.flat_map(|f| f.facts.symbols.iter().map(move |s| (f, s)));
+            let found = best(6, all, |(_, s)| score(&query, &s.name));
+            let symbols = found.1.into_iter().map(|(f, s)| Hit {
+                symbol: Some(s.kind),
+                ..Hit::new(
+                    Go::Place(index::absolute(scope.root, &f.path), s.line, s.col),
+                    s.name.clone(),
+                    format!("{}:{}", f.path, s.line + 1),
+                )
+            });
+            let symbols = (found.0, "Symbols", symbols.collect());
             let setting = |go: Go, title: String| Hit::new(go, title, String::new());
-            let mut all: Vec<Hit> = ACTIONS.iter().map(Hit::action).collect();
+            let mut all: Vec<Hit> = commands::ALL.iter().map(Hit::command).collect();
             all.extend(scope.look.themes().map(|t| setting(Go::Theme(t.0.to_owned()), format!("Theme: {}", t.0))));
             let texts = scope.look.texts();
             all.extend(texts.iter().map(|t| setting(Go::Text(t.0.to_owned()), format!("Text colours: {}", t.0))));
@@ -274,7 +226,8 @@ impl Search {
             parts.push(("Text in files", self.lines.clone()));
         }
         let parts = parts.into_iter().filter(|p| !p.1.is_empty());
-        self.sections = parts.map(|(title, hits)| Section { title, hits }).collect();
+        let section = |(title, hits): (&str, Vec<Hit>)| Section { title: title.to_owned(), hits };
+        self.sections = parts.map(section).collect();
         self.picked = self.picked.min(self.count().saturating_sub(1));
     }
 
@@ -284,7 +237,7 @@ impl Search {
 
     /// Draw the window. Returns what was picked, and closes it then.
     pub fn show(&mut self, ctx: &egui::Context, p: &Palette, corners: Corners, scope: &Scope) -> Option<Go> {
-        self.poll();
+        self.poll(scope, ctx);
         if self.stale {
             self.update(scope);
         }
@@ -314,9 +267,13 @@ impl Search {
         let modal = egui::Modal::new(id).area(area).frame(frame).show(ctx, |ui| {
             let window = ctx.content_rect().size();
             ui.set_width(640.0_f32.min(window.x - 60.0));
+            let hint = match self.choices {
+                Some(_) => "Filter by code or path",
+                None => "Find files, symbols, actions, settings and text, or :12 for a line",
+            };
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Find files, symbols, actions, settings and text, or :12 for a line")
+                    .hint_text(hint)
                     .font(icons::ui_font(15.0))
                     .margin(egui::Margin::symmetric(10, 8))
                     .background_color(p.panel)
@@ -341,7 +298,7 @@ impl Search {
                     go = Some(clicked);
                 }
                 if count == 0 && !self.stale {
-                    let busy = self.searching || self.files.is_empty();
+                    let busy = self.choices.is_none() && (self.searching.is_some() || !self.project.ready);
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(if busy { "  Searching…" } else { "  Nothing found." }).color(p.muted));
                     ui.add_space(8.0);
@@ -361,7 +318,7 @@ impl Search {
         for section in &self.sections {
             let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
             let at = head.left_bottom() + vec2(10.0, -5.0);
-            ui.painter().text(at, egui::Align2::LEFT_BOTTOM, section.title, icons::semibold(12.0), p.muted);
+            ui.painter().text(at, egui::Align2::LEFT_BOTTOM, &section.title, icons::semibold(12.0), p.muted);
             for hit in &section.hits {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
                 if resp.hovered() && moved {
@@ -384,7 +341,7 @@ impl Search {
                 }
                 // Muted text doesn't clear the selection colour.
                 let quiet = if on { p.text } else { p.muted };
-                let keys = ui.painter().layout_no_wrap(hit.keys.to_owned(), icons::ui_font(12.0), quiet);
+                let keys = ui.painter().layout_no_wrap(hit.keys.clone(), icons::ui_font(12.0), quiet);
                 let right = rect.right() - 12.0 - keys.size().x;
                 ui.painter().galley(pos2(right, y - keys.size().y / 2.0), keys, quiet);
                 // A long title is cut short before the place it was found in is.
@@ -412,8 +369,8 @@ impl Search {
 }
 
 /// The `n` best of `items` and the score of the first.
-fn best<'a, T>(n: usize, items: impl Iterator<Item = &'a T>, score: impl Fn(&T) -> Option<i32>) -> (i32, Vec<&'a T>) {
-    let mut scored: Vec<(i32, &T)> = items.filter_map(|i| Some((score(i)?, i))).collect();
+fn best<T>(n: usize, items: impl Iterator<Item = T>, score: impl Fn(&T) -> Option<i32>) -> (i32, Vec<T>) {
+    let mut scored: Vec<(i32, T)> = items.filter_map(|i| Some((score(&i)?, i))).collect();
     scored.sort_by_key(|s| std::cmp::Reverse(s.0));
     let first = scored.first().map_or(i32::MIN, |s| s.0);
     (first, scored.into_iter().take(n).map(|s| s.1).collect())
@@ -466,88 +423,16 @@ fn file_score(query: &str, rel: &str) -> Option<i32> {
     score(&query, name).or_else(path)
 }
 
-/// The project's files: what Git tracks or would track, or else everything outside build folders.
-fn list_files(root: &Path) -> Vec<(PathBuf, String)> {
-    let named = |path: PathBuf| {
-        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
-        (path, rel)
-    };
-    if let Some(files) = git::files(root) {
-        return files.into_iter().filter(|f| f.is_file()).take(MAX_FILES).map(named).collect();
-    }
-    let mut files = Vec::new();
-    let mut folders = vec![root.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_dir() && !tree::SKIP.iter().any(|s| entry.file_name() == *s) {
-                folders.push(entry.path());
-            } else if kind.is_file() {
-                files.push(named(entry.path()));
-            }
-            if files.len() >= MAX_FILES {
-                return files;
-            }
-        }
-    }
-    files
-}
-
-fn list_symbols(files: &[(PathBuf, String)], cache: &Cache) -> Vec<(usize, Symbol)> {
-    let mut all = Vec::new();
-    for (i, (path, _)) in files.iter().enumerate() {
-        let lang = Lang::from_path(path);
-        if !matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Python | Lang::Rust) {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(path) else { continue };
-        if meta.len() > MAX_BYTES {
-            continue;
-        }
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let known = cache.lock().ok().and_then(|c| c.get(path).filter(|c| c.0 == modified).map(|c| c.1.clone()));
-        let symbols = known.unwrap_or_else(|| {
-            let symbols = parse(path, lang).unwrap_or_default();
-            if let Ok(mut cache) = cache.lock() {
-                cache.insert(path.clone(), (modified, symbols.clone()));
-            }
-            symbols
-        });
-        all.extend(symbols.into_iter().map(|s| (i, s)));
-    }
-    all
-}
-
-fn parse(path: &Path, lang: Lang) -> Option<Vec<Symbol>> {
-    let text = Rope::from_str(&std::fs::read_to_string(path).ok()?);
-    let mut parsed = Parsed::new(lang, &text)?;
-    // A slow parse carries on in the background.
-    for _ in 0..200 {
-        if parsed.is_current() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-        parsed.poll(&text);
-    }
-    Some(parsed.snapshot().structure(&text).symbols)
-}
-
 /// Lines with `query` in them, ignoring case. `None` when `current` says another search took over.
-fn find_lines(files: &[(PathBuf, String)], unsaved: &[(PathBuf, Rope)], query: &str, current: impl Fn() -> bool) -> Option<Vec<Hit>> {
+fn find_lines(files: &[(PathBuf, String)], open: &[Open], query: &str, current: impl Fn() -> bool) -> Option<Vec<Hit>> {
     let regex = regex::RegexBuilder::new(&regex::escape(query)).case_insensitive(true).build().ok()?;
     let mut hits = Vec::new();
     for (path, rel) in files {
         if !current() {
             return None;
         }
-        let text = match unsaved.iter().find(|u| u.0 == *path) {
-            Some((_, rope)) => rope.to_string(),
-            None if std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_BYTES) => match std::fs::read_to_string(path) {
-                Ok(text) => text,
-                Err(_) => continue,
-            },
-            None => continue,
-        };
+        let text = open.iter().find(|o| o.0 == *path).map(|o| o.1.to_string());
+        let Some(text) = text.or_else(|| index::read_text(path)) else { continue };
         // Most files have no match at all.
         if !regex.is_match(&text) {
             continue;
@@ -569,6 +454,7 @@ fn find_lines(files: &[(PathBuf, String)], unsaved: &[(PathBuf, Rope)], query: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codecraft_text::Rope;
 
     #[test]
     fn closer_names_score_higher() {
@@ -591,7 +477,8 @@ mod tests {
     fn text_is_found_with_unsaved_changes() {
         let path = PathBuf::from("/nowhere/a.txt");
         let files = [(path.clone(), "a.txt".to_owned())];
-        let unsaved = [(path.clone(), Rope::from_str("x\n  é Hello"))];
+        let unsaved = [(path.clone(), Rope::from_str("x\n  é Hello"), true)];
+
         let hits = find_lines(&files, &unsaved, "hello", || true).unwrap();
         assert_eq!(hits[0].go, Go::Place(path, 1, 4));
         assert_eq!(hits[0].title, "é Hello");

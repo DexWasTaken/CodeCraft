@@ -1,0 +1,292 @@
+//! Everything the app can do by name, with its keys: one list for the shortcuts, menus, tooltips and
+//! Find anything.
+
+use std::time::{Duration, Instant};
+
+use egui::{Event, Key, Modifiers};
+
+use crate::layout::Layout;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    FindAnything,
+    Save,
+    SaveAll,
+    CloseTab,
+    OpenFolder,
+    Find,
+    Replace,
+    FindNext,
+    FindPrevious,
+    FindInFiles,
+    Definition,
+    Usages,
+    Back,
+    Forward,
+    Split,
+    Layout(Layout),
+    SwitchSide,
+    Project,
+    Outline,
+    Results,
+    Run,
+    Terminal,
+    Problems,
+    Git,
+    History,
+    Appearance,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Edit(Edit),
+}
+
+/// What the editor does itself, in between typed text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit {
+    Undo,
+    Redo,
+    SelectAll,
+    Duplicate,
+    DeleteLine,
+    Comment,
+    NextOccurrence,
+    DropOccurrence,
+    AllOccurrences,
+    CaretAbove,
+    CaretBelow,
+    Bracket,
+    Fold,
+    Unfold,
+    FoldAll,
+    UnfoldAll,
+}
+
+type Keys = (Modifiers, Key);
+
+pub struct Entry {
+    pub command: Command,
+    pub title: &'static str,
+    /// The first is the one to show.
+    keys: &'static [Keys],
+}
+
+const NONE: Modifiers = Modifiers::NONE;
+const ALT: Modifiers = Modifiers::ALT;
+const SHIFT: Modifiers = Modifiers::SHIFT;
+const CTRL: Modifiers = Modifiers::COMMAND;
+const CTRL_SHIFT: Modifiers = CTRL.plus(SHIFT);
+const CTRL_ALT: Modifiers = CTRL.plus(ALT);
+const CTRL_ALT_SHIFT: Modifiers = CTRL_ALT.plus(SHIFT);
+
+const fn entry(command: Command, title: &'static str, keys: &'static [Keys]) -> Entry {
+    Entry { command, title, keys }
+}
+
+/// The first ones are what Find anything suggests before anything is typed.
+pub const ALL: &[Entry] = &[
+    entry(Command::Save, "Save", &[(CTRL, Key::S)]),
+    entry(Command::SaveAll, "Save all", &[(CTRL_SHIFT, Key::S)]),
+    entry(Command::Find, "Find in file", &[(CTRL, Key::F)]),
+    entry(Command::Replace, "Replace in file", &[(CTRL, Key::R), (CTRL, Key::H)]),
+    entry(Command::FindInFiles, "Find in files", &[(CTRL_SHIFT, Key::F)]),
+    entry(Command::Definition, "Go to definition", &[(CTRL, Key::B)]),
+    entry(Command::Usages, "Find usages", &[(ALT, Key::F7)]),
+    entry(Command::Split, "Split the editor, or go back to one view", &[(CTRL, Key::Backslash)]),
+    entry(Command::OpenFolder, "Open folder…", &[(CTRL_SHIFT, Key::O)]),
+    entry(Command::Appearance, "Appearance: themes, text colours and corners", &[]),
+    entry(Command::FindAnything, "Find anything", &[(CTRL, Key::K)]),
+    entry(Command::Back, "Go back", &[(CTRL_ALT, Key::ArrowLeft)]),
+    entry(Command::Forward, "Go forward", &[(CTRL_ALT, Key::ArrowRight)]),
+    entry(Command::FindNext, "Next match in file", &[(NONE, Key::F3)]),
+    entry(Command::FindPrevious, "Previous match in file", &[(SHIFT, Key::F3)]),
+    entry(Command::History, "Local history", &[]),
+    entry(Command::SwitchSide, "Switch to the next view", &[(NONE, Key::F6)]),
+    entry(Command::CloseTab, "Close tab", &[(CTRL, Key::F4)]),
+    entry(Command::Edit(Edit::Undo), "Undo", &[(CTRL, Key::Z)]),
+    entry(Command::Edit(Edit::Redo), "Redo", &[(CTRL_SHIFT, Key::Z)]),
+    entry(Command::Edit(Edit::SelectAll), "Select all", &[(CTRL, Key::A)]),
+    entry(Command::Edit(Edit::Duplicate), "Duplicate line or selection", &[(CTRL, Key::D)]),
+    entry(Command::Edit(Edit::DeleteLine), "Delete line", &[(CTRL, Key::Y)]),
+    entry(Command::Edit(Edit::Comment), "Comment or uncomment lines", &[(CTRL, Key::Slash)]),
+    entry(Command::Edit(Edit::NextOccurrence), "Select the next occurrence as well", &[(ALT, Key::J)]),
+    entry(
+        Command::Edit(Edit::DropOccurrence),
+        "Let go of the last occurrence",
+        &[(ALT.plus(SHIFT), Key::J)],
+    ),
+    entry(Command::Edit(Edit::AllOccurrences), "Select all occurrences", &[(CTRL_ALT_SHIFT, Key::J)]),
+    entry(Command::Edit(Edit::CaretAbove), "Add a caret above", &[(CTRL_ALT, Key::ArrowUp)]),
+    entry(Command::Edit(Edit::CaretBelow), "Add a caret below", &[(CTRL_ALT, Key::ArrowDown)]),
+    entry(Command::Edit(Edit::Bracket), "Go to the matching bracket", &[(CTRL_SHIFT, Key::M)]),
+    entry(Command::Edit(Edit::Fold), "Fold", &[(CTRL, Key::Minus)]),
+    entry(Command::Edit(Edit::Unfold), "Unfold", &[(CTRL, Key::Equals), (CTRL, Key::Plus)]),
+    entry(Command::Edit(Edit::FoldAll), "Fold all", &[(CTRL_SHIFT, Key::Minus)]),
+    entry(
+        Command::Edit(Edit::UnfoldAll),
+        "Unfold all",
+        &[(CTRL_SHIFT, Key::Equals), (CTRL_SHIFT, Key::Plus)],
+    ),
+    entry(Command::Layout(Layout::Top), "Split in three: left, right and top", &[]),
+    entry(Command::Layout(Layout::Bottom), "Split in three: left, right and bottom", &[]),
+    entry(Command::Layout(Layout::Four), "Split in four: one view in each corner", &[]),
+    entry(Command::Project, "Show or hide the project tree", &[]),
+    entry(Command::Outline, "Show or hide the outline", &[(ALT, Key::Num7)]),
+    entry(Command::Results, "Find window", &[]),
+    entry(Command::Run, "Run window", &[]),
+    entry(Command::Terminal, "Terminal window", &[]),
+    entry(Command::Problems, "Problems window", &[]),
+    entry(Command::Git, "Git window", &[]),
+    entry(Command::ZoomIn, "Zoom in", &[(CTRL_ALT, Key::Equals), (CTRL_ALT, Key::Plus)]),
+    entry(Command::ZoomOut, "Zoom out", &[(CTRL_ALT, Key::Minus)]),
+    entry(Command::ZoomReset, "Zoom back to normal", &[(CTRL_ALT, Key::Num0)]),
+];
+
+/// How many of `ALL` to suggest.
+pub const SUGGESTED: usize = 10;
+
+impl Entry {
+    /// Its keys as text, or nothing when it has none.
+    pub fn keys(&self) -> String {
+        let Some((m, key)) = self.keys.first() else { return String::new() };
+        let held = [(m.command, "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+")];
+        let held: String = held.into_iter().filter(|h| h.0).map(|h| h.1).collect();
+        let key = match key {
+            Key::Minus => "-",
+            Key::Equals => "=",
+            Key::Slash => "/",
+            Key::Backslash => "\\",
+            Key::ArrowLeft => "Left",
+            Key::ArrowRight => "Right",
+            Key::ArrowUp => "Up",
+            Key::ArrowDown => "Down",
+            key => key.name(),
+        };
+        held + key
+    }
+}
+
+/// `label` with the keys of `command`, for a tooltip.
+pub fn tip(label: &str, command: Command) -> String {
+    match keys(command) {
+        keys if keys.is_empty() => label.to_owned(),
+        keys => format!("{label} ({keys})"),
+    }
+}
+
+pub fn keys(command: Command) -> String {
+    ALL.iter().find(|e| e.command == command).map(Entry::keys).unwrap_or_default()
+}
+
+/// The command on a key.
+pub fn on_key(key: Key, m: Modifiers) -> Option<Command> {
+    let is = |(want, k): &Keys| {
+        // Some keyboards need Shift to get at these two.
+        let m = if matches!(k, Key::Slash | Key::Backslash) {
+            Modifiers { shift: want.shift, ..m }
+        } else {
+            m
+        };
+        *k == key && m.matches_exact(*want)
+    };
+    ALL.iter().find(|e| e.keys.iter().any(is)).map(|e| e.command)
+}
+
+/// Notices Shift pressed twice in a row with nothing in between.
+#[derive(Default)]
+pub struct DoubleShift {
+    /// How often it went down or up so far, and when it last did.
+    steps: u8,
+    at: Option<Instant>,
+}
+
+impl DoubleShift {
+    const PAUSE: Duration = Duration::from_millis(350);
+
+    /// Returns true when Shift is let go of for the second time.
+    pub fn saw(&mut self, event: &Event, now: Instant) -> bool {
+        match event {
+            Event::ModifiersChanged(m) => {
+                let down = m.matches_exact(SHIFT);
+                let quick = self.at.is_some_and(|at| now.duration_since(at) < Self::PAUSE);
+                let next = match (down, m.is_none()) {
+                    (true, _) if self.steps == 2 && quick => 3,
+                    (true, _) => 1,
+                    (_, true) if self.steps % 2 == 1 && quick => self.steps + 1,
+                    _ => 0,
+                };
+                self.at = Some(now);
+                self.steps = next % 4;
+                return next == 4;
+            }
+            Event::Key {
+                key: Key::ShiftLeft | Key::ShiftRight,
+                ..
+            }
+            | Event::PointerMoved(_)
+            | Event::MouseMoved(_)
+            | Event::PointerGone => {}
+            // Any other key or button, the wheel, or leaving the window.
+            _ => self.steps = 0,
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_two_commands_share_a_key() {
+        let all: Vec<&Keys> = ALL.iter().flat_map(|e| e.keys).collect();
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[i + 1..].contains(a), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn keys_match_exactly() {
+        let ctrl = Modifiers { ctrl: true, ..CTRL };
+        assert_eq!(on_key(Key::S, ctrl), Some(Command::Save));
+        assert_eq!(on_key(Key::S, ctrl | SHIFT), Some(Command::SaveAll));
+        assert_eq!(on_key(Key::S, ctrl | ALT), None);
+        assert_eq!(on_key(Key::S, NONE), None);
+        // Ctrl+Shift+7 on many keyboards. Ctrl+Alt is AltGr, which types.
+        assert_eq!(on_key(Key::Slash, ctrl | SHIFT), Some(Command::Edit(Edit::Comment)));
+        assert_eq!(on_key(Key::Backslash, ctrl | ALT), None);
+        assert_eq!(keys(Command::Edit(Edit::UnfoldAll)), "Ctrl+Shift+=");
+        assert_eq!(tip("Outline", Command::Outline), "Outline (Alt+7)");
+        assert_eq!(tip("Git", Command::Git), "Git");
+    }
+
+    #[test]
+    fn double_shift_needs_two_quick_presses_and_nothing_else() {
+        let held = Event::ModifiersChanged;
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: SHIFT,
+        };
+        // How often it fires when `ms` pass before each event.
+        let count = |ms: u64, events: &[Event]| {
+            let (mut shift, mut now) = (DoubleShift::default(), Instant::now());
+            let fires = events.iter().filter(|e| {
+                now += Duration::from_millis(ms);
+                shift.saw(e, now)
+            });
+            fires.count()
+        };
+        let twice = [held(SHIFT), key(Key::ShiftLeft), held(NONE), held(SHIFT), held(NONE)];
+        assert_eq!(count(80, &twice), 1);
+        assert_eq!(count(400, &twice), 0);
+        assert_eq!(count(80, &twice[..4]), 0);
+        assert_eq!(count(80, &[twice.clone(), twice.clone()].concat()), 2);
+        assert_eq!(count(80, &[held(SHIFT), key(Key::A), held(NONE), held(SHIFT), held(NONE)]), 0);
+        assert_eq!(count(80, &[held(SHIFT), held(NONE), Event::Text("a".into()), held(SHIFT), held(NONE)]), 0);
+        assert_eq!(count(80, &[held(SHIFT), held(SHIFT | CTRL), held(SHIFT), held(NONE)]), 0);
+        assert_eq!(count(80, &[held(SHIFT), held(NONE), held(CTRL), held(NONE), held(SHIFT), held(NONE)]), 0);
+    }
+}

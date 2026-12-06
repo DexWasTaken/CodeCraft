@@ -10,6 +10,7 @@ license = "UNLICENSED"
 publish = false
 
 [workspace.dependencies]
+codecraft-model = { path = "crates/codecraft-model" }
 codecraft-syntax = { path = "crates/codecraft-syntax" }
 codecraft-text = { path = "crates/codecraft-text" }
 codecraft-theme = { path = "crates/codecraft-theme" }
@@ -20,9 +21,12 @@ ropey = { version = "1.6", default-features = false, features = ["simd"] }
 
 # Parsing runs on every keypress, and unoptimised C is slow enough to feel in debug builds.
 [profile.dev.package]
+
 ropey.opt-level = 3
 regex-automata.opt-level = 3
+codecraft-model.opt-level = 3
 codecraft-syntax.opt-level = 3
+
 tree-sitter.opt-level = 3
 tree-sitter-javascript.opt-level = 3
 tree-sitter-python.opt-level = 3

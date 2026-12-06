@@ -34,8 +34,8 @@ struct Job {
 
 /// The tree at one moment, cheap to take and free to go to another thread.
 pub struct Snapshot {
-    tree: Option<Tree>,
-    lang: Lang,
+    pub(crate) tree: Option<Tree>,
+    pub(crate) lang: Lang,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,18 +77,10 @@ pub struct Structure {
 impl Parsed {
     /// Parse a file, or `None` when its language has no grammar here or it is too large.
     pub fn new(lang: Lang, text: &Rope) -> Option<Parsed> {
-        let grammar = match lang {
-            Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-            Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX,
-            Lang::JavaScript => tree_sitter_javascript::LANGUAGE,
-            Lang::Python => tree_sitter_python::LANGUAGE,
-            Lang::Rust => tree_sitter_rust::LANGUAGE,
-            _ => return None,
-        };
+        let language = grammar(lang)?;
         if text.len_bytes() > MAX_BYTES {
             return None;
         }
-        let language = grammar.into();
         let mut parser = Parser::new();
         parser.set_language(&language).ok()?;
         let mut parsed = Parsed {
@@ -410,6 +402,18 @@ impl Snapshot {
     }
 }
 
+pub(crate) fn grammar(lang: Lang) -> Option<Language> {
+    let grammar = match lang {
+        Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX,
+        Lang::JavaScript => tree_sitter_javascript::LANGUAGE,
+        Lang::Python => tree_sitter_python::LANGUAGE,
+        Lang::Rust => tree_sitter_rust::LANGUAGE,
+        _ => return None,
+    };
+    Some(grammar.into())
+}
+
 fn move_along(tree: &mut Tree, edits: &[TextEdit]) {
     let point = |(row, column)| Point { row, column };
     for e in edits {
@@ -442,7 +446,7 @@ fn parse(parser: &mut Parser, text: &Rope, old: Option<&Tree>, deadline: Option<
 
 /// Visit the nodes in `range` (bytes) top-down, each with the nodes around it, outermost first (`Node::parent` searches from
 /// the root each time). `visit` says whether to go inside.
-fn walk<'t>(tree: Option<&'t Tree>, range: Range<usize>, mut visit: impl FnMut(Node<'t>, &[Node<'t>]) -> bool) {
+pub(crate) fn walk<'t>(tree: Option<&'t Tree>, range: Range<usize>, mut visit: impl FnMut(Node<'t>, &[Node<'t>]) -> bool) {
     let Some(tree) = tree else { return };
     let mut cursor = tree.walk();
     let mut above = Vec::new();
@@ -471,7 +475,7 @@ fn walk<'t>(tree: Option<&'t Tree>, range: Range<usize>, mut visit: impl FnMut(N
 }
 
 /// The `n`th node around the current one, 0 being its parent.
-fn nth<'t>(above: &[Node<'t>], n: usize) -> Option<Node<'t>> {
+pub(crate) fn nth<'t>(above: &[Node<'t>], n: usize) -> Option<Node<'t>> {
     above.iter().rev().nth(n).copied()
 }
 

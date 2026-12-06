@@ -621,6 +621,7 @@ dependencies = [
 name = "codecraft"
 version = "0.1.0"
 dependencies = [
+ "codecraft-model",
  "codecraft-syntax",
  "codecraft-text",
  "codecraft-theme",
@@ -632,6 +633,14 @@ dependencies = [
  "regex",
  "rfd",
  "similar",
+]
+
+[[package]]
+name = "codecraft-model"
+version = "0.1.0"
+dependencies = [
+ "codecraft-syntax",
+ "serde_json",
 ]
 
 [[package]]

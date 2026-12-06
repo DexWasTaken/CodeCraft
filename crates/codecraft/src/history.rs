@@ -302,7 +302,7 @@ fn now() -> u64 {
 }
 
 /// FNV-1a: the same in every version of the app, unlike the standard library's.
-fn hash(text: &str) -> u64 {
+pub fn hash(text: &str) -> u64 {
     text.bytes()
         .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }

@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use codecraft_theme::Palette;
 use egui::{Key, Modifiers, Sense, Stroke, Ui, vec2};
 
+use crate::commands::{self, Command};
 use crate::editor::Doc;
+
 use crate::icons::{self, ChipStyle, Icon, Part, Tone};
 
 pub const BAR_H: f32 = 36.0;
@@ -17,11 +19,11 @@ const MAX_MATCHES: usize = 10_000;
 const MANY: usize = 1_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Query {
-    text: String,
-    case: bool,
-    word: bool,
-    regex: bool,
+pub struct Query {
+    pub text: String,
+    pub case: bool,
+    pub word: bool,
+    pub regex: bool,
 }
 
 impl Query {
@@ -71,7 +73,32 @@ impl Query {
         found
     }
 
-    fn compile(&self) -> Result<regex::Regex, regex::Error> {
+    /// The buttons for match case, whole words and regular expressions.
+    pub fn chips(&mut self, ui: &mut Ui, p: &Palette, radius: u8) {
+        for (label, tip, on) in [
+            ("Cc", "Match case", &mut self.case),
+            ("W", "Whole words", &mut self.word),
+            (".*", "Regular expression", &mut self.regex),
+        ] {
+            let style = ChipStyle {
+                height: 24.0,
+                pad: 6.0,
+                gap: 0.0,
+                radius,
+                fill: on.then_some(p.select),
+                stroke: None,
+                hover: p.hover,
+            };
+            let color = if *on { p.text } else { p.muted };
+            let chip = icons::chip(ui, p, &style, tip, vec![Part::Text(label.into(), icons::semibold(12.0), color)]);
+            chip.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, tip));
+            if chip.on_hover_text(tip).clicked() {
+                *on = !*on;
+            }
+        }
+    }
+
+    pub fn compile(&self) -> Result<regex::Regex, regex::Error> {
         let mut pattern = if self.regex { self.text.clone() } else { regex::escape(&self.text) };
         if self.word {
             pattern = format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}");
@@ -295,27 +322,7 @@ impl Find {
             field.state.store(ui.ctx(), id);
         }
 
-        for (label, tip, on) in [
-            ("Cc", "Match case", &mut self.query.case),
-            ("W", "Whole words", &mut self.query.word),
-            (".*", "Regular expression", &mut self.query.regex),
-        ] {
-            let style = ChipStyle {
-                height: 24.0,
-                pad: 6.0,
-                gap: 0.0,
-                radius,
-                fill: on.then_some(p.select),
-                stroke: None,
-                hover: p.hover,
-            };
-            let color = if *on { p.text } else { p.muted };
-            let chip = icons::chip(ui, p, &style, tip, vec![Part::Text(label.into(), icons::semibold(12.0), color)]);
-            chip.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, tip));
-            if chip.on_hover_text(tip).clicked() {
-                *on = !*on;
-            }
-        }
+        self.query.chips(ui, p, radius);
 
         self.update(doc);
         if self.query != before {
@@ -327,10 +334,12 @@ impl Find {
             }
         }
 
-        if icons::icon_button(ui, p, radius, 24.0, Icon::ChevU, "Previous match (Shift+F3)", Tone::Normal).clicked() {
+        let tip = commands::tip("Previous match", Command::FindPrevious);
+        if icons::icon_button(ui, p, radius, 24.0, Icon::ChevU, &tip, Tone::Normal).clicked() {
             self.step(doc, true);
         }
-        if icons::icon_button(ui, p, radius, 24.0, Icon::ChevD, "Next match (F3)", Tone::Normal).clicked() {
+        let tip = commands::tip("Next match", Command::FindNext);
+        if icons::icon_button(ui, p, radius, 24.0, Icon::ChevD, &tip, Tone::Normal).clicked() {
             self.step(doc, false);
         }
         let (text, color) = self.status(doc, p);

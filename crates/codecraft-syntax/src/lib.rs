@@ -3,9 +3,11 @@
 //! use the line lexer ([`line`]) and fold by indentation ([`indent_folds`]).
 
 mod lexer;
+mod names;
 mod tree;
 
 pub use lexer::{Kind, Lang, Quote, State, line};
+pub use names::{Facts, Import, NONE, Name, Role, bits, facts};
 pub use tree::{Parsed, Snapshot, Structure, Symbol, SymbolKind};
 
 use std::collections::BTreeMap;

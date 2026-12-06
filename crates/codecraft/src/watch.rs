@@ -19,6 +19,8 @@ const LONGEST: Duration = Duration::from_secs(1);
 pub struct Batch {
     /// Folders that gained or lost entries.
     pub dirs: BTreeSet<PathBuf>,
+    /// What changed, itself.
+    pub files: BTreeSet<PathBuf>,
     /// The system dropped events, so anything may have changed.
     pub rescan: bool,
     any: bool,
@@ -44,6 +46,7 @@ impl Batch {
                 Place::Git => self.any = true,
                 Place::Project => {
                     self.any = true;
+                    self.files.insert(path.clone());
                     if entries && let Some(dir) = path.parent() {
                         self.dirs.insert(dir.to_path_buf());
                     }

@@ -3,8 +3,10 @@
 //! once the window has settled. Steps: `type:TEXT`, `key:[ctrl+][shift+][alt+]NAME` (egui key
 //! names such as Enter, Tab, ArrowLeft, Z), `paste:TEXT`, `copy`, `cut`, `goto:LINE:COL` and
 //! `sel:LINE:COL:LINE:COL` (lines and columns from 0), and `click:X:Y` (a left click at window
-//! point X, Y; press and release play on separate steps; `altclick` holds Alt), `wheel:X:Y:DY` (turn the wheel over X, Y), `wait:MS`, and `folder:PATH` (as if PATH
-//! was picked in the "Open folder" dialog).
+//! point X, Y; press and release play on separate steps; `altclick` holds Alt and `ctrlclick` Ctrl),
+//! `ctrlhover:X:Y` (hold Ctrl with the pointer at X, Y), `shift` (press and let go of Shift),
+//! `wheel:X:Y:DY` (turn the wheel over X, Y), `wait:MS`, and `folder:PATH` (as if PATH was picked in the
+//! "Open folder" dialog).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -61,9 +63,10 @@ fn parse(step: &str) -> Vec<Step> {
 
 /// `click:X:Y` as a move-and-press step and a release step.
 fn click(step: &str) -> Option<Vec<Step>> {
-    let (step, modifiers) = match step.strip_prefix("alt") {
-        Some(step) => (step, Modifiers::ALT),
-        None => (step, Modifiers::NONE),
+    let (step, modifiers) = match (step.strip_prefix("alt"), step.strip_prefix("ctrl")) {
+        (Some(step), _) => (step, Modifiers::ALT),
+        (_, Some(step)) => (step, Modifiers::COMMAND | Modifiers::CTRL),
+        _ => (step, Modifiers::NONE),
     };
     let (x, y) = step.strip_prefix("click:")?.split_once(':')?;
     let pos = egui::pos2(x.parse().ok()?, y.parse().ok()?);
@@ -76,6 +79,7 @@ fn click(step: &str) -> Option<Vec<Step>> {
     Some(vec![
         Step::Events(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos), button(true)]),
         Step::Events(vec![button(false)]),
+        Step::Events(vec![Event::ModifiersChanged(Modifiers::NONE)]),
     ])
 }
 
@@ -84,6 +88,17 @@ fn one(step: &str) -> Option<Step> {
     let nums = || arg.split(':').map(|n| n.parse::<usize>().unwrap_or(0)).collect::<Vec<_>>();
     match verb {
         "type" => Some(Step::Events(vec![Event::Text(arg.to_owned())])),
+        "shift" => Some(Step::Events(vec![
+            Event::ModifiersChanged(Modifiers::SHIFT),
+            Event::ModifiersChanged(Modifiers::NONE),
+        ])),
+        "ctrlhover" => {
+            let (x, y) = arg.split_once(':')?;
+            Some(Step::Events(vec![
+                Event::ModifiersChanged(Modifiers::COMMAND | Modifiers::CTRL),
+                Event::PointerMoved(egui::pos2(x.parse().ok()?, y.parse().ok()?)),
+            ]))
+        }
         "paste" => Some(Step::Events(vec![Event::Paste(arg.to_owned())])),
         "wait" => Some(Step::Wait(Duration::from_millis(arg.parse().ok()?))),
         "wheel" => {

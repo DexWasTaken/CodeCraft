@@ -145,7 +145,7 @@ Restrained: neutral (or icon-tinted) planes, with brand green carrying only mean
 - **Text:** `text`, `muted` (labels, inactive tabs), `faint` (icons, secondary counts). All text clears 4.5:1 on every plane it sits on. On a selected row, muted labels switch to `text`, which also clears the selection tint.
 
 ### Named Rules
-**The Three Dots Rule.** Yellow means modified, green means added, grey means removed, in the gutter, project tree, tabs and toolbar counts. These colours are never used for anything else, and a changed file also gets a small dot, so colour is never the only signal. Custom themes may change the colours, not the meanings.
+**The Three Dots Rule.** Yellow means modified, green means added, grey means removed, in the gutter, project tree, tabs and toolbar counts. These colours are never used for anything else, and a changed file also gets a small dot, so colour is never the only signal. The toolbar counts say the word next to the number when the window is at least 1100px wide. Custom themes may change the colours, not the meanings.
 
 **The Brand-on-Meaning Rule.** Brand green appears only where it carries state (selection, active, run, success, added). A green panel background exists only in the Forest theme. Themes with another accent use it in the same places.
 
@@ -167,6 +167,8 @@ Restrained: neutral (or icon-tinted) planes, with brand green carrying only mean
 ## Layout
 
 A fixed IDE frame: a 40px toolbar on top, a 24px status bar at the bottom, and 40px tool-window stripes on both edges. Inside: the project tool window (264px) on the left, the editor (tabs 36px, breadcrumbs 28px, code lines 22px) in the centre, and a bottom tool window (232px, 196px below 850px of window height) across the width. A split editor shows two, three or four views with 1px dividers under one shared tab bar; tabs in the other views have a grey underline, and only the view with the keyboard has its file name in full text colour. Find anything is a 640px window, 80px from the top. Rows are 24px. Under Standard and Rounded the three work areas float as islands with 5px and 8px gaps.
+
+The Find window (a bottom tool window) has a 36px head, a search field with its options or the name whose usages are listed, over 24px rows: a file with its folder and count, then its results with the line number and the match on a tinted ground. The picked row uses the selection colour while the window has the keyboard and the soft one otherwise. "possible" at the right edge marks usages that only match by name. With Ctrl held, the name under the pointer is underlined.
 
 ## Elevation & Depth
 

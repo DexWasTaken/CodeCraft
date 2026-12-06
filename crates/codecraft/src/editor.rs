@@ -15,6 +15,7 @@ use egui::text::{CCursor, LayoutJob};
 use egui::{Color32, Event, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::colors;
+use crate::commands::{self, Command, Edit};
 use crate::git::{self, LineMark};
 use crate::icons::{self, Icon};
 
@@ -970,6 +971,55 @@ impl Doc {
         self.blink_from = Instant::now();
     }
 
+    /// Do one of the editor's commands. Returns what went wrong.
+    pub fn run(&mut self, edit: Edit) -> Option<String> {
+        match edit {
+            Edit::Undo => self.undo(false),
+            Edit::Redo => self.undo(true),
+            Edit::SelectAll => {
+                self.more.clear();
+                self.sel = Selection::new(0, self.buffer.len_chars());
+                self.buffer.seal();
+            }
+            Edit::Duplicate => {
+                let lines = self.carets().iter().all(|s| s.is_empty());
+                return self.edit_each(lines, |b, s, _| ops::duplicate(b, s));
+            }
+            Edit::DeleteLine => return self.edit_each(true, |b, s, _| ops::delete_lines(b, s)),
+            Edit::Comment => return self.edit_each(true, ops::toggle_comment),
+            Edit::NextOccurrence => self.select_next(),
+            Edit::DropOccurrence => self.drop_caret(),
+            Edit::AllOccurrences => return self.select_all_occurrences(),
+            Edit::CaretAbove => self.caret_beside(-1),
+            Edit::CaretBelow => self.caret_beside(1),
+            Edit::Bracket => self.jump_to_pair(),
+            Edit::Fold => self.fold(true, false),
+            Edit::Unfold => self.fold(false, false),
+            Edit::FoldAll => self.fold(true, true),
+            Edit::UnfoldAll => self.fold(false, true),
+        }
+        None
+    }
+
+    /// Add a caret on the line above or below.
+    fn caret_beside(&mut self, lines: isize) {
+        let column = cursor::line_col(&self.buffer, self.sel.head).1;
+        let column = self.preferred.first().copied().unwrap_or(column);
+        let to = self.vertical(self.sel.head, lines, column);
+        if self.buffer.char_to_line(to) != self.buffer.char_to_line(self.sel.head) {
+            self.add_caret(Selection::caret(to));
+            self.preferred = vec![column];
+        }
+    }
+
+    /// The name around `at`, in languages where its definition can be looked up.
+    fn name_at(&self, at: usize) -> Option<Range<usize>> {
+        let word = cursor::word_at(&self.buffer, at);
+        let name = self.buffer.slice(word.clone());
+        let named = name.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'));
+        (named && codecraft_model::File::is_code(self.lang)).then_some(word)
+    }
+
     /// Undo or redo, restoring the selection from that step.
     pub fn undo(&mut self, redo: bool) {
         let sel = if redo { self.buffer.redo_all() } else { self.buffer.undo_all() };
@@ -1049,6 +1099,8 @@ pub struct Outcome {
     pub error: Option<String>,
     /// The view has the keyboard.
     pub focused: bool,
+    /// Go to the definition of the name at the caret.
+    pub definition: bool,
 }
 
 /// Draw `doc` in the rest of `ui` and apply this frame's input to it. With `blocked` a dialog is
@@ -1163,6 +1215,7 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
             let (line, at, swatch, dots) = hit(doc, pos);
             let in_fold = in_gutter && pos.x >= gutter_x + NUM_W + MARK_W;
             let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt && !i.modifiers.ctrl));
+            let link = !in_gutter && ui.input(|i| i.modifiers.matches_exact(Modifiers::COMMAND)) && doc.name_at(at).is_some();
             if resp.drag_started() || resp.clicked() {
                 ui.memory_mut(|m| m.request_focus(id));
             }
@@ -1186,6 +1239,9 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                     doc.sel = Selection::new(span.start, span.end);
                     doc.buffer.seal();
                 }
+            } else if link && resp.clicked() {
+                doc.move_to(at, false);
+                out.definition = true;
             } else if !in_gutter && resp.triple_clicked() {
                 let span = cursor::line_span(&doc.buffer, line, line);
                 doc.sel = Selection::new(span.start, span.end);
@@ -1208,14 +1264,19 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                 doc.move_to(at, shift);
             }
         }
+        // With Ctrl held, the name under the pointer is a link to its definition.
+        let mut link = None;
         if resp.hovered()
             && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
         {
             let icon = if pos.x < gutter_x + GUTTER_W {
                 egui::CursorIcon::Default
             } else {
-                let (_, _, swatch, dots) = hit(doc, pos);
-                if dots || swatch.is_some() {
+                let (_, at, swatch, dots) = hit(doc, pos);
+                if ui.input(|i| i.modifiers.matches_exact(Modifiers::COMMAND)) {
+                    link = doc.name_at(at);
+                }
+                if dots || swatch.is_some() || link.is_some() {
                     egui::CursorIcon::PointingHand
                 } else {
                     egui::CursorIcon::Text
@@ -1280,6 +1341,9 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                 painter.rect_stroke(cell, 2.0, Stroke::new(1.0, p.muted), egui::StrokeKind::Outside);
             }
             painter.galley(pos2(text_left + view.left, y - galley.size().y / 2.0), galley.clone(), p.text);
+            if let Some(name) = link.as_ref().filter(|l| (start..next).contains(&l.start)) {
+                painter.hline(span(name).x_range(), y + 8.0, Stroke::new(1.0, p.text));
+            }
             let folded = doc.folded.contains(&index);
             if folded {
                 let dots = fold_dots(text_left + view.width, y);
@@ -1511,9 +1575,7 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
     let word = m.command;
     let mut err = None;
     match key {
-        Key::J if m.alt && m.command && shift => err = doc.select_all_occurrences(),
-        Key::J if m.alt && !m.command && shift => doc.drop_caret(),
-        Key::J if m.alt && !m.command => doc.select_next(),
+        _ if let Some(Command::Edit(edit)) = commands::on_key(key, m) => err = doc.run(edit),
         Key::ArrowLeft if !m.alt => doc.travel(shift, |d, s, _| match () {
             () if !shift && !s.is_empty() && !word => s.range().start,
             () if word => cursor::word_left(&d.buffer, s.head),
@@ -1524,15 +1586,6 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
             () if word => cursor::word_right(&d.buffer, s.head),
             () => cursor::right(&d.buffer, s.head),
         }),
-        Key::ArrowUp | Key::ArrowDown if m.alt && m.command => {
-            let column = cursor::line_col(&doc.buffer, doc.sel.head).1;
-            let column = doc.preferred.first().copied().unwrap_or(column);
-            let to = doc.vertical(doc.sel.head, if key == Key::ArrowUp { -1 } else { 1 }, column);
-            if doc.buffer.char_to_line(to) != doc.buffer.char_to_line(doc.sel.head) {
-                doc.add_caret(Selection::caret(to));
-                doc.preferred = vec![column];
-            }
-        }
         Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown if !m.alt && !m.command => {
             let lines = match key {
                 Key::ArrowUp => -1,
@@ -1553,11 +1606,6 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
         }
         Key::Home => doc.travel(shift, |d, s, _| if word { 0 } else { cursor::home(&d.buffer, s.head) }),
         Key::End => doc.travel(shift, |d, s, _| if word { d.buffer.len_chars() } else { cursor::end(&d.buffer, s.head) }),
-        Key::A if m.command => {
-            doc.more.clear();
-            doc.sel = Selection::new(0, doc.buffer.len_chars());
-            doc.buffer.seal();
-        }
         Key::Escape => {
             // First back to one caret, then to no selection.
             if !doc.more.is_empty() {
@@ -1572,13 +1620,6 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
         Key::Delete => err = doc.edit(|b, s, _| ops::delete(b, s, word)),
         Key::Tab if shift => err = doc.edit_each(true, ops::outdent),
         Key::Tab => err = doc.edit_each(doc.carets().iter().any(|s| !s.is_empty()), ops::indent),
-        Key::M if m.command && shift => doc.jump_to_pair(),
-        Key::Z if m.command => doc.undo(shift),
-        Key::D if m.command => err = doc.edit_each(doc.carets().iter().all(|s| s.is_empty()), |b, s, _| ops::duplicate(b, s)),
-        Key::Y if m.command => err = doc.edit_each(true, |b, s, _| ops::delete_lines(b, s)),
-        Key::Minus if m.command && !m.alt => doc.fold(true, shift),
-        Key::Equals | Key::Plus if m.command && !m.alt => doc.fold(false, shift),
-        Key::Slash if m.command => err = doc.edit_each(true, ops::toggle_comment),
         _ => {}
     }
     if err.is_some() {
