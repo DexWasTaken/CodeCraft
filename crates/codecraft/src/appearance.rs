@@ -87,8 +87,9 @@ impl Page {
                 section(ui, p, "Text colours", "Colours for code. Any set goes with any theme.");
                 let pick = text_cards(ui, look, p);
                 self.text.pick(&mut look.text, pick);
-                let from = if look.text.name == MATCH_THEME { &look.theme.name } else { &look.text.name };
-                let (from, colors) = (from.clone(), look.palette().syntax);
+                // Not the theme's name: "My Dark" would look like a theme.
+                let from = if look.text.name == MATCH_THEME { "text colours" } else { &look.text.name };
+                let (from, colors) = (from.to_owned(), look.palette().syntax);
                 self.text.show(ui, p, &mut look.text, &from, colors, dir);
                 ui.add_space(24.0);
             });

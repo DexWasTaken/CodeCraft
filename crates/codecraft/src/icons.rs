@@ -39,6 +39,8 @@ pub enum Icon {
     FileConfig,
     FileCode,
     FileImage,
+    Split,
+    History,
 }
 
 impl Icon {
@@ -73,6 +75,8 @@ impl Icon {
             Icon::FileBraces => egui::include_image!("../icons/file-braces.svg"),
             Icon::FileConfig => egui::include_image!("../icons/file-config.svg"),
             Icon::FileCode => egui::include_image!("../icons/file-code.svg"),
+            Icon::Split => egui::include_image!("../icons/split.svg"),
+            Icon::History => egui::include_image!("../icons/history.svg"),
             Icon::FileImage => egui::include_image!("../icons/file-image.svg"),
         }
     }

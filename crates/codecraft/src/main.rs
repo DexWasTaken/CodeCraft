@@ -8,9 +8,12 @@ mod colors;
 mod editor;
 mod find;
 mod git;
+mod history;
 mod icons;
+mod layout;
 mod look;
 mod script;
+mod search;
 mod tree;
 mod watch;
 
@@ -21,10 +24,11 @@ use std::time::{Duration, Instant};
 use codecraft_syntax as syntax;
 use codecraft_text::{Buffer, TextError};
 use codecraft_theme::{Corners, Palette, THEMES};
-use egui::{Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Frame, Margin, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use git::{Change, Repo};
 use icons::{ChipStyle, Icon, Part, Tone};
+use layout::Layout;
 
 const TOOLBAR_H: f32 = 40.0;
 const STATUS_H: f32 = 24.0;
@@ -77,10 +81,11 @@ enum Bottom {
     Terminal,
     Problems,
     Git,
+    History,
 }
 
 impl Bottom {
-    const ALL: [Bottom; 4] = [Bottom::Run, Bottom::Terminal, Bottom::Problems, Bottom::Git];
+    const ALL: [Bottom; 5] = [Bottom::Run, Bottom::Terminal, Bottom::Problems, Bottom::Git, Bottom::History];
 
     fn name(self) -> &'static str {
         match self {
@@ -88,6 +93,7 @@ impl Bottom {
             Bottom::Terminal => "Terminal",
             Bottom::Problems => "Problems",
             Bottom::Git => "Git",
+            Bottom::History => "Local history",
         }
     }
 
@@ -97,6 +103,7 @@ impl Bottom {
             Bottom::Terminal => Icon::Term,
             Bottom::Problems => Icon::Alert,
             Bottom::Git => Icon::Git,
+            Bottom::History => Icon::History,
         }
     }
 }
@@ -107,6 +114,10 @@ struct App {
     tabs: Vec<editor::Doc>,
     clip: editor::LineClip,
     find: find::Find,
+    history: history::History,
+    search: search::Search,
+    /// Files shown before, the latest first.
+    recent: Vec<PathBuf>,
     pending_close: Option<Close>,
     /// The folder to open once unsaved changes are dealt with.
     next_root: Option<PathBuf>,
@@ -124,6 +135,13 @@ struct App {
     /// The user chose to discard unsaved changes and quit.
     allow_close: bool,
     active: Option<usize>,
+    layout: Layout,
+    /// The tab in each view of `layout`. Empty without tabs.
+    views: Vec<usize>,
+    /// The view with the keyboard, which `active` is in.
+    side: usize,
+    /// Where the dividers are, as shares of the width and height.
+    split_at: Vec2,
     look: look::Look,
     store: look::Store,
     /// The colours of `look` for this frame, and what egui's style was last made from.
@@ -182,6 +200,9 @@ impl App {
             tabs: Vec::new(),
             clip: editor::LineClip::default(),
             find: find::Find::default(),
+            history: history::History::new(store.dir().map(|d| d.join("history"))),
+            search: search::Search::default(),
+            recent: Vec::new(),
             pending_close: None,
             next_root: None,
             pick_folder: false,
@@ -192,6 +213,10 @@ impl App {
             tab_shown: (None, 0, 0.0),
             allow_close: false,
             active: None,
+            layout: Layout::One,
+            views: Vec::new(),
+            side: 0,
+            split_at: Vec2::splat(0.5),
             palette: look.palette(),
             look,
             store,
@@ -256,17 +281,168 @@ impl App {
 
     fn open(&mut self, path: &Path) {
         if let Some(i) = self.tabs.iter().position(|t| t.buffer.path() == Some(path)) {
-            self.active = Some(i);
-            self.tabs[i].focus = true;
+            self.show_tab(i);
             return;
         }
         match Buffer::open(path) {
             Ok(buffer) => {
-                self.tabs.push(editor::Doc::new(path, buffer));
-                self.active = Some(self.tabs.len() - 1);
+                let doc = editor::Doc::new(path, buffer);
+                self.history.keep(&doc);
+                self.tabs.push(doc);
+                self.show_tab(self.tabs.len() - 1);
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("Couldn't open {}: {e}", path.display())),
+        }
+    }
+
+    /// Show a tab in the view with the keyboard.
+    fn show_tab(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.enter(self.side);
+            tab.focus = true;
+            self.active = Some(index);
+            match self.views.get_mut(self.side) {
+                Some(view) => *view = index,
+                None => self.views.push(index),
+            }
+            if let Some(path) = tab.path() {
+                self.recent.retain(|r| r != path);
+                self.recent.insert(0, path.to_path_buf());
+                self.recent.truncate(20);
+            }
+        }
+    }
+
+    /// Show Find anything and do what is picked there.
+    fn find_anything(&mut self, ctx: &egui::Context) {
+        use search::{Action, Go};
+        if !self.search.open {
+            return;
+        }
+        if self.pending_close.is_some() || self.tabs.iter().any(|t| t.conflict.is_some()) {
+            self.search.close();
+            return;
+        }
+        let unsaved = self.tabs.iter().filter(|t| t.buffer.is_modified());
+        let scope = search::Scope {
+            root: &self.root,
+            look: &self.look,
+            recent: &self.recent,
+            unsaved: unsaved.filter_map(|t| Some((t.path()?.to_path_buf(), t.buffer.rope().clone()))).collect(),
+        };
+        let Some(go) = self.search.show(ctx, &self.palette, self.look.corners, &scope) else {
+            return;
+        };
+        ctx.request_repaint();
+        let action = match go {
+            Go::Action(action) => action,
+            Go::Theme(name) => return self.look.theme.name = name,
+            Go::Text(name) => return self.look.text.name = name,
+            Go::Corners(corners) => return self.look.corners = corners,
+            Go::File(path) => return self.open(&path),
+            Go::Place(path, line, col) => {
+                self.open(&path);
+                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)).filter(|t| t.path() == Some(&path)) {
+                    doc.go_to(line, col);
+                }
+                return;
+            }
+            Go::Line(line) => {
+                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+                    doc.go_to(line, 0);
+                }
+                return;
+            }
+        };
+        let show = |app: &mut App, tool| {
+            app.bottom = tool;
+            app.show_bottom = true;
+        };
+        match action {
+            Action::Save => {
+                if let Some(i) = self.active {
+                    self.save(i, ctx);
+                }
+            }
+            Action::SaveAll => {
+                self.save_all(ctx);
+            }
+            Action::CloseTab => match self.active {
+                Some(i) => self.close(i),
+                None => self.close_page(),
+            },
+            Action::OpenFolder => self.pick_folder = true,
+            Action::Find | Action::Replace => {
+                if let Some(doc) = self.active.and_then(|i| self.tabs.get(i)) {
+                    self.find.start(doc, action == Action::Replace);
+                }
+            }
+            Action::Split => self.toggle_split(),
+            Action::Layout(layout) => self.set_layout(layout),
+            Action::SwitchSide => self.next_view(),
+            Action::FoldAll | Action::UnfoldAll => {
+                if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+                    doc.fold(action == Action::FoldAll, true);
+                }
+            }
+            Action::Project => self.show_project = !self.show_project,
+            Action::Outline => self.show_outline = !self.show_outline,
+            Action::Run => show(self, Bottom::Run),
+            Action::Terminal => show(self, Bottom::Terminal),
+            Action::Problems => show(self, Bottom::Problems),
+            Action::Git => show(self, Bottom::Git),
+            Action::History => show(self, Bottom::History),
+            Action::Appearance => self.open_page(),
+        }
+    }
+
+    /// Show the active file a second time on the right, or go back to one view.
+    fn toggle_split(&mut self) {
+        self.set_layout(if self.layout == Layout::One { Layout::Two } else { Layout::One });
+    }
+
+    /// Divide the editor another way. The view with the keyboard stays. New ones get files that are open
+    /// but not on screen, the latest first; splitting in two starts with the same file twice.
+    fn set_layout(&mut self, layout: Layout) {
+        let Some(current) = self.views.get(self.side).copied().filter(|_| layout != self.layout) else {
+            return;
+        };
+        let before = self.layout.count();
+        self.arrange(layout, &self.layout.keep(layout, self.side));
+        let hidden = self.recent.iter().filter_map(|r| self.tabs.iter().position(|t| t.path() == Some(r)));
+        let mut hidden: Vec<usize> = hidden.filter(|i| layout != Layout::Two && !self.views.contains(i)).collect();
+        hidden.resize(layout.count(), current);
+        let free = layout.count().saturating_sub(self.views.len());
+        self.views.extend(hidden.into_iter().take(free));
+        if layout == Layout::Two && before == 1 {
+            self.side = 1;
+        }
+        self.show_tab(current);
+    }
+
+    /// Keep only the views in `kept`, in that order.
+    fn arrange(&mut self, layout: Layout, kept: &[usize]) {
+        self.layout = layout;
+        self.views = kept.iter().filter_map(|k| self.views.get(*k).copied()).collect();
+        // When the view with the keyboard closed, the one that took its place gets it.
+        self.side = kept.iter().position(|k| *k == self.side).unwrap_or(kept.len().saturating_sub(1));
+        for tab in &mut self.tabs {
+            tab.rearrange(kept);
+        }
+    }
+
+    /// Give the keyboard to another view of a split editor.
+    fn go_to_view(&mut self, side: usize) {
+        if let Some(tab) = self.views.get(side).copied() {
+            self.side = side;
+            self.show_tab(tab);
+        }
+    }
+
+    fn next_view(&mut self) {
+        if self.active.is_some() && self.layout != Layout::One {
+            self.go_to_view((self.side + 1) % self.layout.count());
         }
     }
 
@@ -277,18 +453,18 @@ impl App {
 
     fn close_page(&mut self) {
         self.page = None;
-        if self.active.is_none() {
-            self.active = self.tabs.len().checked_sub(1);
-        }
-        if let Some(tab) = self.active.and_then(|i| self.tabs.get_mut(i)) {
-            tab.focus = true;
+        if let Some(i) = self.active.or(self.views.get(self.side).copied()) {
+            self.show_tab(i);
         }
     }
 
     /// Close a tab, asking first when it has unsaved changes.
     fn close(&mut self, index: usize) {
         if self.tabs.get(index).is_some_and(|t| t.buffer.is_modified()) {
-            self.active = Some(index);
+            match self.views.iter().position(|v| *v == index) {
+                Some(view) if self.active != Some(index) => self.go_to_view(view),
+                _ => self.show_tab(index),
+            }
             self.pending_close = Some(Close::Tab(index));
         } else {
             self.close_now(index);
@@ -299,13 +475,35 @@ impl App {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
-        self.active = match self.active {
-            _ if self.tabs.is_empty() => None,
-            Some(a) if a > index => Some(a - 1),
-            Some(a) => Some(a.min(self.tabs.len() - 1)),
-            None => None,
+        // Views with the file close too, unless it is in all of them.
+        let left: Vec<usize> = (0..self.views.len()).filter(|v| self.views.get(*v) != Some(&index)).collect();
+        if left.is_empty() {
+            self.arrange(Layout::One, &[self.side]);
+        } else {
+            let (layout, kept) = self.layout.without_closed(left);
+            if layout != self.layout {
+                self.arrange(layout, &kept);
+            }
+        }
+        let tab = self.tabs.remove(index);
+        if let Some(path) = tab.path() {
+            // Changes closed without saving are the ones most likely to be missed.
+            if tab.buffer.is_modified() {
+                self.history.keep(&tab);
+            }
+            self.history.forget(path);
+        }
+        let Some(last) = self.tabs.len().checked_sub(1) else {
+            self.views.clear();
+            self.active = None;
+            return;
         };
+        for view in &mut self.views {
+            *view = if *view > index { *view - 1 } else { (*view).min(last) };
+        }
+        if self.active.is_some() {
+            self.go_to_view(self.side);
+        }
     }
 
     /// Re-read Git in the background, e.g. after the window regains focus.
@@ -386,7 +584,9 @@ impl App {
     fn check_files(&mut self) {
         self.disk_due = None;
         for tab in &mut self.tabs {
+            let before = tab.buffer.revision();
             match tab.check_disk() {
+                Ok(()) if tab.buffer.revision() != before => self.history.keep(tab),
                 Ok(()) => {}
                 // Probably still being written.
                 Err(TextError::Io(_)) => self.disk_due = Some(Instant::now() + DISK_RETRY),
@@ -466,9 +666,22 @@ impl App {
         }
     }
 
+    /// Put unsaved changes into local history before they are dropped.
+    fn keep_unsaved(&mut self) {
+        for tab in self.tabs.iter().filter(|t| t.buffer.is_modified()) {
+            self.history.keep(tab);
+        }
+    }
+
     fn switch_folder(&mut self, ctx: &egui::Context) {
         let Some(root) = self.next_root.take() else { return };
+        self.keep_unsaved();
+        self.search = search::Search::default();
+        self.recent.clear();
         self.tabs.clear();
+        self.views.clear();
+        self.layout = Layout::One;
+        self.side = 0;
         self.active = None;
         self.error = None;
         self.disk_due = None;
@@ -484,7 +697,7 @@ impl App {
 
     /// A dialog is open and owns the keyboard.
     fn dialog_open(&self) -> bool {
-        self.pending_close.is_some() || self.tabs.iter().any(|t| t.conflict.is_some())
+        self.search.open || self.pending_close.is_some() || self.tabs.iter().any(|t| t.conflict.is_some())
     }
 
     /// A dialog with buttons from right to left, the first one highlighted. Returns the clicked button
@@ -531,6 +744,7 @@ impl App {
         }
         match tab.buffer.save() {
             Ok(()) => {
+                self.history.keep(tab);
                 self.error = None;
                 self.refresh_git(ctx);
                 true
@@ -555,10 +769,17 @@ impl App {
     /// Saving, finding, opening a folder and closing a tab work wherever the focus is, except in a dialog.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
+        let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+        if self.search.open && key(Modifiers::COMMAND, Key::K) {
+            self.search.close();
+        }
         if self.dialog_open() {
             return;
         }
-        let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+        if key(Modifiers::COMMAND, Key::K) {
+            self.search.start(&self.root, ctx);
+            return;
+        }
         let zoom = Modifiers::COMMAND | Modifiers::ALT;
         if key(zoom, Key::Equals) || key(zoom, Key::Plus) {
             egui::gui_zoom::zoom_in(ctx);
@@ -567,12 +788,21 @@ impl App {
         } else if key(zoom, Key::Num0) {
             ctx.set_zoom_factor(1.0);
         }
+        if key(Modifiers::COMMAND, Key::Backslash) {
+            self.toggle_split();
+        }
+        if key(Modifiers::NONE, Key::F6) {
+            self.next_view();
+        }
         if key(Modifiers::ALT, Key::Num7) {
             self.show_outline = !self.show_outline;
         }
         if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
             if key(Modifiers::COMMAND, Key::F) {
-                self.find.start(doc);
+                self.find.start(doc, false);
+            }
+            if key(Modifiers::COMMAND, Key::R) || key(Modifiers::COMMAND, Key::H) {
+                self.find.start(doc, true);
             }
             if key(Modifiers::SHIFT, Key::F3) {
                 self.find.step(doc, true);
@@ -663,6 +893,7 @@ impl App {
             Close::Tab(i) => self.close_now(i),
             Close::Folder => self.switch_folder(ctx),
             Close::Window => {
+                self.keep_unsaved();
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -750,7 +981,9 @@ impl eframe::App for App {
             return;
         };
         match step {
-            script::Step::Events(events) => raw.events.extend(events),
+            script::Step::Events(events) => {
+                raw.events.extend(events);
+            }
             script::Step::Wait(_) => {}
             script::Step::Folder(path) => self.open_folder(path, ctx),
             script::Step::Select(l1, c1, l2, c2) => {
@@ -800,6 +1033,9 @@ impl eframe::App for App {
         self.tick_disk(ui.ctx());
         self.tick_git(ui.ctx());
         self.tick_folder(ui.ctx(), frame);
+        if let Some(wait) = self.history.tick(&self.tabs) {
+            ui.ctx().request_repaint_after(wait);
+        }
         self.shortcuts(ui.ctx());
 
         let p = self.palette;
@@ -863,6 +1099,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(self.island(p.editor))
             .show(ui, |ui| self.in_island(ui, Self::editor));
+        self.find_anything(ui.ctx());
         self.close_dialog(ui.ctx());
         self.conflict_dialog(ui.ctx());
     }
@@ -969,7 +1206,9 @@ impl App {
                 if icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings: Appearance", Tone::Normal).clicked() {
                     self.open_page();
                 }
-                icons::icon_button(ui, &p, r, 30.0, Icon::Search, "Find anything (arrives in M2)", Tone::Normal);
+                if icons::icon_button(ui, &p, r, 30.0, Icon::Search, "Find anything (Ctrl+K)", Tone::Normal).clicked() {
+                    self.search.start(&self.root, ui.ctx());
+                }
                 let roller = icons::icon_button(ui, &p, r, 30.0, Icon::Roller, "Theme and corners", Tone::Normal);
                 egui::Popup::menu(&roller).align(egui::RectAlign::BOTTOM_END).show(|ui| self.theme_menu(ui));
                 let (sep, _) = ui.allocate_exact_size(vec2(9.0, 18.0), Sense::hover());
@@ -997,6 +1236,7 @@ impl App {
     /// the current one when it is another, the corner styles (keys 4–6), and the way to the Appearance page.
     fn theme_menu(&mut self, ui: &mut Ui) {
         let p = self.palette;
+        drop_typed(ui);
         ui.set_width(212.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         for (n, key) in [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3].into_iter().enumerate() {
@@ -1063,7 +1303,32 @@ impl App {
         }
     }
 
-    /// One radio row of the theme menu; `extra` draws at the right edge. Returns true when picked.
+    /// The menu under the split button. Keys 1–5 pick a layout too.
+    fn layout_menu(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        drop_typed(ui);
+        ui.set_width(212.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
+        for (n, ((layout, name), key)) in (1..).zip(Layout::ALL.into_iter().zip(keys)) {
+            let on = self.layout == layout;
+            let picked = self.menu_row(ui, Some(n), name, on, |ui, right, y| {
+                let stroke = Stroke::new(1.5, if on { p.text } else { p.muted });
+                let area = Rect::from_center_size(pos2(right - 10.0, y), vec2(18.0, 14.0));
+                ui.painter().rect_stroke(area, 2.0, stroke, egui::StrokeKind::Middle);
+                let (upright, level) = layout.dividers(area, area.center());
+                for line in [upright, level].into_iter().flatten() {
+                    ui.painter().line_segment([line.min, line.max], stroke);
+                }
+            });
+            if picked || ui.input(|i| i.key_pressed(key)) {
+                self.set_layout(layout);
+                ui.close();
+            }
+        }
+    }
+
+    /// One radio row of the theme and layout menus; `extra` draws at the right edge. Returns true when picked.
     fn menu_row(&self, ui: &mut Ui, num: Option<usize>, name: &str, on: bool, extra: impl FnOnce(&Ui, f32, f32)) -> bool {
         let p = self.palette;
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
@@ -1317,6 +1582,12 @@ impl App {
                 "Inspections and quick fixes arrive in milestone M3 (see PLAN.md). Problems will be listed here.",
             ),
             Bottom::Git => self.git_body(&mut child),
+            Bottom::History => {
+                let doc = self.active.and_then(|i| self.tabs.get_mut(i));
+                if let Some(error) = self.history.show(&mut child, doc, &p) {
+                    self.error = Some(error);
+                }
+            }
         }
         ui.advance_cursor_after_rect(body);
     }
@@ -1448,6 +1719,9 @@ impl App {
                     seg(ui, if tab.buffer.line_ending() == "\r\n" { "CRLF" } else { "LF" }.to_owned(), "Line separator");
                     let (line, col) = tab.caret_line_col();
                     seg(ui, format!("{line}:{col}"), "Line and column");
+                    if !tab.more.is_empty() {
+                        seg(ui, format!("{} carets", tab.more.len() + 1), "Escape goes back to one");
+                    }
                 }
             });
         });
@@ -1463,14 +1737,65 @@ impl App {
                 return;
             }
             ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("Open a file from the Project tool window, or another folder with Ctrl+Shift+O").color(p.muted));
+                ui.label(egui::RichText::new("Ctrl+K finds any file, symbol or action. Ctrl+Shift+O opens another folder.").color(p.muted));
             });
             return;
         };
+        if self.layout == Layout::One {
+            self.pane(ui, active, self.side, false);
+            return;
+        }
+        let area = ui.available_rect_before_wrap();
+        let at = Layout::cross(area, self.split_at);
+        let (upright, level) = self.layout.dividers(area, at);
+        let mut lines = Vec::new();
+        for (line, id, axis) in [(upright, "split-x", 0), (level, "split-y", 1)] {
+            let Some(line) = line else { continue };
+            let grip = ui.interact(line.expand(3.0), egui::Id::unique(id), Sense::click_and_drag());
+            let on = grip.hovered() || grip.dragged();
+            if on {
+                let icon = [egui::CursorIcon::ResizeHorizontal, egui::CursorIcon::ResizeVertical];
+                ui.ctx().set_cursor_icon(icon[axis]);
+            }
+            if let Some(pos) = grip.interact_pointer_pos().filter(|_| grip.dragged()) {
+                self.split_at[axis] = ((pos - area.min)[axis] / area.size()[axis]).clamp(0.2, 0.8);
+            }
+            lines.push((line, if on { p.indicator } else { p.line }));
+        }
+        // While the keyboard is on its way to the active view, the one it comes from still has it.
+        let moving = self.tabs.get_mut(active).is_some_and(|tab| {
+            tab.enter(self.side);
+            tab.focus
+        });
+        // The view with the keyboard goes last, so its file is drawn with the latest edits.
+        let main = self.side;
+        let views: Vec<(usize, usize)> = self.views.iter().copied().enumerate().collect();
+        for (side, index) in views.iter().filter(|v| v.0 != main).chain(views.get(main)) {
+            let rect = self.layout.rect(area, at, 2.0, *side);
+            let mut ui = ui.new_child(egui::UiBuilder::new().id_salt(("side", side)).max_rect(rect));
+            ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            self.pane(&mut ui, *index, *side, moving);
+        }
+        // A file open in several views is left with the caret of the one in use.
+        if let Some(tab) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+            tab.enter(self.side);
+        }
+        for (line, color) in lines {
+            ui.painter().line_segment([line.min, line.max], Stroke::new(1.0, color));
+        }
+        ui.advance_cursor_after_rect(area);
+    }
+
+    /// One view of the editor: breadcrumbs, the find bar in the one with the keyboard, and the code.
+    /// `moving` says that the keyboard is about to go to the active view.
+    fn pane(&mut self, ui: &mut Ui, index: usize, side: usize, moving: bool) {
+        let p = self.palette;
         let root = self.root.clone();
         let blocked = self.dialog_open();
         let small = self.radii().small;
-        let Some(tab) = self.tabs.get_mut(active) else { return };
+        let main = side == self.side;
+        let Some(tab) = self.tabs.get_mut(index) else { return };
+        tab.enter(side);
 
         // Breadcrumbs
         let (crumbs, _) = ui.allocate_exact_size(vec2(ui.available_width(), CRUMBS_H), Sense::hover());
@@ -1485,7 +1810,7 @@ impl App {
             let last = i + 1 == names.len();
             let g = ui
                 .painter()
-                .layout_no_wrap(name.clone(), icons::ui_font(12.0), if last { p.text } else { p.muted });
+                .layout_no_wrap(name.clone(), icons::ui_font(12.0), if last && main { p.text } else { p.muted });
             ui.painter().galley(pos2(x, crumbs.center().y - g.size().y / 2.0), g.clone(), p.muted);
             x += g.size().x + 2.0;
             if !last {
@@ -1495,12 +1820,19 @@ impl App {
         }
         ui.painter().hline(crumbs.x_range(), crumbs.bottom(), Stroke::new(1.0, p.line_soft));
 
-        if self.find.open {
+        if self.find.open && main {
             self.find.bar(ui, tab, &p, small);
+            if let Some(error) = self.find.error.take() {
+                self.error = Some(error);
+            }
         }
-        let outcome = editor::show(ui, tab, &p, &mut self.clip, self.find.shown(), blocked);
+        let matches = if main { self.find.shown() } else { &[] };
+        let outcome = editor::show(ui, tab, &p, &mut self.clip, matches, blocked, main);
         if outcome.error.is_some() {
             self.error = outcome.error;
+        }
+        if outcome.focused && !main && !moving {
+            self.go_to_view(side);
         }
     }
 
@@ -1529,7 +1861,15 @@ impl App {
             4.0
         };
         let gap = if square { 0.0 } else { 2.0 };
-        let view = bar.shrink2(vec2(inset, 0.0));
+        let mut view = bar.shrink2(vec2(inset, 0.0));
+        if self.active.is_some() {
+            view.max.x = bar.right() - 38.0;
+            let at = Rect::from_center_size(pos2(bar.right() - 20.0, bar.center().y), vec2(26.0, 26.0));
+            let tone = if self.layout == Layout::One { Tone::Normal } else { Tone::Active };
+            let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("split-button").max_rect(at));
+            let button = icons::icon_button(&mut ui, &p, r.small, 26.0, Icon::Split, "Split the editor", tone);
+            egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_END).show(|ui| self.layout_menu(ui));
+        }
         let page = self.page.as_ref().map(|_| "Appearance");
         let names: Vec<_> = self
             .tabs
@@ -1632,6 +1972,9 @@ impl App {
                 };
                 let underline = Rect::from_min_max(pos2(l, rect.bottom() - 2.0), pos2(rr, rect.bottom()));
                 ui.painter().rect_filled(underline, if square { 0.0 } else { 2.0 }, p.indicator);
+            } else if self.layout != Layout::One && self.views.contains(&i) {
+                let underline = Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 2.0), pos2(rect.right() - 8.0, rect.bottom()));
+                ui.painter().rect_filled(underline, 2.0, p.faint);
             }
             let mut state = change.map(|c| format!(", {}", c.label())).unwrap_or_default();
             if modified {
@@ -1657,10 +2000,7 @@ impl App {
         }
         let files = self.tabs.len();
         match pick {
-            Some(i) if i < files => {
-                self.active = Some(i);
-                self.tabs[i].focus = true;
-            }
+            Some(i) if i < files => self.show_tab(i),
             Some(_) => self.open_page(),
             None => {}
         }
@@ -1787,6 +2127,11 @@ fn install_fonts(ctx: &egui::Context) {
         add("cascadia-code", "CascadiaCode.ttf", egui::FontFamily::Monospace);
     }
     ctx.set_fonts(fonts);
+}
+
+/// Keep number keys meant for an open menu from being typed into the code, which is drawn after it.
+fn drop_typed(ui: &Ui) {
+    ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
 }
 
 #[cfg(test)]

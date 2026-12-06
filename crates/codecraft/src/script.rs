@@ -3,7 +3,7 @@
 //! once the window has settled. Steps: `type:TEXT`, `key:[ctrl+][shift+][alt+]NAME` (egui key
 //! names such as Enter, Tab, ArrowLeft, Z), `paste:TEXT`, `copy`, `cut`, `goto:LINE:COL` and
 //! `sel:LINE:COL:LINE:COL` (lines and columns from 0), and `click:X:Y` (a left click at window
-//! point X, Y; press and release play on separate steps), `wheel:X:Y:DY` (turn the wheel over X, Y), `wait:MS`, and `folder:PATH` (as if PATH
+//! point X, Y; press and release play on separate steps; `altclick` holds Alt), `wheel:X:Y:DY` (turn the wheel over X, Y), `wait:MS`, and `folder:PATH` (as if PATH
 //! was picked in the "Open folder" dialog).
 
 use std::collections::VecDeque;
@@ -61,16 +61,20 @@ fn parse(step: &str) -> Vec<Step> {
 
 /// `click:X:Y` as a move-and-press step and a release step.
 fn click(step: &str) -> Option<Vec<Step>> {
+    let (step, modifiers) = match step.strip_prefix("alt") {
+        Some(step) => (step, Modifiers::ALT),
+        None => (step, Modifiers::NONE),
+    };
     let (x, y) = step.strip_prefix("click:")?.split_once(':')?;
     let pos = egui::pos2(x.parse().ok()?, y.parse().ok()?);
     let button = |pressed| Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
         pressed,
-        modifiers: Modifiers::NONE,
+        modifiers,
     };
     Some(vec![
-        Step::Events(vec![Event::PointerMoved(pos), button(true)]),
+        Step::Events(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos), button(true)]),
         Step::Events(vec![button(false)]),
     ])
 }

@@ -163,7 +163,7 @@ fn delete_range(b: &mut Buffer, sel: &mut Selection, range: std::ops::Range<usiz
 }
 
 /// The lines a selection covers. A selection ending at column 0 doesn't include that last line.
-fn selected_lines(b: &Buffer, sel: Selection) -> (usize, usize) {
+pub(crate) fn selected_lines(b: &Buffer, sel: Selection) -> (usize, usize) {
     let r = sel.range();
     let first = b.char_to_line(r.start);
     let (mut last, col) = line_col(b, r.end);

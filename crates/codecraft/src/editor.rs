@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use codecraft_syntax::{self as syntax, Folds, Kind, Lang, Parsed, Structure, Symbol};
-use codecraft_text::{Buffer, DiskCheck, DiskVersion, EditKind, Selection, TextError, cursor, ops};
+use codecraft_text::{Buffer, DiskCheck, DiskVersion, EditKind, Selection, TextError, cursor, multi, ops};
 use codecraft_theme::Palette;
 use egui::text::{CCursor, LayoutJob};
 use egui::{Color32, Event, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -110,6 +110,21 @@ impl<T: Send + 'static> Later<T> {
     }
 }
 
+/// What belongs to one view of a split editor: the same file can be open in several.
+struct Side {
+    sel: Selection,
+    more: Vec<Selection>,
+    preferred: Vec<usize>,
+    reveal: bool,
+    jump: bool,
+    focus: bool,
+    had_focus: bool,
+    scroll: Vec2,
+    restore: bool,
+    view: Vec2,
+    picker: Option<Picker>,
+}
+
 pub struct Doc {
     pub name: String,
     pub buffer: Buffer,
@@ -134,16 +149,23 @@ pub struct Doc {
     new_structure: Later<Structure>,
     /// The bracket at the caret and its partner, and the revision and caret they are for.
     pair: Option<[usize; 2]>,
-    pair_for: Option<(u64, Selection)>,
+    pair_for: Option<(u64, Selection, bool)>,
     marks: Vec<Option<LineMark>>,
     new_marks: Later<Vec<Option<LineMark>>>,
     /// The file at the last commit, for change bars.
     head: Option<Arc<Vec<String>>>,
     new_head: Later<Option<Vec<String>>>,
     breakpoints: BTreeSet<usize>,
+    /// The view the fields from `sel` to `picker` are for, and those of the other views the file was in.
+    side: usize,
+    away: Vec<(usize, Side)>,
     pub sel: Selection,
-    /// The column vertical moves try to keep.
-    preferred: Option<usize>,
+    /// More carets, oldest first. `sel` is the newest.
+    pub more: Vec<Selection>,
+    /// "Select next occurrence" started from a bare caret, so it looks for whole words.
+    word: bool,
+    /// The columns vertical moves try to keep, for `sel` and then `more`.
+    preferred: Vec<usize>,
     pub indent_label: String,
     indent_unit: String,
     /// Scroll the caret into view on the next frame.
@@ -157,6 +179,8 @@ pub struct Doc {
     had_focus: bool,
     blink_from: Instant,
     scroll: Vec2,
+    /// Go back to `scroll` on the next frame.
+    restore: bool,
     view: Vec2,
     picker: Option<Picker>,
     /// Another program changed the file while this tab had unsaved changes; the user has to choose.
@@ -201,8 +225,12 @@ impl Doc {
             head: None,
             new_head: Later::at(Some(Instant::now())),
             breakpoints: BTreeSet::new(),
+            side: 0,
+            away: Vec::new(),
             sel: Selection::caret(0),
-            preferred: None,
+            more: Vec::new(),
+            word: false,
+            preferred: Vec::new(),
             indent_label,
             indent_unit,
             reveal: false,
@@ -211,6 +239,7 @@ impl Doc {
             had_focus: false,
             blink_from: Instant::now(),
             scroll: Vec2::ZERO,
+            restore: false,
             view: Vec2::ZERO,
             picker: None,
             conflict: None,
@@ -237,10 +266,77 @@ impl Doc {
     pub fn reload(&mut self, version: DiskVersion) -> Result<(), TextError> {
         // The picker's place in the text may be gone.
         self.picker = None;
+        self.more.clear();
         self.sel = self.buffer.reload(version, self.sel)?;
-        self.preferred = None;
+        self.preferred.clear();
         self.sync();
         Ok(())
+    }
+
+    /// Replace the whole text, as one undo step.
+    pub fn set_text(&mut self, text: &str) -> Result<(), TextError> {
+        self.picker = None;
+        self.more.clear();
+        self.sel = self.buffer.set_text(text, self.sel)?;
+        self.after_move(false);
+        self.sync();
+        Ok(())
+    }
+
+    /// Switch to the caret and scroll position of a view. One the file wasn't in yet starts where the
+    /// current one is.
+    pub fn enter(&mut self, side: usize) {
+        if self.side == side {
+            return;
+        }
+        let mut away = match self.away.iter().position(|a| a.0 == side) {
+            Some(i) => self.away.swap_remove(i).1,
+            None => Side {
+                sel: self.sel,
+                more: Vec::new(),
+                preferred: Vec::new(),
+                reveal: false,
+                jump: false,
+                focus: false,
+                had_focus: false,
+                scroll: self.scroll,
+                restore: true,
+                view: Vec2::ZERO,
+                picker: None,
+            },
+        };
+        use std::mem::swap;
+        swap(&mut self.sel, &mut away.sel);
+        swap(&mut self.more, &mut away.more);
+        swap(&mut self.preferred, &mut away.preferred);
+        swap(&mut self.reveal, &mut away.reveal);
+        swap(&mut self.jump, &mut away.jump);
+        swap(&mut self.focus, &mut away.focus);
+        swap(&mut self.had_focus, &mut away.had_focus);
+        swap(&mut self.scroll, &mut away.scroll);
+        swap(&mut self.restore, &mut away.restore);
+        swap(&mut self.view, &mut away.view);
+        swap(&mut self.picker, &mut away.picker);
+        self.away.push((self.side, away));
+        self.side = side;
+    }
+
+    /// The editor is divided another way: its views are now the old ones in `kept`, in that order. That
+    /// makes the scroll areas new ones, so go on where the old ones were.
+    pub fn rearrange(&mut self, kept: &[usize]) {
+        let place = |side: usize| kept.iter().position(|k| *k == side);
+        if place(self.side).is_none()
+            && let Some(side) = self.away.iter().map(|a| a.0).find(|s| place(*s).is_some())
+        {
+            self.enter(side);
+        }
+        // In none of the views that stay: the caret is still the one to go on with.
+        self.side = place(self.side).unwrap_or(0);
+        self.restore = true;
+        self.away.retain_mut(|(side, away)| {
+            away.restore = true;
+            place(*side).map(|new| *side = new).is_some()
+        });
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -323,6 +419,16 @@ impl Doc {
         let changes = self.buffer.take_changes();
         if changes.is_empty() {
             return;
+        }
+        for (_, away) in &mut self.away {
+            for edit in &edits {
+                away.sel = edit.moved_selection(away.sel, false);
+                for sel in &mut away.more {
+                    *sel = edit.moved_selection(*sel, false);
+                }
+            }
+            multi::merge(&mut away.more);
+            away.preferred.clear();
         }
         if let Some(tree) = &mut self.tree {
             tree.edit(&edits, self.buffer.rope());
@@ -452,7 +558,7 @@ impl Doc {
     }
 
     /// Fold (or unfold) the innermost region around the caret, or with `all` every region.
-    fn fold(&mut self, fold: bool, all: bool) {
+    pub fn fold(&mut self, fold: bool, all: bool) {
         let line = self.buffer.char_to_line(self.sel.head);
         match (fold, all) {
             (true, true) => self.folded = self.folds.keys().copied().collect(),
@@ -476,6 +582,7 @@ impl Doc {
     /// Redo what is hidden, keeping the caret on a visible line.
     fn folds_changed(&mut self) {
         self.update_hidden();
+        self.more.clear();
         let line = self.buffer.char_to_line(self.sel.head);
         if let Some(h) = self.hidden.iter().find(|h| h.contains(&line)) {
             self.sel = Selection::caret(cursor::pos(&self.buffer, h.start - 1, usize::MAX));
@@ -495,9 +602,9 @@ impl Doc {
     }
 
     /// `cursor::vertical`, stepping over folded lines.
-    fn vertical(&self, rows: isize, column: usize) -> usize {
+    fn vertical(&self, head: usize, rows: isize, column: usize) -> usize {
         let b = &self.buffer;
-        let row = self.row_of(b.char_to_line(self.sel.head));
+        let row = self.row_of(b.char_to_line(head));
         let last = self.rows().saturating_sub(1);
         if rows < 0 && row == 0 {
             return 0;
@@ -521,15 +628,18 @@ impl Doc {
             let start = rope.line_to_byte(line);
             start..start + self.buffer.line(line).unwrap_or_default().len()
         };
+        // Kept while a split editor shows two parts of the file.
+        if self.runs.len() > 1_000 {
+            self.runs.clear();
+        }
         // One pass over the screen; line by line only when a fold or a long line puts far more than
         // that in between.
         let (from, end) = (rope.line_to_byte(*first), rope.line_to_byte(last + 1));
         if last - first > 4 * lines.len() + 100 || end - from > 100_000 {
             let lines = lines.iter().filter(|l| !self.is_long(**l));
-            self.runs = lines.map(|&l| (l, tree.runs(rope, bytes(l)))).collect();
+            self.runs.extend(lines.map(|&l| (l, tree.runs(rope, bytes(l)))).collect::<Vec<_>>());
             return;
         }
-        self.runs.clear();
         let all = tree.runs(rope, from..end);
         for &line in lines {
             let b = bytes(line);
@@ -603,10 +713,14 @@ impl Doc {
 
     /// Find the bracket at the caret and its partner again when the caret or the text changed.
     fn update_pair(&mut self) {
-        let now = (self.buffer.revision(), self.sel);
+        let now = (self.buffer.revision(), self.sel, self.more.is_empty());
         if self.pair_for != Some(now) {
             self.pair_for = Some(now);
-            self.pair = if self.sel.is_empty() { self.bracket_pair() } else { None };
+            self.pair = if self.sel.is_empty() && self.more.is_empty() {
+                self.bracket_pair()
+            } else {
+                None
+            };
         }
     }
 
@@ -690,14 +804,95 @@ impl Doc {
     }
 
     /// Run a command that edits; afterwards the caret is shown and kept in view.
-    fn edit(&mut self, f: impl FnOnce(&mut Buffer, &mut Selection, &ops::Options) -> Result<(), codecraft_text::TextError>) -> Option<String> {
+    fn edit(&mut self, f: impl FnMut(&mut Buffer, &mut Selection, &ops::Options) -> Result<(), TextError>) -> Option<String> {
+        self.edit_each(false, f)
+    }
+
+    /// Every selection, the main one first.
+    fn carets(&self) -> Vec<Selection> {
+        std::iter::once(self.sel).chain(self.more.iter().rev().copied()).collect()
+    }
+
+    fn set_carets(&mut self, sels: &[Selection]) {
+        let max = self.buffer.len_chars();
+        let mut sels = sels.iter().map(|s| Selection::new(s.anchor.min(max), s.head.min(max)));
+        self.sel = sels.next().unwrap_or_default();
+        self.more = sels.rev().collect();
+    }
+
+    /// Add a caret or selection, which becomes the main one.
+    fn add_caret(&mut self, sel: Selection) {
+        let mut sels = self.carets();
+        sels.insert(0, sel);
+        multi::merge(&mut sels);
+        self.set_carets(&sels);
+        self.buffer.seal();
+        self.after_move(false);
+    }
+
+    /// Select the next place the selected text occurs in, as well. From a bare caret, select its word.
+    fn select_next(&mut self) {
+        if self.sel.is_empty() {
+            let word = cursor::word_at(&self.buffer, self.sel.head);
+            if !self.buffer.slice(word.clone()).trim().is_empty() {
+                self.sel = Selection::new(word.start, word.end);
+                self.buffer.seal();
+                self.after_move(false);
+                self.word = true;
+            }
+            return;
+        }
+        let text = self.buffer.slice(self.sel.range());
+        let found = multi::occurrences(&self.buffer, &text, self.word);
+        let carets = self.carets();
+        let after = found.partition_point(|r| r.start < self.sel.range().end);
+        let free = |r: &&Range<usize>| carets.iter().all(|s| s.range().end <= r.start || r.end <= s.range().start);
+        if let Some(next) = found[after..].iter().chain(&found[..after]).find(free) {
+            self.add_caret(Selection::new(next.start, next.end));
+            self.jump = true;
+        }
+    }
+
+    /// Let go of the caret added last.
+    fn drop_caret(&mut self) {
+        if let Some(sel) = self.more.pop() {
+            self.sel = sel;
+            self.buffer.seal();
+            self.after_move(false);
+            self.jump = true;
+        }
+    }
+
+    /// Select every place the selected text or the caret's word occurs in.
+    fn select_all_occurrences(&mut self) -> Option<String> {
+        if self.sel.is_empty() {
+            self.select_next();
+        }
+        let text = self.buffer.slice(self.sel.range());
+        let found = multi::occurrences(&self.buffer, &text, self.word);
+        let main = self.sel.range();
+        let rest = found.iter().filter(|r| r.end <= main.start || main.end <= r.start);
+        self.more = rest.map(|r| Selection::new(r.start, r.end)).collect();
+        self.buffer.seal();
+        (found.len() == multi::MAX_CARETS).then(|| format!("Only the first {} places are selected", multi::MAX_CARETS))
+    }
+
+    /// Like `edit`; with `by_line`, a line with several carets is edited once.
+    fn edit_each(&mut self, by_line: bool, mut f: impl FnMut(&mut Buffer, &mut Selection, &ops::Options) -> Result<(), TextError>) -> Option<String> {
         let indent = self.indent_unit.clone();
         let options = ops::Options {
             indent: &indent,
             colon_opens_block: self.lang == Lang::Python,
             line_comment: self.lang.line_comment(),
         };
-        let result = f(&mut self.buffer, &mut self.sel, &options);
+        let result = if self.more.is_empty() {
+            f(&mut self.buffer, &mut self.sel, &options)
+        } else {
+            let mut sels = self.carets();
+            let result = multi::each(&mut self.buffer, &mut sels, by_line, |b, s, _| f(b, s, &options));
+            self.set_carets(&sels);
+            result
+        };
         self.after_move(true);
         self.sync();
         result.err().map(|e| e.to_string())
@@ -706,16 +901,58 @@ impl Doc {
     /// Select `range` and scroll to it.
     pub fn select(&mut self, range: Range<usize>) {
         self.sel = Selection::new(range.start, range.end);
+        self.more.clear();
+        self.word = false;
         self.buffer.seal();
         self.after_move(false);
         self.jump = true;
+    }
+
+    /// Replace ranges (in order, apart from each other) as one undo step. The caret ends up after the
+    /// last one.
+    pub fn replace_all(&mut self, edits: &[(Range<usize>, String)]) -> Result<(), TextError> {
+        let before = self.carets();
+        self.buffer.begin(&before);
+        let mut result = Ok(());
+        let mut end = self.sel.head;
+        for (n, (range, text)) in edits.iter().rev().enumerate() {
+            let caret = Selection::caret(range.start);
+            result = self.buffer.replace(range.clone(), text, EditKind::Other, caret, caret);
+            if result.is_err() {
+                break;
+            }
+            let len = text.chars().count();
+            end = if n == 0 { range.start + len } else { end + len - range.len() };
+        }
+        self.more.clear();
+        self.sel = Selection::caret(end);
+        self.buffer.finish(&[self.sel]);
+        self.after_move(false);
+        self.sync();
+        result
     }
 
     pub fn picker_open(&self) -> bool {
         self.picker.is_some()
     }
 
+    /// Move every caret to where `to` says, given its place in `carets`.
+    fn travel(&mut self, extend: bool, to: impl Fn(&Doc, Selection, usize) -> usize) {
+        let place = |(i, s): (usize, &Selection)| {
+            let head = to(self, *s, i);
+            if extend { Selection::new(s.anchor, head) } else { Selection::caret(head) }
+        };
+        let mut sels: Vec<Selection> = self.carets().iter().enumerate().map(place).collect();
+        multi::merge(&mut sels);
+        self.set_carets(&sels);
+        self.word = false;
+        self.buffer.seal();
+        self.after_move(false);
+    }
+
     fn move_to(&mut self, head: usize, extend: bool) {
+        self.more.clear();
+        self.word = false;
         self.sel = if extend {
             Selection::new(self.sel.anchor, head)
         } else {
@@ -727,7 +964,7 @@ impl Doc {
 
     fn after_move(&mut self, keep_preferred: bool) {
         if !keep_preferred {
-            self.preferred = None;
+            self.preferred.clear();
         }
         self.reveal = true;
         self.blink_from = Instant::now();
@@ -735,9 +972,9 @@ impl Doc {
 
     /// Undo or redo, restoring the selection from that step.
     pub fn undo(&mut self, redo: bool) {
-        let sel = if redo { self.buffer.redo() } else { self.buffer.undo() };
-        if let Some(sel) = sel {
-            self.sel = Selection::new(sel.anchor.min(self.buffer.len_chars()), sel.head.min(self.buffer.len_chars()));
+        let sel = if redo { self.buffer.redo_all() } else { self.buffer.undo_all() };
+        if let Some(sels) = sel {
+            self.set_carets(&sels);
             self.after_move(false);
             self.sync();
         }
@@ -810,19 +1047,22 @@ fn structure(tree: Option<syntax::Snapshot>, text: &codecraft_text::Rope, lang: 
 #[derive(Default)]
 pub struct Outcome {
     pub error: Option<String>,
+    /// The view has the keyboard.
+    pub focused: bool,
 }
 
 /// Draw `doc` in the rest of `ui` and apply this frame's input to it. With `blocked` a dialog is
-/// open and the keyboard belongs to it. `matches` are the search results to highlight, in order.
-pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matches: &[Range<usize>], blocked: bool) -> Outcome {
+/// open and the keyboard belongs to it; `main` is the side that gets it back. `matches` are the search
+/// results to highlight, in order.
+pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matches: &[Range<usize>], blocked: bool, main: bool) -> Outcome {
     let mut out = Outcome::default();
-    let id = egui::Id::unique("code-editor");
+    let id = egui::Id::unique("code-editor").with(doc.side);
     let window_focused = ui.input(|i| i.focused);
     match ui.memory(egui::Memory::focused) {
         _ if blocked => {
             ui.memory_mut(|m| m.surrender_focus(id));
             // Take the keyboard back once the dialog is gone.
-            doc.focus = true;
+            doc.focus = main;
         }
         Some(f) if f == id => doc.had_focus = true,
         Some(_) => doc.had_focus = false,
@@ -830,7 +1070,10 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         None => {}
     }
     let focused = ui.memory(|m| m.has_focus(id));
-    if doc.focus && !blocked {
+    if doc.focus && !blocked && ui.memory(|m| m.top_modal_layer().is_some()) {
+        // A dialog that just closed still keeps the keyboard for this frame.
+        ui.ctx().request_repaint();
+    } else if doc.focus && !blocked {
         ui.memory_mut(|m| m.request_focus(id));
         doc.focus = false;
         doc.blink_from = Instant::now();
@@ -858,8 +1101,17 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
     let lines = doc.buffer.len_lines();
     // `show_rows` adds this to every row's height, which would put lines further and further off.
     ui.spacing_mut().item_spacing.y = 0.0;
-    let mut scroll = egui::ScrollArea::both().id_salt(doc.path().map(Path::to_path_buf)).auto_shrink(false);
-    if doc.reveal {
+    let mut scroll = egui::ScrollArea::both()
+        .id_salt((doc.path().map(Path::to_path_buf), doc.side))
+        .auto_shrink(false);
+    if std::mem::take(&mut doc.restore) {
+        scroll = scroll.scroll_offset(doc.scroll);
+        // The size of the new place isn't known until it was drawn once.
+        ui.ctx().request_repaint();
+    } else if doc.reveal && doc.view == Vec2::ZERO {
+        // A file that was only just opened: the same goes for it.
+        ui.ctx().request_repaint();
+    } else if doc.reveal {
         doc.reveal = false;
         scroll = scroll.scroll_offset(reveal_offset(ui, doc, p, &mono));
         doc.jump = false;
@@ -875,7 +1127,9 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         // Up to the right edge of what is on screen, however far the text is scrolled sideways.
         let width = clip_rect.right() - ui.cursor().left();
         let rows = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(width, range.len() as f32 * LINE_H));
-        let resp = ui.interact(rows, id, Sense::click_and_drag());
+        // The empty part below the last line takes clicks too.
+        let below = rows.with_max_y(rows.bottom().max(clip_rect.bottom()));
+        let resp = ui.interact(below, id, Sense::click_and_drag());
         let gutter_x = clip_rect.left();
         let text_left = rows.left() + TEXT_X;
         let visible = clip_rect.left() - text_left..clip_rect.right() - text_left;
@@ -905,10 +1159,10 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
             (line, cursor::pos(&doc.buffer, line, view.col(pos.x - text_left)), picker, dots)
         };
         if let Some(pos) = resp.interact_pointer_pos() {
-            let in_gutter = pos.x < gutter_x + GUTTER_W;
+            let in_gutter = pos.x < gutter_x + GUTTER_W && pos.y < rows.bottom();
             let (line, at, swatch, dots) = hit(doc, pos);
             let in_fold = in_gutter && pos.x >= gutter_x + NUM_W + MARK_W;
-            let shift = ui.input(|i| i.modifiers.shift);
+            let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt && !i.modifiers.ctrl));
             if resp.drag_started() || resp.clicked() {
                 ui.memory_mut(|m| m.request_focus(id));
             }
@@ -928,6 +1182,7 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                     }
                 } else {
                     let span = cursor::line_span(&doc.buffer, line, line);
+                    doc.more.clear();
                     doc.sel = Selection::new(span.start, span.end);
                     doc.buffer.seal();
                 }
@@ -937,6 +1192,13 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
             } else if !in_gutter && resp.double_clicked() {
                 let word = cursor::word_at(&doc.buffer, at);
                 doc.sel = Selection::new(word.start, word.end);
+            } else if !in_gutter && alt && (resp.drag_started() || resp.clicked()) {
+                let caret = Selection::caret(at);
+                if doc.more.contains(&caret) {
+                    doc.more.retain(|s| *s != caret);
+                } else {
+                    doc.add_caret(caret);
+                }
             } else if resp.drag_started() && !in_gutter {
                 doc.move_to(at, shift);
             } else if resp.dragged() && !in_gutter {
@@ -972,6 +1234,7 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         // Read the selection after this frame's clicks so it never lags a frame behind.
         let caret_line = doc.buffer.char_to_line(doc.sel.head);
         let sel_range = doc.sel.range();
+        let more: Vec<Selection> = doc.more.clone();
         doc.update_pair();
         for (row, index) in range.clone().zip(shown_lines) {
             let row = Rect::from_min_size(pos2(rows.left(), line0_y + row as f32 * LINE_H), vec2(width, LINE_H));
@@ -1002,8 +1265,10 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
             for m in on_line.clone() {
                 painter.rect_filled(span(m).shrink2(vec2(0.0, 1.0)), 2.0, p.select_soft);
             }
-            if !sel_range.is_empty() && sel_range.start < next && sel_range.end > start {
-                painter.rect_filled(span(&sel_range), 0.0, p.select);
+            for sel in more.iter().map(|s| s.range()).chain([sel_range.clone()]) {
+                if !sel.is_empty() && sel.start < next && sel.end > start {
+                    painter.rect_filled(span(&sel), 0.0, p.select);
+                }
             }
             for m in on_line {
                 let color = if *m == sel_range { p.indicator } else { p.indicator.gamma_multiply(0.45) };
@@ -1024,6 +1289,12 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
             for sw in &view.swatches {
                 let rect = swatch_rect(galley, sw.range.start).translate(vec2(text_left, y - galley.size().y / 2.0));
                 paint_swatch(&painter, rect, sw.rgba, p);
+            }
+            if caret_on {
+                for caret in more.iter().filter(|s| (start..next).contains(&s.head)) {
+                    let x = text_left + view.x((caret.head - start).min(len));
+                    painter.rect_filled(Rect::from_min_size(pos2(x - 1.0, y - 9.0), vec2(2.0, 18.0)), 0.0, p.caret);
+                }
             }
             if current && caret_on {
                 let col = cursor::line_col(&doc.buffer, doc.sel.head).1;
@@ -1085,6 +1356,7 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
     doc.scroll = output.state.clamped_offset();
     doc.view = output.inner_rect.size();
     color_picker(ui, doc, id, &mut out);
+    out.focused = ui.memory(|m| m.has_focus(id));
     out
 }
 
@@ -1123,6 +1395,7 @@ fn color_picker(ui: &Ui, doc: &mut Doc, editor: egui::Id, out: &mut Outcome) {
             let shift = |i: usize| {
                 if i >= range.end { i.saturating_add_signed(delta) } else { i.min(range.start) }
             };
+            doc.more.clear();
             let before = doc.sel;
             let after = Selection::new(shift(before.anchor), shift(before.head));
             // Typing-kind edits with an unchanged selection join into one undo step.
@@ -1151,9 +1424,6 @@ fn color_picker(ui: &Ui, doc: &mut Doc, editor: egui::Id, out: &mut Outcome) {
 /// A scroll offset that keeps the caret on screen, moving as little as possible.
 fn reveal_offset(ui: &Ui, doc: &Doc, p: &Palette, mono: &egui::FontId) -> Vec2 {
     let mut off = doc.scroll;
-    if doc.view == Vec2::ZERO {
-        return off;
-    }
     let (line, col) = cursor::line_col(&doc.buffer, doc.sel.head);
     let y = doc.row_of(line) as f32 * LINE_H;
     if doc.jump && (y < off.y || y + LINE_H > off.y + doc.view.y) {
@@ -1184,26 +1454,33 @@ fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, out: &mut Outcome) 
                 out.error = doc.edit(|b, s, _| ops::type_text(b, s, &text)).or(out.error.take());
             }
             Event::Copy => {
-                let (text, line) = ops::copy(&doc.buffer, doc.sel);
+                let (text, line) = copy(doc);
                 clip.0 = line.then(|| text.clone());
                 ui.ctx().copy_text(text);
             }
             Event::Cut => {
-                let mut copied = None;
+                let (text, line) = copy(doc);
                 out.error = doc
-                    .edit(|b, s, _| {
-                        copied = Some(ops::cut(b, s)?);
-                        Ok(())
+                    .edit_each(line, |b, s, _| {
+                        // With several selections, bare carets among them have nothing to cut.
+                        if line || !s.is_empty() { ops::cut(b, s).map(|_| ()) } else { Ok(()) }
                     })
                     .or(out.error.take());
-                if let Some((text, line)) = copied {
-                    clip.0 = line.then(|| text.clone());
-                    ui.ctx().copy_text(text);
-                }
+                clip.0 = line.then(|| text.clone());
+                ui.ctx().copy_text(text);
             }
             Event::Paste(text) => {
                 let line = clip.0.as_deref().is_some_and(|c| c.replace("\r\n", "\n") == text.replace("\r\n", "\n"));
-                out.error = doc.edit(|b, s, _| ops::paste(b, s, &text, line)).or(out.error.take());
+                // As many lines as carets: one each, in order (edits run from the top down).
+                let pieces: Vec<&str> = text.lines().collect();
+                let mut pieces = (!doc.more.is_empty() && pieces.len() == doc.more.len() + 1).then(|| pieces.into_iter());
+                out.error = doc
+                    .edit(|b, s, _| match pieces.as_mut().and_then(Iterator::next) {
+                        Some(piece) if line => ops::paste(b, s, &format!("{piece}\n"), true),
+                        Some(piece) => ops::paste(b, s, piece, false),
+                        None => ops::paste(b, s, &text, line),
+                    })
+                    .or(out.error.take());
             }
             Event::Key {
                 key, pressed: true, modifiers, ..
@@ -1213,32 +1490,48 @@ fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, out: &mut Outcome) 
     }
 }
 
+/// What copying puts on the clipboard, a line for each selection, and whether it is whole lines
+/// (nothing is selected).
+fn copy(doc: &Doc) -> (String, bool) {
+    if doc.more.is_empty() {
+        return ops::copy(&doc.buffer, doc.sel);
+    }
+    let mut sels = doc.carets();
+    sels.sort_by_key(|s| s.range().start);
+    if sels.iter().all(|s| s.is_empty()) {
+        sels.dedup_by_key(|s| doc.buffer.char_to_line(s.head));
+        return (sels.iter().map(|s| ops::copy(&doc.buffer, *s).0).collect(), true);
+    }
+    let parts: Vec<String> = sels.iter().filter(|s| !s.is_empty()).map(|s| doc.buffer.slice(s.range())).collect();
+    (parts.join(doc.buffer.line_ending()), false)
+}
+
 fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outcome) {
-    let b = &doc.buffer;
-    let head = doc.sel.head;
     let shift = m.shift;
     let word = m.command;
     let mut err = None;
     match key {
-        Key::ArrowLeft if !m.alt => {
-            let to = if !shift && !doc.sel.is_empty() && !word {
-                doc.sel.range().start
-            } else if word {
-                cursor::word_left(b, head)
-            } else {
-                cursor::left(b, head)
-            };
-            doc.move_to(to, shift);
-        }
-        Key::ArrowRight if !m.alt => {
-            let to = if !shift && !doc.sel.is_empty() && !word {
-                doc.sel.range().end
-            } else if word {
-                cursor::word_right(b, head)
-            } else {
-                cursor::right(b, head)
-            };
-            doc.move_to(to, shift);
+        Key::J if m.alt && m.command && shift => err = doc.select_all_occurrences(),
+        Key::J if m.alt && !m.command && shift => doc.drop_caret(),
+        Key::J if m.alt && !m.command => doc.select_next(),
+        Key::ArrowLeft if !m.alt => doc.travel(shift, |d, s, _| match () {
+            () if !shift && !s.is_empty() && !word => s.range().start,
+            () if word => cursor::word_left(&d.buffer, s.head),
+            () => cursor::left(&d.buffer, s.head),
+        }),
+        Key::ArrowRight if !m.alt => doc.travel(shift, |d, s, _| match () {
+            () if !shift && !s.is_empty() && !word => s.range().end,
+            () if word => cursor::word_right(&d.buffer, s.head),
+            () => cursor::right(&d.buffer, s.head),
+        }),
+        Key::ArrowUp | Key::ArrowDown if m.alt && m.command => {
+            let column = cursor::line_col(&doc.buffer, doc.sel.head).1;
+            let column = doc.preferred.first().copied().unwrap_or(column);
+            let to = doc.vertical(doc.sel.head, if key == Key::ArrowUp { -1 } else { 1 }, column);
+            if doc.buffer.char_to_line(to) != doc.buffer.char_to_line(doc.sel.head) {
+                doc.add_caret(Selection::caret(to));
+                doc.preferred = vec![column];
+            }
         }
         Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown if !m.alt && !m.command => {
             let lines = match key {
@@ -1247,40 +1540,45 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
                 Key::PageUp => -page,
                 _ => page,
             };
-            let column = doc.preferred.unwrap_or_else(|| cursor::line_col(b, head).1);
-            let to = doc.vertical(lines, column);
-            doc.move_to(to, shift);
-            doc.preferred = Some(column);
+            let carets = doc.carets();
+            let columns = if doc.preferred.len() == carets.len() {
+                doc.preferred.clone()
+            } else {
+                carets.iter().map(|s| cursor::line_col(&doc.buffer, s.head).1).collect()
+            };
+            doc.travel(shift, |d, s, i| d.vertical(s.head, lines, columns[i]));
+            if doc.more.len() + 1 == columns.len() {
+                doc.preferred = columns;
+            }
         }
-        Key::Home => {
-            let to = if word { 0 } else { cursor::home(b, head) };
-            doc.move_to(to, shift);
-        }
-        Key::End => {
-            let to = if word { b.len_chars() } else { cursor::end(b, head) };
-            doc.move_to(to, shift);
-        }
+        Key::Home => doc.travel(shift, |d, s, _| if word { 0 } else { cursor::home(&d.buffer, s.head) }),
+        Key::End => doc.travel(shift, |d, s, _| if word { d.buffer.len_chars() } else { cursor::end(&d.buffer, s.head) }),
         Key::A if m.command => {
-            doc.sel = Selection::new(0, b.len_chars());
+            doc.more.clear();
+            doc.sel = Selection::new(0, doc.buffer.len_chars());
             doc.buffer.seal();
         }
         Key::Escape => {
-            if !doc.sel.is_empty() {
-                doc.move_to(head, false);
+            // First back to one caret, then to no selection.
+            if !doc.more.is_empty() {
+                doc.more.clear();
+                doc.buffer.seal();
+            } else if !doc.sel.is_empty() {
+                doc.move_to(doc.sel.head, false);
             }
         }
         Key::Enter => err = doc.edit(ops::newline),
         Key::Backspace => err = doc.edit(|b, s, o| ops::backspace(b, s, o, word)),
         Key::Delete => err = doc.edit(|b, s, _| ops::delete(b, s, word)),
-        Key::Tab if shift => err = doc.edit(ops::outdent),
-        Key::Tab => err = doc.edit(ops::indent),
+        Key::Tab if shift => err = doc.edit_each(true, ops::outdent),
+        Key::Tab => err = doc.edit_each(doc.carets().iter().any(|s| !s.is_empty()), ops::indent),
         Key::M if m.command && shift => doc.jump_to_pair(),
         Key::Z if m.command => doc.undo(shift),
-        Key::D if m.command => err = doc.edit(|b, s, _| ops::duplicate(b, s)),
-        Key::Y if m.command => err = doc.edit(|b, s, _| ops::delete_lines(b, s)),
+        Key::D if m.command => err = doc.edit_each(doc.carets().iter().all(|s| s.is_empty()), |b, s, _| ops::duplicate(b, s)),
+        Key::Y if m.command => err = doc.edit_each(true, |b, s, _| ops::delete_lines(b, s)),
         Key::Minus if m.command && !m.alt => doc.fold(true, shift),
         Key::Equals | Key::Plus if m.command && !m.alt => doc.fold(false, shift),
-        Key::Slash if m.command => err = doc.edit(ops::toggle_comment),
+        Key::Slash if m.command => err = doc.edit_each(true, ops::toggle_comment),
         _ => {}
     }
     if err.is_some() {
@@ -1534,7 +1832,7 @@ mod tests {
         assert_eq!((0..6).map(|r| d.line_at(r)).collect::<Vec<_>>(), [0, 1, 5, 6, 7, 9]);
         assert_eq!((0..10).map(|l| d.row_of(l)).collect::<Vec<_>>(), [0, 1, 1, 1, 1, 2, 3, 4, 4, 5]);
         d.go_to(1, 0);
-        assert_eq!(d.buffer.char_to_line(d.vertical(1, 0)), 5);
+        assert_eq!(d.buffer.char_to_line(d.vertical(d.sel.head, 1, 0)), 5);
         // Jumping into a fold opens everything around that line, and nothing else.
         d.go_to(3, 0);
         d.unfold_caret();
@@ -1699,7 +1997,7 @@ mod tests {
                 };
                 let start = Instant::now();
                 let mut out = ctx.run_ui(input, |ui| {
-                    show(ui, doc, &codecraft_theme::DARK, &mut clip, &[], false);
+                    show(ui, doc, &codecraft_theme::DARK, &mut clip, &[], false, true);
                 });
                 let took = start.elapsed();
                 out.textures_delta.clear();

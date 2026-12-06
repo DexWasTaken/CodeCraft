@@ -138,6 +138,16 @@ pub fn line_marks(head: &[String], current: &[String]) -> Vec<Option<LineMark>> 
     marks
 }
 
+/// Every file under `dir` that Git tracks or would track.
+pub fn files(dir: &Path) -> Option<Vec<PathBuf>> {
+    let out = git(dir, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+    let mut files: Vec<&str> = out.split('\0').filter(|f| !f.is_empty()).collect();
+    files.sort_unstable();
+    // A file with a merge conflict is listed more than once.
+    files.dedup();
+    Some(files.into_iter().map(|f| dir.join(native(f))).collect())
+}
+
 /// Git prints `/` separators; the tree uses the platform's own.
 fn native(path: &str) -> PathBuf {
     PathBuf::from(path.replace('/', std::path::MAIN_SEPARATOR_STR))

@@ -40,7 +40,13 @@ JetBrains-style defaults on Windows:
 | Ctrl+S / Ctrl+Shift+S | Save / save all |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / redo (typing and deleting undo a run at a time) |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste; with nothing selected they act on the whole line |
+| Ctrl+K | Find anything: files, symbols, actions, themes, text in files, or `:12` for a line. Also the search button in the toolbar |
 | Ctrl+F | Find in the file (starts with the selected text); Enter / Shift+Enter or F3 / Shift+F3 step through matches, Escape closes |
+| Ctrl+R or Ctrl+H | Replace in the file; Enter in the second field replaces a match and goes to the next. In regex mode `$1`, `
+` and `	` work |
+| Alt+J / Shift+Alt+J | Select the next place with the same text / let go of the last one; Ctrl+Alt+Shift+J selects them all |
+| Ctrl+Alt+Up / Ctrl+Alt+Down, Alt+click | Add a caret above, below, or where you click (a second Alt+click removes it); Escape goes back to one |
+| Ctrl+ / F6 | Split the editor in two or go back to one view / go to the next view |
 | Ctrl+- / Ctrl+= | Fold / unfold at the caret; with Shift, everything. Or click the arrow in the gutter |
 | Alt+7 | Show or hide the outline |
 | Ctrl+Alt+= / Ctrl+Alt+- / Ctrl+Alt+0 | Zoom the window in, out, back to normal |
@@ -57,6 +63,10 @@ Click the gutter beside a line number to toggle a breakpoint; click a line numbe
 
 Files changed by other programs reload by themselves, as one undo step. If the tab has unsaved changes, CodeCraft asks which version to keep, also when you save before it noticed. A deleted file keeps its tab with the name struck through; saving creates it again.
 
+The split button at the right of the tab bar has the layouts (keys 1–5 while it is open): one view, left and right, left and right with a wide one on top or at the bottom, and one in each corner. Three and four views fill up with files that are open but not on screen. A tab you click opens in the view with the keyboard; drag the dividers to resize. Closing a file closes its views, and what is next to them grows.
+
+**Local history** (bottom tool window) lists earlier versions of the open file, shows what changed since, and can restore one; a restore is one undo step. A version is kept when you open or save a file, when another program changes it, every minute while there are unsaved changes, and before unsaved changes are dropped. They are plain copies in `%APPDATA%CodeCrafthistory`: at most 100 per file, for 30 days. Files over 2 MB and likely secrets (`.env`, private keys) are left out.
+
 When tabs don't fit, the tab bar scrolls to the active one; the mouse wheel over it scrolls the rest.
 
 Colour values (`#5BE0B0`, `#fff8`, `rgb(…)`, `rgba(…)`) get a small colour box in front of them: in CSS and HTML anywhere outside comments, in code only inside strings. Click the box to open a colour picker; the value is rewritten in its own format as you pick (hex keeps its case and length unless the colour needs more digits), and everything picked in one go is one undo step. Escape or a click elsewhere closes it.
@@ -69,16 +79,16 @@ The app can save its own window, which works even when the desktop is locked:
 $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OPEN="PLAN.md"; $env:CODECRAFT_CAPTURE="shot.png"; cargo run -p codecraft
 ```
 
-`CODECRAFT_OPEN` takes several files separated by `;` (the last one is active), and `CODECRAFT_BOTTOM` picks the bottom tool window (`Run`, `Terminal`, `Problems` or `Git`). `CODECRAFT_CAPTURE_MS` sets how long to wait before saving (2000 by default). `CODECRAFT_SCRIPT` plays editor input first, for example `goto:3:0|type:hello|key:Enter|key:ctrl+S` (see `crates/codecraft/src/script.rs`). Captures ignore your saved appearance settings unless `CODECRAFT_CONFIG` names a settings folder to use.
+`CODECRAFT_OPEN` takes several files separated by `;` (the last one is active), and `CODECRAFT_BOTTOM` picks the bottom tool window (`Run`, `Terminal`, `Problems`, `Git` or `Local history`). `CODECRAFT_CAPTURE_MS` sets how long to wait before saving (2000 by default). `CODECRAFT_SCRIPT` plays editor input first, for example `goto:3:0|type:hello|key:Enter|key:ctrl+S` (see `crates/codecraft/src/script.rs`). Captures ignore your saved appearance settings unless `CODECRAFT_CONFIG` names a settings folder to use.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `crates/codecraft-text` | Text buffer (rope, grouped undo/redo, load/save), caret movement (`cursor.rs`) and editing commands (`ops.rs`) |
+| `crates/codecraft-text` | Text buffer (rope, grouped undo/redo, load/save), caret movement (`cursor.rs`), editing commands (`ops.rs`) and several carets at once (`multi.rs`) |
 | `crates/codecraft-syntax` | Colours, folds and the outline: tree-sitter for TS, TSX, JS, Python and Rust (`tree.rs`), a line lexer for other languages (`lexer.rs`) |
 | `crates/codecraft-theme` | Theme and corner tokens, egui style, the built-in themes and text colours (`presets.rs`) |
-| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), find in file (`find.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
+| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence) |
 | `assets/icon` | App icon (tile, full-bleed, transparent) |
 | `design/` | HTML sketch and screenshots |

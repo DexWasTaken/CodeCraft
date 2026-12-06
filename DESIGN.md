@@ -166,7 +166,7 @@ Restrained: neutral (or icon-tinted) planes, with brand green carrying only mean
 
 ## Layout
 
-A fixed IDE frame: a 40px toolbar on top, a 24px status bar at the bottom, and 40px tool-window stripes on both edges. Inside: the project tool window (264px) on the left, the editor (tabs 36px, breadcrumbs 28px, code lines 22px) in the centre, and a bottom tool window (232px, 196px below 850px of window height) across the width. Rows are 24px. Under Standard and Rounded the three work areas float as islands with 5px and 8px gaps.
+A fixed IDE frame: a 40px toolbar on top, a 24px status bar at the bottom, and 40px tool-window stripes on both edges. Inside: the project tool window (264px) on the left, the editor (tabs 36px, breadcrumbs 28px, code lines 22px) in the centre, and a bottom tool window (232px, 196px below 850px of window height) across the width. A split editor shows two, three or four views with 1px dividers under one shared tab bar; tabs in the other views have a grey underline, and only the view with the keyboard has its file name in full text colour. Find anything is a 640px window, 80px from the top. Rows are 24px. Under Standard and Rounded the three work areas float as islands with 5px and 8px gaps.
 
 ## Elevation & Depth
 

@@ -3,6 +3,7 @@
 //! Positions are character (not byte) indices.
 
 pub mod cursor;
+pub mod multi;
 pub mod ops;
 
 use std::fmt;
@@ -110,8 +111,18 @@ struct Group {
     id: u64,
     kind: EditKind,
     edits: Vec<Edit>,
-    before: Selection,
-    after: Selection,
+    before: Vec<Selection>,
+    after: Vec<Selection>,
+}
+
+/// Edits being collected into one undo step.
+#[derive(Debug)]
+struct Batch {
+    sealed: bool,
+    kind: Option<EditKind>,
+    line_break: bool,
+    edits: Vec<Edit>,
+    before: Vec<Selection>,
 }
 
 /// Where a change landed, in lines, so views can update what they cache per line.
@@ -173,6 +184,10 @@ pub struct TextEdit {
     pub start_point: (usize, usize),
     pub old_end_point: (usize, usize),
     pub new_end_point: (usize, usize),
+    /// The same in characters: where, how many went and how many came.
+    pub at: usize,
+    pub removed: usize,
+    pub added: usize,
 }
 
 /// An editable text document, optionally backed by a file.
@@ -184,6 +199,7 @@ pub struct Buffer {
     redo: Vec<Group>,
     /// The next edit starts a new undo step even if it could join the last one.
     sealed: bool,
+    batch: Option<Batch>,
     next_id: u64,
     /// The id of the undo step that was on top when the file was last loaded or saved.
     saved_id: u64,
@@ -259,11 +275,23 @@ impl Buffer {
     /// Take over the version on disk as one undo step, touching only the lines between the first and
     /// last difference. Returns `sel` moved along with its text.
     pub fn reload(&mut self, version: DiskVersion, sel: Selection) -> Result<Selection, TextError> {
+        let after = self.set_text(&version.text, sel)?;
+        self.crlf = detect_crlf(&version.text);
+        self.disk = self.rope.clone();
+        self.stamp = Some(version.stamp);
+        self.saved_id = self.undo.last().map_or(0, |g| g.id);
+        self.sealed = true;
+        Ok(after)
+    }
+
+    /// Change the whole text to `text` as one undo step, touching only the lines between the first
+    /// and last difference. Returns `sel` moved along with its text.
+    pub fn set_text(&mut self, text: &str, sel: Selection) -> Result<Selection, TextError> {
         let old = self.text();
-        let (head, tail) = common_lines(&old, &version.text);
+        let (head, tail) = common_lines(&old, text);
         let start = old[..head].chars().count();
         let end = self.rope.len_chars() - old[old.len() - tail..].chars().count();
-        let new = &version.text[head..version.text.len() - tail];
+        let new = &text[head..text.len() - tail];
         let new_end = start + new.chars().count();
         let places = [sel.anchor, sel.head].map(|at| cursor::line_col(self, at));
         self.replace(start..end, new, EditKind::Other, sel, sel)?;
@@ -281,12 +309,8 @@ impl Buffer {
         if (start != end || !new.is_empty())
             && let Some(group) = self.undo.last_mut()
         {
-            group.after = after;
+            group.after = vec![after];
         }
-        self.crlf = detect_crlf(&version.text);
-        self.disk = self.rope.clone();
-        self.stamp = Some(version.stamp);
-        self.saved_id = self.undo.last().map_or(0, |g| g.id);
         self.sealed = true;
         Ok(after)
     }
@@ -412,11 +436,42 @@ impl Buffer {
         for edit in &edits {
             self.apply(edit);
         }
+        if let Some(batch) = &mut self.batch {
+            batch.line_break |= text.contains('\n');
+            batch.kind = Some(if batch.kind.is_none_or(|k| k == kind) { kind } else { EditKind::Other });
+            batch.edits.extend(edits);
+            return Ok(());
+        }
+        let sealed = std::mem::take(&mut self.sealed);
+        self.push(edits, kind, sealed || text.contains('\n'), vec![before], vec![after]);
+        Ok(())
+    }
+
+    /// Collect the edits up to [`Buffer::finish`] into one undo step. `sels` are the selections before.
+    pub fn begin(&mut self, sels: &[Selection]) {
+        self.batch = Some(Batch {
+            sealed: std::mem::take(&mut self.sealed),
+            kind: None,
+            line_break: false,
+            edits: Vec::new(),
+            before: sels.to_vec(),
+        });
+    }
+
+    /// End what [`Buffer::begin`] started. `sels` are the selections after.
+    pub fn finish(&mut self, sels: &[Selection]) {
+        let Some(batch) = self.batch.take() else { return };
+        match batch.kind {
+            Some(kind) => self.push(batch.edits, kind, batch.sealed || batch.line_break, batch.before, sels.to_vec()),
+            None => self.sealed |= batch.sealed,
+        }
+    }
+
+    /// Record applied edits in the last undo step when they can join it, or as a new one. `apart` rules
+    /// out joining.
+    fn push(&mut self, edits: Vec<Edit>, kind: EditKind, apart: bool, before: Vec<Selection>, after: Vec<Selection>) {
         self.redo.clear();
-        let joins = kind != EditKind::Other
-            && !self.sealed
-            && !text.contains('\n')
-            && self.undo.last().is_some_and(|g| g.kind == kind && g.after == before && g.id != self.saved_id);
+        let joins = kind != EditKind::Other && !apart && self.undo.last().is_some_and(|g| g.kind == kind && g.after == before && g.id != self.saved_id);
         match self.undo.last_mut() {
             Some(group) if joins => {
                 group.edits.extend(edits);
@@ -434,8 +489,6 @@ impl Buffer {
                 });
             }
         }
-        self.sealed = false;
-        Ok(())
     }
 
     /// Make the next edit start a new undo step (call when the caret moves without editing).
@@ -443,25 +496,37 @@ impl Buffer {
         self.sealed = true;
     }
 
-    /// Undo the last step. Returns the selection from before it, or `None` when there is nothing to undo.
+    /// Undo the last step. Returns the main selection from before it, or `None` when there is nothing
+    /// to undo.
     pub fn undo(&mut self) -> Option<Selection> {
+        self.undo_all()?.first().copied()
+    }
+
+    /// Redo the last undone step. Returns the main selection after it, or `None` when there is nothing
+    /// to redo.
+    pub fn redo(&mut self) -> Option<Selection> {
+        self.redo_all()?.first().copied()
+    }
+
+    /// Like [`Buffer::undo`], with every selection.
+    pub fn undo_all(&mut self) -> Option<Vec<Selection>> {
         let group = self.undo.pop()?;
         for edit in group.edits.iter().rev() {
             self.apply(&edit.inverse());
         }
-        let before = group.before;
+        let before = group.before.clone();
         self.redo.push(group);
         self.sealed = true;
         Some(before)
     }
 
-    /// Redo the last undone step. Returns the selection after it, or `None` when there is nothing to redo.
-    pub fn redo(&mut self) -> Option<Selection> {
+    /// Like [`Buffer::redo`], with every selection.
+    pub fn redo_all(&mut self) -> Option<Vec<Selection>> {
         let group = self.redo.pop()?;
         for edit in &group.edits {
             self.apply(edit);
         }
-        let after = group.after;
+        let after = group.after.clone();
         self.undo.push(group);
         self.sealed = true;
         Some(after)
@@ -530,13 +595,18 @@ impl Buffer {
             start_point,
             old_end_point: start_point,
             new_end_point: start_point,
+            at,
+            removed: 0,
+            added: 0,
         };
         if matches!(edit, Edit::Insert { .. }) {
             self.rope.insert(at, text);
+            change.added = text.chars().count();
             change.new_end = start + text.len();
             change.new_end_point = byte_point(&self.rope, change.new_end);
         } else {
             let end = (at + text.chars().count()).min(self.rope.len_chars());
+            change.removed = end - at;
             change.old_end = self.rope.char_to_byte(end);
             change.old_end_point = byte_point(&self.rope, change.old_end);
             self.rope.remove(at..end);
