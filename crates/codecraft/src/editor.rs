@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use codecraft_syntax::{self as syntax, Folds, Kind, Lang, Parsed, Structure, Symbol};
@@ -35,7 +35,22 @@ const MARKS_DELAY: Duration = Duration::from_millis(300);
 /// Folds and the outline are recomputed this long after the last edit.
 const STRUCTURE_DELAY: Duration = Duration::from_millis(150);
 /// Files longer than this skip the live comparison with the last commit.
-const MARKS_MAX_LINES: usize = 50_000;
+const MARKS_MAX_LINES: usize = 500_000;
+/// Time the line lexer may take when a file opens, after an edit and per frame. The rest of the file
+/// follows over the next frames.
+const LEX_OPEN: Duration = Duration::from_millis(20);
+const LEX_EDIT: Duration = Duration::from_millis(2);
+const LEX_FRAME: Duration = Duration::from_millis(4);
+/// Lines with more characters than this are drawn a piece at a time (see `LineView`); lines that are
+/// not all ASCII only past the second number, since that squeezes wide characters.
+const LONG_LINE: usize = 2_000;
+const LONG_LINE_WIDE: usize = 20_000;
+/// Longer lines (bytes) are taken to leave the lexer state as it was.
+const LEX_MAX_LINE: usize = 20_000;
+/// How many lines away a matching bracket is looked for, when the syntax tree can't tell. Colours
+/// from a tree cost more per line.
+const PAIR_LINES: usize = 5_000;
+const PAIR_LINES_TREE: usize = 300;
 /// Room left before a colour value for its colour box, and the box's side.
 const SWATCH_SPACE: f32 = 16.0;
 const SWATCH_BOX: f32 = 10.0;
@@ -51,6 +66,50 @@ struct Picker {
     anchor: egui::Pos2,
 }
 
+/// Something worked out on another thread once it is due.
+struct Later<T> {
+    due: Option<Instant>,
+    rx: Option<mpsc::Receiver<(u64, T)>>,
+}
+
+impl<T: Send + 'static> Later<T> {
+    fn at(due: Option<Instant>) -> Later<T> {
+        Later { due, rx: None }
+    }
+
+    /// Start the work `prepare` returns when it is due, and take a finished result. Results for
+    /// another `revision` are dropped.
+    fn tick<W: FnOnce() -> T + Send + 'static>(&mut self, ctx: &egui::Context, revision: u64, prepare: impl FnOnce() -> W) -> Option<T> {
+        if let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Ok((r, result)) if r == revision => {
+                    self.rx = None;
+                    if self.due.is_some() {
+                        ctx.request_repaint();
+                    }
+                    return Some(result);
+                }
+                _ => self.rx = None,
+            }
+        }
+        let wait = self.due?.saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+            return None;
+        }
+        self.due = None;
+        let (tx, rx) = mpsc::channel();
+        let (work, ctx) = (prepare(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send((revision, work()));
+            ctx.request_repaint();
+        });
+        self.rx = Some(rx);
+        None
+    }
+}
+
 pub struct Doc {
     pub name: String,
     pub buffer: Buffer,
@@ -61,6 +120,10 @@ pub struct Doc {
     runs: HashMap<usize, Runs>,
     /// The lexer state each line starts in, for files without a tree.
     states: Vec<syntax::State>,
+    /// Lexer states from `stale` on may be out of date. Re-lexing can stop at the first line from
+    /// `settled` on whose state turns out right.
+    stale: usize,
+    settled: usize,
     /// The outline.
     pub symbols: Vec<Symbol>,
     /// What can fold, and the first lines of what is folded.
@@ -68,12 +131,15 @@ pub struct Doc {
     folded: BTreeSet<usize>,
     /// The lines out of sight, as sorted ranges with at least one visible line between them.
     hidden: Vec<Range<usize>>,
-    structure_due: Option<Instant>,
-    structure_rx: Option<mpsc::Receiver<(u64, Structure)>>,
+    new_structure: Later<Structure>,
+    /// The bracket at the caret and its partner, and the revision and caret they are for.
+    pair: Option<[usize; 2]>,
+    pair_for: Option<(u64, Selection)>,
     marks: Vec<Option<LineMark>>,
+    new_marks: Later<Vec<Option<LineMark>>>,
     /// The file at the last commit, for change bars.
-    head: Option<Vec<String>>,
-    marks_due: Option<Instant>,
+    head: Option<Arc<Vec<String>>>,
+    new_head: Later<Option<Vec<String>>>,
     breakpoints: BTreeSet<usize>,
     pub sel: Selection,
     /// The column vertical moves try to keep.
@@ -108,30 +174,32 @@ impl Doc {
     pub fn new(path: &Path, buffer: Buffer) -> Doc {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let lang = Lang::from_path(path);
-        let lines = all_lines(&buffer);
+        let lines = buffer.len_lines();
         let tree = Parsed::new(lang, buffer.rope());
-        let states = if tree.is_some() {
-            Vec::new()
-        } else {
-            syntax::line_states(lang, lines.iter().map(|l| expand_tabs(l)).collect::<Vec<_>>().iter().map(String::as_str))
-        };
-        let (indent_label, indent_unit) = detect_indent(&lines);
+        // Plain text has nothing to carry from line to line.
+        let lexed = tree.is_none() && lang != Lang::Plain;
+        let first: Vec<String> = (0..lines.min(2000)).map_while(|i| buffer.line(i)).collect();
+        let (indent_label, indent_unit) = detect_indent(&first);
         let mut doc = Doc {
             name,
             buffer,
             lang,
             tree,
             runs: HashMap::new(),
-            states,
+            states: if lexed { vec![syntax::State::Normal; lines] } else { Vec::new() },
+            stale: 0,
+            settled: lines,
             symbols: Vec::new(),
             folds: Folds::new(),
             folded: BTreeSet::new(),
             hidden: Vec::new(),
-            structure_due: Some(Instant::now()),
-            structure_rx: None,
-            marks: Vec::new(),
+            new_structure: Later::at(Some(Instant::now())),
+            pair: None,
+            pair_for: None,
+            marks: vec![None; lines],
+            new_marks: Later::at(None),
             head: None,
-            marks_due: None,
+            new_head: Later::at(Some(Instant::now())),
             breakpoints: BTreeSet::new(),
             sel: Selection::caret(0),
             preferred: None,
@@ -147,7 +215,7 @@ impl Doc {
             picker: None,
             conflict: None,
         };
-        doc.set_head(git::head_lines(path));
+        doc.lex(LEX_OPEN);
         doc
     }
 
@@ -181,26 +249,72 @@ impl Doc {
 
     /// Take the file's committed lines and redo the change bars.
     pub fn set_head(&mut self, head: Option<Vec<String>>) {
-        if self.head != head || self.marks.is_empty() {
-            self.head = head;
-            self.update_marks();
+        self.new_head = Later::at(None);
+        if self.head.as_deref() != head.as_ref() {
+            self.head = head.map(Arc::new);
+            self.new_marks = Later::at(Some(Instant::now()));
         }
     }
 
-    fn update_marks(&mut self) {
-        self.marks_due = None;
-        let lines = self.buffer.len_lines();
-        self.marks = match &self.head {
-            Some(head) if lines <= MARKS_MAX_LINES => git::line_marks(head, &all_lines(&self.buffer)),
-            _ => vec![None; lines],
-        };
+    /// Carry on with whatever is worked out in the background or a bit per frame: the syntax tree,
+    /// lexer states, folds and outline, and change bars.
+    fn tick(&mut self, ctx: &egui::Context) {
+        let revision = self.buffer.revision();
+        if let Some(path) = self.buffer.path().map(Path::to_path_buf)
+            && let Some(head) = self.new_head.tick(ctx, 0, || move || git::head_lines(&path))
+        {
+            self.set_head(head);
+        }
+        let marks = self.new_marks.tick(ctx, revision, || {
+            let (head, rope) = (self.head.clone(), self.buffer.rope().clone());
+            move || match head {
+                Some(head) if rope.len_lines() <= MARKS_MAX_LINES => git::line_marks(&head, &all_lines(&rope)),
+                _ => vec![None; rope.len_lines()],
+            }
+        });
+        if let Some(marks) = marks {
+            self.marks = marks;
+        }
+        if let Some(tree) = &mut self.tree {
+            if tree.poll(self.buffer.rope()) {
+                self.runs.clear();
+                self.pair_for = None;
+            }
+            if !tree.is_current() {
+                ctx.request_repaint_after(Duration::from_millis(8));
+                return;
+            }
+        }
+        if self.stale < self.states.len() {
+            self.lex(LEX_FRAME);
+            self.pair_for = None;
+            ctx.request_repaint();
+        }
+        let structure = self.new_structure.tick(ctx, revision, || {
+            let (tree, text, lang) = (self.tree.as_ref().map(Parsed::snapshot), self.buffer.rope().clone(), self.lang);
+            move || structure(tree, &text, lang)
+        });
+        if let Some(structure) = structure {
+            self.set_structure(structure);
+        }
     }
 
     /// Line and column (from 1) of the caret, counting a tab as four columns.
     pub fn caret_line_col(&self) -> (usize, usize) {
         let (line, col) = cursor::line_col(&self.buffer, self.sel.head);
+        if self.is_long(line) {
+            return (line + 1, col + 1);
+        }
         let text = self.buffer.line(line).unwrap_or_default();
         (line + 1, display_col(&text, col) + 1)
+    }
+
+    /// Whether a line is drawn a piece at a time.
+    fn is_long(&self, line: usize) -> bool {
+        self.buffer.rope().get_line(line).is_some_and(|l| {
+            let chars = l.len_chars();
+            chars > LONG_LINE_WIDE || (chars > LONG_LINE && chars == l.len_bytes())
+        })
     }
 
     /// Bring per-line caches (syntax states, change bars, breakpoints) in step with the buffer.
@@ -226,67 +340,60 @@ impl Doc {
             self.marks.splice(c.first.min(end)..end, std::iter::repeat_n(None, c.added));
         }
         self.marks.resize(self.buffer.len_lines(), None);
-        self.marks_due = Some(Instant::now() + MARKS_DELAY);
-        self.structure_due = Some(Instant::now() + STRUCTURE_DELAY);
+        self.new_marks.due = Some(Instant::now() + MARKS_DELAY);
+        self.new_structure.due = Some(Instant::now() + STRUCTURE_DELAY);
         self.update_hidden();
-        if self.tree.is_none() {
-            self.lex(changes);
+        if !self.states.is_empty() {
+            for c in &changes {
+                self.states_changed(c);
+            }
+            self.lex(LEX_EDIT);
         }
     }
 
-    /// Bring the lexer states in step with `changes`.
-    fn lex(&mut self, changes: Vec<codecraft_text::LineChange>) {
-        let mut dirty = usize::MAX;
-        let mut touched_end = 0;
-        for c in changes {
-            let end = (c.first + c.removed).min(self.states.len());
-            let first = c.first.min(end);
-            self.states.splice(first..end, std::iter::repeat_n(syntax::State::Normal, c.added));
-            dirty = dirty.min(first);
-            touched_end = touched_end.max(c.first + c.added);
+    /// Make room for changed lines in the lexer states and note that they are out of date.
+    fn states_changed(&mut self, c: &codecraft_text::LineChange) {
+        // An unfinished pass has to get past where it was before it may stop.
+        self.settled = if self.stale < self.states.len() {
+            self.settled.max(self.stale + 1)
+        } else {
+            0
+        };
+        let end = (c.first + c.removed).min(self.states.len());
+        let first = c.first.min(end);
+        self.states.splice(first..end, std::iter::repeat_n(syntax::State::Normal, c.added));
+        self.settled = self.settled.max(c.first + c.removed) - c.removed + c.added;
+        self.stale = self.stale.min(first);
+    }
+
+    /// Bring the lexer states up to date, for at most `limit`: from the first stale line until the
+    /// state flowing out matches what is there.
+    fn lex(&mut self, limit: Duration) {
+        let lines = self.states.len();
+        if self.stale >= lines {
+            return;
         }
-        let lines = self.buffer.len_lines();
-        self.states.resize(lines, syntax::State::Normal);
-        // Re-lex from the first changed line until the state flowing out matches what was there.
-        let mut state = match dirty.checked_sub(1) {
-            Some(prev) => syntax::line(self.lang, &expand_tabs(&self.buffer.line(prev).unwrap_or_default()), self.states[prev]).1,
+        let end = Instant::now() + limit;
+        let after = |i: usize, state| match self.buffer.rope().get_line(i) {
+            Some(l) if l.len_bytes() <= LEX_MAX_LINE => syntax::line(self.lang, &self.buffer.line(i).unwrap_or_default(), state).1,
+            _ => state,
+        };
+        let mut state = match self.stale.checked_sub(1) {
+            Some(prev) => after(prev, self.states[prev]),
             None => syntax::State::Normal,
         };
-        for i in dirty..lines {
-            if i >= touched_end && self.states[i] == state {
+        for i in self.stale..lines {
+            if i >= self.settled && self.states[i] == state {
                 break;
             }
             self.states[i] = state;
-            state = syntax::line(self.lang, &expand_tabs(&self.buffer.line(i).unwrap_or_default()), state).1;
-        }
-    }
-
-    /// Compute folds and the outline in the background when due, and take finished ones.
-    fn tick_structure(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.structure_rx {
-            match rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return,
-                // Results for older text are dropped; a newer pass is already due.
-                Ok((revision, structure)) if revision == self.buffer.revision() => self.set_structure(structure),
-                _ => {}
+            if i % 32 == 31 && Instant::now() >= end {
+                self.stale = i + 1;
+                return;
             }
-            self.structure_rx = None;
+            state = after(i, state);
         }
-        let Some(due) = self.structure_due else { return };
-        let wait = due.saturating_duration_since(Instant::now());
-        if !wait.is_zero() {
-            ctx.request_repaint_after(wait);
-            return;
-        }
-        self.structure_due = None;
-        let (tx, rx) = mpsc::channel();
-        let (tree, text, lang) = (self.tree.as_ref().map(Parsed::snapshot), self.buffer.rope().clone(), self.lang);
-        let (revision, ctx) = (self.buffer.revision(), ctx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send((revision, structure(tree, &text, lang)));
-            ctx.request_repaint();
-        });
-        self.structure_rx = Some(rx);
+        self.stale = lines;
     }
 
     fn set_structure(&mut self, structure: Structure) {
@@ -406,22 +513,24 @@ impl Doc {
         let (Some(tree), Some(first), Some(last)) = (&self.tree, lines.first(), lines.last()) else {
             return;
         };
-        if lines.iter().all(|l| self.runs.contains_key(l)) {
+        if lines.iter().all(|l| self.runs.contains_key(l) || self.is_long(*l)) {
             return;
         }
-        self.runs.clear();
         let rope = self.buffer.rope();
         let bytes = |line: usize| {
             let start = rope.line_to_byte(line);
             start..start + self.buffer.line(line).unwrap_or_default().len()
         };
-        // One pass over the screen; line by line only when a fold puts far more than that in between.
-        if last - first > 4 * lines.len() + 100 {
-            self.runs = lines.iter().map(|&l| (l, tree.runs(rope, bytes(l)))).collect();
+        // One pass over the screen; line by line only when a fold or a long line puts far more than
+        // that in between.
+        let (from, end) = (rope.line_to_byte(*first), rope.line_to_byte(last + 1));
+        if last - first > 4 * lines.len() + 100 || end - from > 100_000 {
+            let lines = lines.iter().filter(|l| !self.is_long(**l));
+            self.runs = lines.map(|&l| (l, tree.runs(rope, bytes(l)))).collect();
             return;
         }
-        let from = rope.line_to_byte(*first);
-        let all = tree.runs(rope, from..bytes(*last).end);
+        self.runs.clear();
+        let all = tree.runs(rope, from..end);
         for &line in lines {
             let b = bytes(line);
             let (start, end) = (b.start - from, b.end - from);
@@ -451,10 +560,126 @@ impl Doc {
         runs
     }
 
-    /// The syntax-coloured layout of a line and its colour values.
-    fn layout(&self, line: usize, text: &str, p: &Palette, font: &egui::FontId) -> (LayoutJob, Vec<colors::Swatch>) {
-        let shown = expand_tabs(text);
-        highlight(p, self.lang, &shown, self.line_runs(line, text, &shown), font)
+    /// Lay out a line; `visible` is the part on screen, measured from the start of the text.
+    fn view(&self, painter: &egui::Painter, line: usize, visible: &Range<f32>, p: &Palette, font: &egui::FontId) -> LineView {
+        let advance = painter.fonts_mut(|f| f.glyph_width(font, '0'));
+        let len = self.buffer.line_len(line);
+        if !self.is_long(line) {
+            let text = self.buffer.line(line).unwrap_or_default();
+            let shown = expand_tabs(&text);
+            let (job, swatches) = highlight(p, self.lang, &shown, self.line_runs(line, &text, &shown), font);
+            let galley = painter.layout_job(job);
+            return LineView {
+                width: galley.size().x,
+                galley,
+                left: 0.0,
+                swatches,
+                text: Some(text),
+                advance,
+                len,
+            };
+        }
+        let first = ((visible.start / advance).max(0.0) as usize).min(len);
+        let last = ((visible.end / advance).max(0.0) as usize + 1).clamp(first, len);
+        let start = self.buffer.line_to_char(line) + first;
+        let rope = self.buffer.rope();
+        let text = self.buffer.slice(start..start + last - first);
+        let byte = rope.char_to_byte(start);
+        let runs = match &self.tree {
+            Some(tree) => tree.runs(rope, byte..byte + text.len()),
+            // Lexing would have to start over from the beginning of the line each time.
+            None => std::iter::once((0..text.len(), Kind::Text)).collect(),
+        };
+        LineView {
+            galley: painter.layout_job(grid(painter, p, &text, runs, font, advance)),
+            left: first as f32 * advance,
+            width: len as f32 * advance,
+            swatches: Vec::new(),
+            text: None,
+            advance,
+            len,
+        }
+    }
+
+    /// Find the bracket at the caret and its partner again when the caret or the text changed.
+    fn update_pair(&mut self) {
+        let now = (self.buffer.revision(), self.sel);
+        if self.pair_for != Some(now) {
+            self.pair_for = Some(now);
+            self.pair = if self.sel.is_empty() { self.bracket_pair() } else { None };
+        }
+    }
+
+    /// The bracket the caret touches and its partner. A pair the caret is outside of goes first.
+    fn bracket_pair(&self) -> Option<[usize; 2]> {
+        let head = self.sel.head;
+        let rope = self.buffer.rope();
+        let at = |at: usize| Some((at, bracket(self.buffer.char(at)?)?));
+        let (before, after) = (head.checked_sub(1).and_then(at), at(head));
+        let opens = |b: &(usize, (char, char, bool))| b.1.2;
+        let outside = [before.filter(|b| !opens(b)), after.filter(opens)];
+        let inside = [before.filter(opens), after.filter(|b| !opens(b))];
+        outside.into_iter().chain(inside).flatten().find_map(|(at, (open, close, forward))| {
+            let by_tree = self.tree.as_ref().and_then(|t| t.bracket(rope.char_to_byte(at)));
+            // The tree can be behind the text for a moment.
+            let by_tree = by_tree
+                .and_then(|b| rope.try_byte_to_char(b).ok())
+                .filter(|b| rope.get_char(*b) == Some(if forward { close } else { open }));
+            Some([at, by_tree.or_else(|| self.scan_pair(at, open, close, forward))?])
+        })
+    }
+
+    /// Look for the partner of the bracket at `at` line by line, counting only brackets in the same
+    /// kind of text (code, not strings or comments).
+    fn scan_pair(&self, at: usize, open: char, close: char, forward: bool) -> Option<usize> {
+        let home = self.buffer.char_to_line(at);
+        let reach = if self.tree.is_some() { PAIR_LINES_TREE } else { PAIR_LINES };
+        let mut kind = None;
+        let mut depth = 0usize;
+        for step in 0..reach {
+            let line = if forward { home + step } else { home.checked_sub(step)? };
+            if self.is_long(line) {
+                return None;
+            }
+            // A single space for a tab, so the runs need no shifting.
+            let text = self.buffer.line(line)?.replace('\t', " ");
+            if !text.contains([open, close]) {
+                continue;
+            }
+            let runs = self.line_runs(line, &text, &text);
+            let kind_at = |byte: usize| runs.get(runs.partition_point(|(r, _)| r.end <= byte)).map(|r| r.1);
+            let start = self.buffer.line_to_char(line);
+            let chars = text.char_indices().enumerate().filter(|(_, (_, c))| *c == open || *c == close);
+            let mut brackets: Vec<_> = chars.map(|(i, (byte, c))| (start + i, kind_at(byte), c)).collect();
+            if step == 0 {
+                kind = brackets.iter().find(|b| b.0 == at)?.1;
+                if matches!(kind, None | Some(Kind::String | Kind::Comment)) {
+                    return None;
+                }
+                brackets.retain(|b| if forward { b.0 >= at } else { b.0 <= at });
+            }
+            if !forward {
+                brackets.reverse();
+            }
+            for (i, _, c) in brackets.into_iter().filter(|b| b.1 == kind) {
+                if (c == open) == forward {
+                    depth += 1;
+                } else if depth == 1 {
+                    return Some(i);
+                } else {
+                    depth -= 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// Move the caret from the bracket it touches to the partner, ending up outside the pair.
+    fn jump_to_pair(&mut self) {
+        if let Some([at, other]) = self.bracket_pair() {
+            self.move_to(if other > at { other + 1 } else { other }, false);
+            self.jump = true;
+        }
     }
 
     /// Put the caret at a line and column, in view and with the keyboard.
@@ -519,6 +744,45 @@ impl Doc {
     }
 }
 
+/// A line laid out for drawing. Very long lines only lay out the part on screen, on a grid with one
+/// cell per character (also for tabs) and without colour boxes.
+struct LineView {
+    galley: Arc<egui::Galley>,
+    /// Where the galley starts, from the start of the text.
+    left: f32,
+    /// The whole line.
+    width: f32,
+    swatches: Vec<colors::Swatch>,
+    /// The line's text; `None` for a long line.
+    text: Option<String>,
+    advance: f32,
+    len: usize,
+}
+
+impl LineView {
+    /// Where the character at column `col` starts.
+    fn x(&self, col: usize) -> f32 {
+        match &self.text {
+            Some(text) => self.galley.pos_from_cursor(CCursor::new(display_col(text, col))).min.x,
+            None => col as f32 * self.advance,
+        }
+    }
+
+    /// The column nearest to `x`.
+    fn col(&self, x: f32) -> usize {
+        match &self.text {
+            Some(text) => char_col(text, self.galley.cursor_from_pos(vec2(x, LINE_H / 2.0)).index.into()),
+            None => ((x / self.advance).round().max(0.0) as usize).min(self.len),
+        }
+    }
+}
+
+/// The pair a bracket belongs to, and whether it is the opening one.
+fn bracket(c: char) -> Option<(char, char, bool)> {
+    let (open, close) = [('(', ')'), ('[', ']'), ('{', '}')].into_iter().find(|p| c == p.0 || c == p.1)?;
+    Some((open, close, c == open))
+}
+
 /// Where a line ends up after a change, or `None` when it was removed.
 fn moved(line: usize, c: &codecraft_text::LineChange) -> Option<usize> {
     if line < c.first + c.added.min(c.removed) {
@@ -552,14 +816,6 @@ pub struct Outcome {
 /// open and the keyboard belongs to it. `matches` are the search results to highlight, in order.
 pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matches: &[Range<usize>], blocked: bool) -> Outcome {
     let mut out = Outcome::default();
-    if let Some(due) = doc.marks_due {
-        if Instant::now() >= due {
-            doc.update_marks();
-        } else {
-            ui.ctx().request_repaint_after(due - Instant::now());
-        }
-    }
-
     let id = egui::Id::unique("code-editor");
     let window_focused = ui.input(|i| i.focused);
     match ui.memory(egui::Memory::focused) {
@@ -597,7 +853,7 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
     let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
     let area = ui.available_rect_before_wrap();
     let hovering = ui.rect_contains_pointer(area);
-    doc.tick_structure(ui.ctx());
+    doc.tick(ui.ctx());
     doc.unfold_caret();
     let lines = doc.buffer.len_lines();
     // `show_rows` adds this to every row's height, which would put lines further and further off.
@@ -616,11 +872,13 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         let clip_rect = ui.clip_rect();
         let top = ui.cursor().top();
         let line0_y = top - range.start as f32 * LINE_H;
-        let width = ui.available_width().max(clip_rect.width());
+        // Up to the right edge of what is on screen, however far the text is scrolled sideways.
+        let width = clip_rect.right() - ui.cursor().left();
         let rows = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(width, range.len() as f32 * LINE_H));
         let resp = ui.interact(rows, id, Sense::click_and_drag());
         let gutter_x = clip_rect.left();
         let text_left = rows.left() + TEXT_X;
+        let visible = clip_rect.left() - text_left..clip_rect.right() - text_left;
 
         // Mouse: pointer position to a buffer position, and the colour box under it (as a picker for
         // that colour) if there is one.
@@ -628,25 +886,23 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         let hit = |doc: &Doc, pos: egui::Pos2| -> (usize, usize, Option<Picker>, bool) {
             let row = (((pos.y - line0_y) / LINE_H).floor().max(0.0) as usize).min(doc.rows().saturating_sub(1));
             let line = doc.line_at(row);
-            let text = doc.buffer.line(line).unwrap_or_default();
-            let (job, swatches) = doc.layout(line, &text, p, &mono);
-            let galley = ui.painter().layout_job(job);
-            let display: usize = galley.cursor_from_pos(vec2(pos.x - text_left, LINE_H / 2.0)).index.into();
+            let view = doc.view(ui.painter(), line, &visible, p, &mono);
+            let (galley, text) = (&view.galley, view.text.as_deref().unwrap_or_default());
             let line_start = doc.buffer.line_to_char(line);
             let galley_top = line0_y + row as f32 * LINE_H + LINE_H / 2.0 - galley.size().y / 2.0;
-            let picker = swatches.into_iter().find_map(|sw| {
-                let r = swatch_rect(&galley, sw.range.start).translate(vec2(text_left, galley_top));
-                let start = line_start + char_col(&text, sw.range.start);
+            let picker = view.swatches.iter().find_map(|sw| {
+                let r = swatch_rect(galley, sw.range.start).translate(vec2(text_left, galley_top));
+                let start = line_start + char_col(text, sw.range.start);
                 r.expand(2.0).contains(pos).then(|| Picker {
                     start,
                     text: doc.buffer.slice(start..start + sw.range.len()),
-                    format: sw.format,
+                    format: sw.format.clone(),
                     hsva: egui::ecolor::Hsva::from_srgba_unmultiplied(sw.rgba),
                     anchor: pos2(r.left() - 6.0, r.bottom() + 6.0),
                 })
             });
-            let dots = doc.folded.contains(&line) && fold_dots(text_left + galley.size().x, pos.y).contains(pos);
-            (line, cursor::pos(&doc.buffer, line, char_col(&text, display)), picker, dots)
+            let dots = doc.folded.contains(&line) && fold_dots(text_left + view.width, pos.y).contains(pos);
+            (line, cursor::pos(&doc.buffer, line, view.col(pos.x - text_left)), picker, dots)
         };
         if let Some(pos) = resp.interact_pointer_pos() {
             let in_gutter = pos.x < gutter_x + GUTTER_W;
@@ -716,12 +972,12 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         // Read the selection after this frame's clicks so it never lags a frame behind.
         let caret_line = doc.buffer.char_to_line(doc.sel.head);
         let sel_range = doc.sel.range();
+        doc.update_pair();
         for (row, index) in range.clone().zip(shown_lines) {
             let row = Rect::from_min_size(pos2(rows.left(), line0_y + row as f32 * LINE_H), vec2(width, LINE_H));
             let y = row.center().y;
-            let text = doc.buffer.line(index).unwrap_or_default();
-            let (job, swatches) = doc.layout(index, &text, p, &mono);
-            let galley = painter.layout_job(job);
+            let view = doc.view(&painter, index, &visible, p, &mono);
+            let galley = &view.galley;
             let current = index == caret_line;
             if current {
                 painter.rect_filled(Rect::from_x_y_ranges(clip_rect.x_range(), row.y_range()), 0.0, p.caret_line);
@@ -736,17 +992,13 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
             let len = doc.buffer.line_len(index);
             // Where the part of a character range on this line is drawn.
             let span = |range: &Range<usize>| {
-                let x = |at: usize| {
-                    galley
-                        .pos_from_cursor(CCursor::new(display_col(&text, at.saturating_sub(start).min(len))))
-                        .min
-                        .x
-                };
+                let x = |at: usize| view.x(at.saturating_sub(start).min(len));
                 let past_end = if range.end > start + len { 7.0 } else { 0.0 };
                 Rect::from_x_y_ranges(text_left + x(range.start)..=text_left + x(range.end) + past_end, row.y_range())
             };
             let on_line = matches.partition_point(|m| m.end <= start);
             let on_line = matches[on_line..].iter().take_while(|m| m.start < next);
+            let on_line = on_line.filter(|m| span(m).intersects(clip_rect));
             for m in on_line.clone() {
                 painter.rect_filled(span(m).shrink2(vec2(0.0, 1.0)), 2.0, p.select_soft);
             }
@@ -757,20 +1009,25 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                 let color = if *m == sel_range { p.indicator } else { p.indicator.gamma_multiply(0.45) };
                 painter.rect_stroke(span(m).shrink2(vec2(0.0, 1.0)), 2.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
             }
-            painter.galley(pos2(text_left, y - galley.size().y / 2.0), galley.clone(), p.text);
+            for at in doc.pair.into_iter().flatten().filter(|at| (start..next).contains(at)) {
+                let cell = span(&(at..at + 1)).shrink2(vec2(0.0, 2.0));
+                painter.rect_filled(cell, 2.0, p.select_soft);
+                painter.rect_stroke(cell, 2.0, Stroke::new(1.0, p.muted), egui::StrokeKind::Outside);
+            }
+            painter.galley(pos2(text_left + view.left, y - galley.size().y / 2.0), galley.clone(), p.text);
             let folded = doc.folded.contains(&index);
             if folded {
-                let dots = fold_dots(text_left + galley.size().x, y);
+                let dots = fold_dots(text_left + view.width, y);
                 painter.rect_filled(dots, 3.0, p.hover);
                 painter.text(dots.center(), egui::Align2::CENTER_CENTER, "…", mono.clone(), p.muted);
             }
-            for sw in &swatches {
-                let rect = swatch_rect(&galley, sw.range.start).translate(vec2(text_left, y - galley.size().y / 2.0));
+            for sw in &view.swatches {
+                let rect = swatch_rect(galley, sw.range.start).translate(vec2(text_left, y - galley.size().y / 2.0));
                 paint_swatch(&painter, rect, sw.rgba, p);
             }
             if current && caret_on {
                 let col = cursor::line_col(&doc.buffer, doc.sel.head).1;
-                let x = text_left + galley.pos_from_cursor(CCursor::new(display_col(&text, col))).min.x;
+                let x = text_left + view.x(col);
                 painter.rect_filled(Rect::from_min_size(pos2(x - 1.0, y - 9.0), vec2(2.0, 18.0)), 0.0, p.caret);
                 ui.ctx().output_mut(|o| {
                     o.ime = Some(egui::output::IMEOutput {
@@ -822,7 +1079,7 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                 None => {}
             }
             // Room for the widest line so horizontal scrolling reaches it.
-            ui.allocate_space(vec2(TEXT_X + galley.size().x + 40.0, LINE_H));
+            ui.allocate_space(vec2(TEXT_X + view.width + 40.0, LINE_H));
         }
     });
     doc.scroll = output.state.clamped_offset();
@@ -906,9 +1163,7 @@ fn reveal_offset(ui: &Ui, doc: &Doc, p: &Palette, mono: &egui::FontId) -> Vec2 {
     } else if y + LINE_H > off.y + doc.view.y {
         off.y = y + LINE_H - doc.view.y;
     }
-    let text = doc.buffer.line(line).unwrap_or_default();
-    let galley = ui.painter().layout_job(doc.layout(line, &text, p, mono).0);
-    let x = TEXT_X + galley.pos_from_cursor(CCursor::new(display_col(&text, col))).min.x;
+    let x = TEXT_X + doc.view(ui.painter(), line, &(0.0..0.0), p, mono).x(col);
     if x < off.x + TEXT_X {
         off.x = (x - TEXT_X - 40.0).max(0.0);
     } else if x > off.x + doc.view.x - 12.0 {
@@ -1019,6 +1274,7 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
         Key::Delete => err = doc.edit(|b, s, _| ops::delete(b, s, word)),
         Key::Tab if shift => err = doc.edit(ops::outdent),
         Key::Tab => err = doc.edit(ops::indent),
+        Key::M if m.command && shift => doc.jump_to_pair(),
         Key::Z if m.command => doc.undo(shift),
         Key::D if m.command => err = doc.edit(|b, s, _| ops::duplicate(b, s)),
         Key::Y if m.command => err = doc.edit(|b, s, _| ops::delete_lines(b, s)),
@@ -1032,10 +1288,68 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
     }
 }
 
+fn color(p: &Palette, kind: Kind) -> Color32 {
+    let s = p.syntax;
+    match kind {
+        Kind::Text => p.text,
+        Kind::Keyword => s.keyword,
+        Kind::String => s.string,
+        Kind::Type => s.type_name,
+        Kind::Number => s.number,
+        Kind::Comment => s.comment,
+        Kind::Function => s.function,
+        Kind::Constant => s.constant,
+        Kind::Punct => p.muted,
+    }
+}
+
+/// Layout for a piece of a long line where every character takes exactly `advance`: wider ones (from
+/// a fallback font) are scaled down to fit.
+fn grid(painter: &egui::Painter, p: &Palette, text: &str, runs: Runs, font: &egui::FontId, advance: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let mut leading = 0.0;
+    for (range, kind) in runs {
+        let mut plain = String::new();
+        let mut add = |text: &str, size: f32, leading: f32| {
+            let font = egui::FontId::new(size, font.family.clone());
+            job.append(text, leading, egui::TextFormat::simple(font, color(p, kind)));
+        };
+        for c in text.get(range).unwrap_or_default().chars() {
+            let c = match c {
+                c if c.is_control() => ' ',
+                c if c.is_ascii() || painter.fonts_mut(|f| f.has_glyph(font, c)) => c,
+                // egui measures characters no font has as 0 but still draws something.
+                _ => '?',
+            };
+            let width = if c.is_ascii() {
+                advance
+            } else {
+                painter.fonts_mut(|f| f.glyph_width(font, c))
+            };
+            if (width - advance).abs() < 0.01 {
+                plain.push(c);
+                continue;
+            }
+            if !plain.is_empty() {
+                add(&std::mem::take(&mut plain), font.size, std::mem::take(&mut leading));
+            }
+            let scale = (advance / width.max(0.01)).min(1.0);
+            add(&c.to_string(), font.size * scale, leading);
+            leading = advance - width * scale;
+        }
+        if !plain.is_empty() {
+            add(&plain, font.size, std::mem::take(&mut leading));
+        }
+    }
+    if job.sections.is_empty() {
+        job.append("", 0.0, egui::TextFormat::simple(font.clone(), p.text));
+    }
+    job
+}
+
 /// Syntax-coloured layout for one (tab-expanded) line, with room left before each colour value for
 /// its colour box, and those colours (columns are display columns).
 fn highlight(p: &Palette, lang: Lang, text: &str, runs: Runs, font: &egui::FontId) -> (LayoutJob, Vec<colors::Swatch>) {
-    let s = p.syntax;
     let mut job = LayoutJob::default();
     let swatches = colors::in_runs(lang, text, &runs);
     // Split runs where a colour starts, so that piece can carry the leading space.
@@ -1051,18 +1365,7 @@ fn highlight(p: &Palette, lang: Lang, text: &str, runs: Runs, font: &egui::FontI
         pieces.push((from..range.end, kind, leading));
     }
     for (range, kind, leading) in pieces {
-        let color = match kind {
-            Kind::Text => p.text,
-            Kind::Keyword => s.keyword,
-            Kind::String => s.string,
-            Kind::Type => s.type_name,
-            Kind::Number => s.number,
-            Kind::Comment => s.comment,
-            Kind::Function => s.function,
-            Kind::Constant => s.constant,
-            Kind::Punct => p.muted,
-        };
-        let mut format = egui::TextFormat::simple(font.clone(), color);
+        let mut format = egui::TextFormat::simple(font.clone(), color(p, kind));
         format.italics = kind == Kind::Comment;
         if let Some(piece) = text.get(range) {
             job.append(piece, leading, format);
@@ -1104,8 +1407,14 @@ fn paint_swatch(painter: &egui::Painter, rect: Rect, rgba: [u8; 4], p: &Palette)
     painter.rect_stroke(rect, 2.0, Stroke::new(1.0, p.muted.gamma_multiply(0.6)), egui::StrokeKind::Outside);
 }
 
-fn all_lines(buffer: &Buffer) -> Vec<String> {
-    (0..buffer.len_lines()).map(|i| buffer.line(i).unwrap_or_default()).collect()
+/// Every line without its line ending.
+fn all_lines(rope: &codecraft_text::Rope) -> Vec<String> {
+    let line = |l: codecraft_text::RopeSlice| {
+        let mut text = l.to_string();
+        text.truncate(text.strip_suffix('\n').map_or(text.len(), |t| t.strip_suffix('\r').unwrap_or(t).len()));
+        text
+    };
+    rope.lines().map(line).collect()
 }
 
 pub fn expand_tabs(line: &str) -> String {
@@ -1249,6 +1558,167 @@ mod tests {
         d.edit(|b, s, _| ops::delete(b, s, false));
         assert_eq!(d.buffer.text(), "new\nlines\nx = 1\ny = 2\n");
         assert!(d.hidden.is_empty());
+    }
+
+    #[test]
+    fn brackets_at_the_caret_find_their_partner() {
+        // `|` is the caret; positions are in the text without it.
+        let check = |name: &str, text: &str, want: Option<[usize; 2]>| {
+            let mut d = doc(name, &text.replace('|', ""));
+            d.sel = Selection::caret(text.chars().position(|c| c == '|').unwrap());
+            d.update_pair();
+            assert_eq!(d.pair, want, "{name} {text:?}");
+        };
+        check("/none/a.rs", "f|(a(1), \")\", ')')", Some([1, 16]));
+        check("/none/a.rs", "é {\n\t// }\n\tx\n}|", Some([13, 2]));
+        check("/none/a.rs", "\"|(a)\"", None);
+        check("/none/a.rs", "f|(a", None);
+        // Outside of one pair and inside another.
+        check("/none/a.rs", "(|(a))", Some([1, 3]));
+        check("/none/a.txt", "(see [1]|)", Some([7, 5]));
+        check("/none/a.ts", "é(`${a}|)`)", Some([6, 4]));
+        // Broken code.
+        check("/none/a.ts", "if |(a { } ) ] (", Some([3, 10]));
+
+        let mut d = doc("/none/a.rs", "f(a) + 1");
+        d.sel = Selection::caret(1);
+        d.jump_to_pair();
+        assert_eq!(d.sel, Selection::caret(4));
+        d.jump_to_pair();
+        assert_eq!(d.sel, Selection::caret(1));
+    }
+
+    #[test]
+    fn lexer_states_come_out_right_however_the_work_is_split() {
+        let finish = |d: &mut Doc| {
+            while d.stale < d.states.len() {
+                d.lex(Duration::ZERO);
+            }
+        };
+        let mut d = doc("/none/a.rs", &"a\n/* b\nc */ d\n\"e\nf\" /*\n*/\n".repeat(60));
+        let mut random = 7usize;
+        for round in 0..300 {
+            random = (random * 1_103_515_245 + 12_345) % (1 << 31);
+            let at = random % (d.buffer.len_chars() - 40);
+            let new = ["/*", "*/", "\n", "\"", "x\ny /*\n"][round % 5];
+            d.buffer.replace(at..at + (round % 4) * 3, new, EditKind::Other, d.sel, d.sel).unwrap();
+            for c in d.buffer.take_changes() {
+                d.states_changed(&c);
+            }
+            // Often leaves the pass unfinished.
+            d.lex(Duration::ZERO);
+            if round % 7 == 0 {
+                finish(&mut d);
+                let mut fresh = doc("/none/a.rs", &d.buffer.text());
+                finish(&mut fresh);
+                assert_eq!(d.states, fresh.states, "round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_lines_sit_on_a_grid() {
+        let d = doc("/none/a.js", &format!("f('{}');\té漢 end\nshort", "x".repeat(LONG_LINE_WIDE)));
+        assert!(d.is_long(0) && !d.is_long(1));
+        let ctx = egui::Context::default();
+        let font = egui::FontId::monospace(13.5);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = &codecraft_theme::DARK;
+            let end = d.view(ui.painter(), 0, &(0.0..0.0), p, &font).width;
+            let view = d.view(ui.painter(), 0, &(end - 400.0..end + 400.0), p, &font);
+            assert!(view.galley.text().ends_with("x'); é? end"));
+            let drawn = view.left + view.galley.size().x;
+            assert!((drawn - end).abs() < 1.0, "{drawn} {end}");
+            assert_eq!(view.col(view.x(20_010) + 1.0), 20_010);
+            assert_eq!(view.col(f32::MAX), d.buffer.line_len(0));
+        });
+        // egui checks in debug builds that textures were dealt with.
+        out.textures_delta.clear();
+    }
+
+    /// How long opening, typing and scrolling take on large files:
+    /// `cargo test --release -p codecraft -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn timing_on_large_files() {
+        let ts = "export function load(id: string) {
+  if (id) {
+    return db.get(`a ${id}`, { x: 1, y: [1, 2] });
+  }
+}
+";
+        let rs = "pub fn load(id: &str) -> Row {
+    if id.is_empty() {
+        return db.get(\"a\", Row { x: 1 });
+    }
+}
+";
+        let files = [
+            ("50k lines of TypeScript", "/none/a.ts", ts.repeat(10_000)),
+            ("50k lines of Rust", "/none/a.rs", rs.repeat(10_000)),
+            (
+                "a 400k-line log",
+                "/none/a.txt",
+                "2026-12-06 12:00:00 INFO request served in 12 ms
+"
+                .repeat(400_000),
+            ),
+            (
+                "a 1 MB line of JSON",
+                "/none/a.json",
+                format!("[{}0]", "{\"id\":1,\"name\":\"x\"},".repeat(45_000)),
+            ),
+            ("a 1 MB line of JavaScript", "/none/a.js", "function a(b){return b+1}".repeat(40_000)),
+        ];
+        for (name, path, text) in files {
+            println!("{name}");
+            let buffer = Buffer::from_text(&text);
+            let start = Instant::now();
+            let mut doc = Doc::new(Path::new(path), buffer);
+            println!("  open            {:>8.1?}", start.elapsed());
+            let ctx = egui::Context::default();
+            let mut clip = LineClip::default();
+            let mut frame = |doc: &mut Doc, events: Vec<Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0))),
+                    events,
+                    ..Default::default()
+                };
+                let start = Instant::now();
+                let mut out = ctx.run_ui(input, |ui| {
+                    show(ui, doc, &codecraft_theme::DARK, &mut clip, &[], false);
+                });
+                let took = start.elapsed();
+                out.textures_delta.clear();
+                took
+            };
+            println!("  first frame     {:>8.1?}", frame(&mut doc, vec![]));
+            let settle = |doc: &mut Doc, frame: &mut dyn FnMut(&mut Doc, Vec<Event>) -> Duration| {
+                let end = Instant::now() + Duration::from_millis(1500);
+                let mut worst = Duration::ZERO;
+                while Instant::now() < end {
+                    worst = worst.max(frame(doc, vec![]));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                worst
+            };
+            println!("  worst settling  {:>8.1?}", settle(&mut doc, &mut frame));
+            println!("  idle frame      {:>8.1?}", frame(&mut doc, vec![]));
+            doc.go_to(doc.buffer.len_lines() / 2, 0);
+            println!("  jump to middle  {:>8.1?}", frame(&mut doc, vec![]).max(frame(&mut doc, vec![])));
+            let keys: Vec<Duration> = (0..20).map(|_| frame(&mut doc, vec![Event::Text("x".into())])).collect();
+            println!("  worst keypress  {:>8.1?}", keys.iter().max().unwrap());
+            let open = frame(&mut doc, vec![Event::Text("/".into()), Event::Text("*".into())]);
+            println!("  open a comment  {open:>8.1?}");
+            // Something to compare with, as if it was committed.
+            let head = text.lines().enumerate().filter(|(i, _)| i % 7 != 0).map(|(_, l)| l.to_owned()).collect();
+            let start = Instant::now();
+            doc.set_head(Some(head));
+            println!("  compare to head {:>8.1?}", start.elapsed());
+            println!("  worst settling  {:>8.1?}", settle(&mut doc, &mut frame));
+            doc.fold(true, true);
+            println!("  all folded      {:>8.1?}", frame(&mut doc, vec![]).max(frame(&mut doc, vec![])));
+        }
     }
 
     #[test]

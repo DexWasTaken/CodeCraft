@@ -115,7 +115,8 @@ pub fn head_lines(file: &Path) -> Option<Vec<String>> {
     Some(text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned()).collect())
 }
 
-/// Per-line marks for `current` against the committed `head` lines.
+/// Per-line marks for `current` against the committed `head` lines. Texts with little in common are
+/// compared only roughly, as an exact answer could take minutes.
 pub fn line_marks(head: &[String], current: &[String]) -> Vec<Option<LineMark>> {
     let mut marks = vec![None; current.len()];
     let mut mark = |range: std::ops::Range<usize>, m: LineMark| {
@@ -125,7 +126,8 @@ pub fn line_marks(head: &[String], current: &[String]) -> Vec<Option<LineMark>> 
             }
         }
     };
-    for op in similar::capture_diff_slices(similar::Algorithm::Myers, head, current) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    for op in similar::capture_diff_slices_deadline(similar::Algorithm::Myers, head, current, Some(deadline)) {
         match op {
             similar::DiffOp::Equal { .. } => {}
             similar::DiffOp::Insert { new_index, new_len, .. } => mark(new_index..new_index + new_len, LineMark::Added),

@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-pub use ropey::Rope;
+pub use ropey::{Rope, RopeSlice};
 
 /// Files larger than this are refused instead of loaded into memory.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;

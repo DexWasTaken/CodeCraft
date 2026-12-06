@@ -406,20 +406,18 @@ fn find_close(text: &str, from: usize, close: &str) -> Option<usize> {
     None
 }
 
-/// The state each line starts in, for a whole file.
-pub fn line_states<'a>(lang: Lang, lines: impl Iterator<Item = &'a str>) -> Vec<State> {
-    let mut states = Vec::new();
-    let mut state = State::Normal;
-    for text in lines {
-        states.push(state);
-        state = line(lang, text, state).1;
-    }
-    states
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn line_states<'a>(lang: Lang, lines: impl Iterator<Item = &'a str>) -> Vec<State> {
+        let mut state = State::Normal;
+        let mut next = |text| {
+            let next = line(lang, text, state).1;
+            std::mem::replace(&mut state, next)
+        };
+        lines.map(&mut next).collect()
+    }
 
     fn kinds(lang: Lang, text: &str) -> Vec<(&str, Kind)> {
         line(lang, text, State::Normal)

@@ -5,7 +5,7 @@
 mod lexer;
 mod tree;
 
-pub use lexer::{Kind, Lang, Quote, State, line, line_states};
+pub use lexer::{Kind, Lang, Quote, State, line};
 pub use tree::{Parsed, Snapshot, Structure, Symbol, SymbolKind};
 
 use std::collections::BTreeMap;

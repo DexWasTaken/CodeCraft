@@ -42,6 +42,7 @@ JetBrains-style defaults on Windows:
 | Ctrl+- / Ctrl+= | Fold / unfold at the caret; with Shift, everything. Or click the arrow in the gutter |
 | Alt+7 | Show or hide the outline |
 | Ctrl+Alt+= / Ctrl+Alt+- / Ctrl+Alt+0 | Zoom the window in, out, back to normal |
+| Ctrl+Shift+M | Jump between a bracket and its partner (both are highlighted when the caret touches one) |
 | Ctrl+D / Ctrl+Y | Duplicate / delete line |
 | Ctrl+/ | Comment or uncomment lines |
 | Tab / Shift+Tab | Indent / outdent (whole lines when several are selected) |

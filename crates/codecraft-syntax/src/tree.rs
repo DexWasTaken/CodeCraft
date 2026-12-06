@@ -1,25 +1,40 @@
 //! A parsed file: kept in step with edits, and walked for colours, folds and the outline.
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use codecraft_text::TextEdit;
 use ropey::Rope;
-use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
+use tree_sitter::{InputEdit, Language, Node, ParseOptions, Parser, Point, Tree};
 
 use crate::{Folds, Kind, Lang};
 
-/// Larger files are left to the line lexer, so parsing never holds up typing for long.
-const MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Larger files are left to the line lexer: a tree takes many times the memory of its text.
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+/// How long opening a file and catching up with an edit may hold up the caller. Parsing that takes
+/// longer moves to another thread.
+const OPEN_LIMIT: Duration = Duration::from_millis(30);
+const EDIT_LIMIT: Duration = Duration::from_millis(3);
 
 pub struct Parsed {
     parser: Parser,
-    tree: Tree,
+    language: Language,
+    /// The last finished tree, moved along with the edits since. `None` until the first one is done.
+    tree: Option<Tree>,
+    job: Option<Job>,
     python: bool,
+}
+
+/// A parse running on another thread, and the edits made since it started.
+struct Job {
+    result: mpsc::Receiver<Option<Tree>>,
+    later: Vec<TextEdit>,
 }
 
 /// The tree at one moment, cheap to take and free to go to another thread.
 pub struct Snapshot {
-    tree: Tree,
+    tree: Option<Tree>,
     python: bool,
 }
 
@@ -68,39 +83,112 @@ impl Parsed {
         if text.len_bytes() > MAX_BYTES {
             return None;
         }
+        let language = grammar.into();
         let mut parser = Parser::new();
-        parser.set_language(&grammar.into()).ok()?;
-        let tree = parse(&mut parser, text, None)?;
-        Some(Parsed {
+        parser.set_language(&language).ok()?;
+        let mut parsed = Parsed {
             parser,
-            tree,
+            language,
+            tree: None,
+            job: None,
             python: lang == Lang::Python,
-        })
+        };
+        parsed.parse(text, OPEN_LIMIT);
+        Some(parsed)
     }
 
-    /// Catch up with `edits`; `text` is the text after all of them. Only what they touched is parsed again.
+    /// Catch up with `edits`; `text` is the text after all of them. Only what they touched is parsed
+    /// again, and when that takes long it finishes in [`Parsed::poll`].
     pub fn edit(&mut self, edits: &[TextEdit], text: &Rope) {
-        let point = |(row, column)| Point { row, column };
-        for e in edits {
-            self.tree.edit(&InputEdit {
-                start_byte: e.start,
-                old_end_byte: e.old_end,
-                new_end_byte: e.new_end,
-                start_position: point(e.start_point),
-                old_end_position: point(e.old_end_point),
-                new_end_position: point(e.new_end_point),
-            });
+        if let Some(tree) = &mut self.tree {
+            move_along(tree, edits);
         }
-        if let Some(tree) = parse(&mut self.parser, text, Some(&self.tree)) {
-            self.tree = tree;
+        match &mut self.job {
+            Some(job) => job.later.extend_from_slice(edits),
+            None => self.parse(text, EDIT_LIMIT),
         }
+    }
+
+    /// Take a finished background parse. Returns whether the tree changed.
+    pub fn poll(&mut self, text: &Rope) -> bool {
+        let Some(job) = &self.job else { return false };
+        let result = match job.result.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return false,
+            result => result.ok().flatten(),
+        };
+        let later = self.job.take().map(|j| j.later).unwrap_or_default();
+        let Some(mut tree) = result else { return false };
+        move_along(&mut tree, &later);
+        let old = self.tree.replace(tree);
+        // Freeing a large tree takes milliseconds too.
+        std::thread::spawn(move || drop(old));
+        if !later.is_empty() {
+            self.parse(text, EDIT_LIMIT);
+        }
+        true
+    }
+
+    /// Whether the tree has caught up with every edit.
+    pub fn is_current(&self) -> bool {
+        self.job.is_none()
+    }
+
+    /// Parse `text`, on another thread when it takes longer than `limit`.
+    fn parse(&mut self, text: &Rope, limit: Duration) {
+        if let Some(tree) = parse(&mut self.parser, text, self.tree.as_ref(), Some(Instant::now() + limit)) {
+            self.tree = Some(tree);
+            return;
+        }
+        // Forget where it stopped, or the next parse would carry on from there.
+        self.parser.reset();
+        let (language, text, old) = (self.language.clone(), text.clone(), self.tree.clone());
+        let (tx, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut parser = Parser::new();
+            let tree = parser.set_language(&language).ok().and_then(|()| parse(&mut parser, &text, old.as_ref(), None));
+            let _ = tx.send(tree);
+        });
+        self.job = Some(Job { result, later: Vec::new() });
+    }
+
+    /// The bracket that pairs with the one at `byte`, by its position.
+    pub fn bracket(&self, byte: usize) -> Option<usize> {
+        let node = self.tree.as_ref()?.root_node().descendant_for_byte_range(byte, byte + 1)?;
+        let (open, close) = match node.kind() {
+            "(" | ")" => (["(", "("], ")"),
+            "[" | "]" => (["[", "["], "]"),
+            "{" | "${" | "}" => (["{", "${"], "}"),
+            _ => return None,
+        };
+        let parent = node.parent()?;
+        let (first, last) = (parent.child(0)?, parent.child(parent.child_count().checked_sub(1)?)?);
+        // An opening `${` counts by its brace. Brackets the parser made up have no text.
+        let pair = |a: Node, b: Node| (!a.is_missing() && !b.is_missing()).then(|| (a.end_byte() - 1, b.start_byte()));
+        let other = |(a, b): (usize, usize)| if node.kind() == close { a } else { b };
+        // Nearly always the ends of the node around them, which can have a great many other children.
+        if open.contains(&first.kind()) && last.kind() == close && (node == first || node == last) {
+            return pair(first, last).map(other);
+        }
+        let mut opened = Vec::new();
+        let mut cursor = parent.walk();
+        for child in parent.children(&mut cursor) {
+            if open.contains(&child.kind()) {
+                opened.push(child);
+            } else if child.kind() == close
+                && let Some(start) = opened.pop()
+                && (start == node || child == node)
+            {
+                return pair(start, child).map(other);
+            }
+        }
+        None
     }
 
     /// Colour runs covering `range` (bytes of `text`) without gaps, relative to its start.
     pub fn runs(&self, text: &Rope, range: Range<usize>) -> Vec<(Range<usize>, Kind)> {
         // Outer nodes paint first and inner ones over them, so `${…}` shows as code inside its string.
         let mut kinds = vec![Kind::Text; range.len()];
-        walk(&self.tree, range.clone(), |node, above| {
+        walk(self.tree.as_ref(), range.clone(), |node, above| {
             if node.end_byte() <= range.start || node.start_byte() >= range.end {
                 return false;
             }
@@ -214,7 +302,7 @@ impl Snapshot {
         };
         // Definitions around the current node, by where they end.
         let mut around: Vec<usize> = Vec::new();
-        walk(&self.tree, 0..usize::MAX, |node, above| {
+        walk(self.tree.as_ref(), 0..usize::MAX, |node, above| {
             let (start, end) = (node.start_position().row, node.end_position().row);
             if !node.is_named() {
                 return false;
@@ -268,7 +356,22 @@ impl Snapshot {
     }
 }
 
-fn parse(parser: &mut Parser, text: &Rope, old: Option<&Tree>) -> Option<Tree> {
+fn move_along(tree: &mut Tree, edits: &[TextEdit]) {
+    let point = |(row, column)| Point { row, column };
+    for e in edits {
+        tree.edit(&InputEdit {
+            start_byte: e.start,
+            old_end_byte: e.old_end,
+            new_end_byte: e.new_end,
+            start_position: point(e.start_point),
+            old_end_position: point(e.old_end_point),
+            new_end_position: point(e.new_end_point),
+        });
+    }
+}
+
+/// `None` when it isn't done by `deadline`.
+fn parse(parser: &mut Parser, text: &Rope, old: Option<&Tree>, deadline: Option<Instant>) -> Option<Tree> {
     let mut chunk = |byte: usize, _: Point| -> &[u8] {
         if byte >= text.len_bytes() {
             return &[];
@@ -276,12 +379,17 @@ fn parse(parser: &mut Parser, text: &Rope, old: Option<&Tree>) -> Option<Tree> {
         let (chunk, start, ..) = text.chunk_at_byte(byte);
         &chunk.as_bytes()[byte - start..]
     };
-    parser.parse_with_options(&mut chunk, old, None)
+    let mut progress = |_: &_| match deadline {
+        Some(deadline) if Instant::now() >= deadline => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    };
+    parser.parse_with_options(&mut chunk, old, Some(ParseOptions::new().progress_callback(&mut progress)))
 }
 
 /// Visit the nodes in `range` (bytes) top-down, each with the nodes around it, outermost first (`Node::parent` searches from
 /// the root each time). `visit` says whether to go inside.
-fn walk<'t>(tree: &'t Tree, range: Range<usize>, mut visit: impl FnMut(Node<'t>, &[Node<'t>]) -> bool) {
+fn walk<'t>(tree: Option<&'t Tree>, range: Range<usize>, mut visit: impl FnMut(Node<'t>, &[Node<'t>]) -> bool) {
+    let Some(tree) = tree else { return };
     let mut cursor = tree.walk();
     let mut above = Vec::new();
     loop {
@@ -370,9 +478,23 @@ mod tests {
     use super::*;
     use codecraft_text::Buffer;
 
+    /// Parse to the end, however long it takes.
+    fn parsed(lang: Lang, text: &Rope) -> Parsed {
+        let mut parsed = Parsed::new(lang, text).unwrap();
+        finish(&mut parsed, text);
+        parsed
+    }
+
+    fn finish(parsed: &mut Parsed, text: &Rope) {
+        while !parsed.is_current() {
+            parsed.poll(text);
+            std::thread::yield_now();
+        }
+    }
+
     fn kinds(lang: Lang, text: &str) -> Vec<(&str, Kind)> {
         let rope = Rope::from_str(text);
-        let runs = Parsed::new(lang, &rope).unwrap().runs(&rope, 0..text.len());
+        let runs = parsed(lang, &rope).runs(&rope, 0..text.len());
         assert_eq!(runs.iter().map(|(r, _)| r.len()).sum::<usize>(), text.len());
         runs.into_iter().map(|(r, k)| (text[r].trim(), k)).collect()
     }
@@ -456,7 +578,7 @@ mod tests {
 
     fn structure(lang: Lang, text: &str) -> Structure {
         let rope = Rope::from_str(text);
-        Parsed::new(lang, &rope).unwrap().snapshot().structure(&rope)
+        parsed(lang, &rope).snapshot().structure(&rope)
     }
 
     fn outline(s: &Structure) -> Vec<(usize, &str, SymbolKind)> {
@@ -505,7 +627,7 @@ mod tests {
     #[test]
     fn edits_give_the_same_tree_as_parsing_afresh() {
         let mut b = Buffer::from_text("const é = 1;\nfunction f() {\n  return `x`;\n}\n");
-        let mut parsed = Parsed::new(Lang::TypeScript, b.rope()).unwrap();
+        let mut parsed = parsed(Lang::TypeScript, b.rope());
         b.take_edits();
         b.insert(13, "/* a\n").unwrap();
         b.insert(0, "let ü = '\u{2028}😀';\r\n").unwrap();
@@ -517,7 +639,8 @@ mod tests {
         let check = |parsed: &mut Parsed, b: &mut Buffer| {
             let edits = b.take_edits();
             parsed.edit(&edits, b.rope());
-            let fresh = Parsed::new(Lang::TypeScript, b.rope()).unwrap();
+            finish(parsed, b.rope());
+            let fresh = self::parsed(Lang::TypeScript, b.rope());
             let all = 0..b.rope().len_bytes();
             assert_eq!(parsed.runs(b.rope(), all.clone()), fresh.runs(b.rope(), all));
             assert_eq!(parsed.snapshot().structure(b.rope()), fresh.snapshot().structure(b.rope()));
@@ -533,11 +656,47 @@ mod tests {
         for lang in [Lang::TypeScript, Lang::Tsx, Lang::JavaScript, Lang::Python] {
             for text in ["", "\n", "def f(:\n  '''", "class { ` ${ <a", "é › 😀 \t )}]", "if x:\n"] {
                 let rope = Rope::from_str(text);
-                let parsed = Parsed::new(lang, &rope).unwrap();
+                let parsed = parsed(lang, &rope);
                 parsed.snapshot().structure(&rope);
                 assert_eq!(parsed.runs(&rope, 0..text.len()).iter().map(|(r, _)| r.len()).sum::<usize>(), text.len());
             }
         }
+    }
+
+    #[test]
+    fn slow_parses_finish_in_the_background_with_the_edits_made_meanwhile() {
+        let mut b = Buffer::from_text(&"function f(a) {\n  return [a, (1)];\n}\n".repeat(3000));
+        let mut parsed = parsed(Lang::JavaScript, b.rope());
+        b.take_edits();
+        // No time at all, so it has to go to the background.
+        b.insert(0, "/*").unwrap();
+        move_along(parsed.tree.as_mut().unwrap(), &b.take_edits());
+        parsed.parse(b.rope(), Duration::ZERO);
+        assert!(!parsed.is_current());
+        b.insert(40, "*/ class K {}\n").unwrap();
+        parsed.edit(&b.take_edits(), b.rope());
+        assert!(!parsed.is_current());
+        b.remove(0..1).unwrap();
+        parsed.edit(&b.take_edits(), b.rope());
+        finish(&mut parsed, b.rope());
+        let fresh = self::parsed(Lang::JavaScript, b.rope());
+        let all = 0..b.rope().len_bytes();
+        assert_eq!(parsed.runs(b.rope(), all.clone()), fresh.runs(b.rope(), all));
+    }
+
+    #[test]
+    fn brackets_pair_up_outside_strings_and_comments() {
+        let check = |lang, text: &str, pairs: &[(usize, usize)]| {
+            let parsed = parsed(lang, &Rope::from_str(text));
+            for (i, _) in text.match_indices(['(', ')', '[', ']', '{', '}']) {
+                let want = pairs.iter().find_map(|&(a, b)| if a == i { Some(b) } else { (b == i).then_some(a) });
+                assert_eq!(parsed.bracket(i), want, "{text:?} at {i}");
+            }
+        };
+        check(Lang::TypeScript, "f(a[0], `(${b}`); // (", &[(1, 15), (3, 5), (11, 13)]);
+        check(Lang::TypeScript, "for (;;) { x(')') }", &[(4, 7), (9, 18), (12, 16)]);
+        check(Lang::Python, "x = {1: (2, [')'])}", &[(4, 18), (8, 17), (12, 16)]);
+        check(Lang::Python, "def f(a): # )", &[(5, 7)]);
     }
 
     /// `cargo test --release -p codecraft-syntax -- --ignored --nocapture`
@@ -547,7 +706,7 @@ mod tests {
         let one = "export function load(id: string) {\n  if (id) {\n    return db.get(`a ${id}`, { x: 1, y: [1, 2] });\n  }\n}\n";
         let mut b = Buffer::from_text(&one.repeat(10_000));
         let t = std::time::Instant::now();
-        let mut parsed = Parsed::new(Lang::TypeScript, b.rope()).unwrap();
+        let mut parsed = parsed(Lang::TypeScript, b.rope());
         println!("parse {:?}", t.elapsed());
         let mid = b.len_chars() / 2;
         b.take_edits();

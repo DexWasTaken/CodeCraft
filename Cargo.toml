@@ -22,6 +22,7 @@ ropey = { version = "1.6", default-features = false, features = ["simd"] }
 [profile.dev.package]
 ropey.opt-level = 3
 regex-automata.opt-level = 3
+codecraft-syntax.opt-level = 3
 tree-sitter.opt-level = 3
 tree-sitter-javascript.opt-level = 3
 tree-sitter-python.opt-level = 3
