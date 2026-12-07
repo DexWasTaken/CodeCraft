@@ -14,6 +14,11 @@ pub enum Command {
     SaveAll,
     CloseTab,
     OpenFolder,
+    OpenFile,
+    CloseFolder,
+    NewProject,
+    Clone,
+    NewWindow,
     Find,
     Replace,
     FindNext,
@@ -98,6 +103,7 @@ pub const ALL: &[Entry] = &[
     entry(Command::Usages, "Find usages", &[(ALT, Key::F7)]),
     entry(Command::Split, "Split the editor, or go back to one view", &[(CTRL, Key::Backslash)]),
     entry(Command::OpenFolder, "Open folder…", &[(CTRL_SHIFT, Key::O)]),
+    entry(Command::OpenFile, "Open file…", &[(CTRL, Key::O)]),
     entry(Command::Appearance, "Appearance: themes, text colours and corners", &[]),
     entry(Command::Languages, "Languages: install or remove error checking", &[]),
     entry(Command::FindAnything, "Find anything", &[(CTRL, Key::K)]),
@@ -108,6 +114,10 @@ pub const ALL: &[Entry] = &[
     entry(Command::NextProblem, "Next problem in file", &[(NONE, Key::F2)]),
     entry(Command::PreviousProblem, "Previous problem in file", &[(SHIFT, Key::F2)]),
     entry(Command::RestartServers, "Restart language support, and ask again what to install", &[]),
+    entry(Command::NewProject, "New project…", &[]),
+    entry(Command::Clone, "Clone repository…", &[]),
+    entry(Command::CloseFolder, "Close folder", &[]),
+    entry(Command::NewWindow, "New window", &[(CTRL_SHIFT, Key::N)]),
     entry(Command::History, "Local history", &[]),
     entry(Command::SwitchSide, "Switch to the next view", &[(NONE, Key::F6)]),
     entry(Command::CloseTab, "Close tab", &[(CTRL, Key::F4)]),
@@ -151,7 +161,7 @@ pub const ALL: &[Entry] = &[
 ];
 
 /// How many of `ALL` to suggest.
-pub const SUGGESTED: usize = 11;
+pub const SUGGESTED: usize = 12;
 
 impl Entry {
     /// Its keys as text, or nothing when it has none.

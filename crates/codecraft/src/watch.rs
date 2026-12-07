@@ -83,6 +83,9 @@ pub struct Watch {
 impl Watch {
     /// Watch `root`, waking `ctx` for every batch. `None` when the folder can't be watched.
     pub fn new(root: &Path, ctx: &egui::Context) -> Option<Watch> {
+        if root.as_os_str().is_empty() {
+            return None;
+        }
         let (event_tx, events) = mpsc::channel();
         let mut watcher = notify::recommended_watcher(move |event| {
             let _ = event_tx.send(event);

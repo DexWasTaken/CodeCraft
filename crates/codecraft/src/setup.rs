@@ -277,7 +277,7 @@ fn gone(e: std::io::Error) -> std::io::Result<()> {
 }
 
 /// A command that opens no console window.
-fn quiet(program: &Path) -> Command {
+pub fn quiet(program: &Path) -> Command {
     let mut command = Command::new(program);
     #[cfg(windows)]
     {
@@ -297,12 +297,16 @@ fn output(program: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// Run a command to the end. The error is the last thing it said.
-fn run(mut command: Command) -> Result<(), String> {
+pub fn run(mut command: Command) -> Result<(), String> {
     let out = command.output().map_err(|e| e.to_string())?;
     if out.status.success() {
         return Ok(());
     }
     let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    // Git goes on with advice after what is wrong.
+    if let Some(fatal) = text.lines().find_map(|l| l.strip_prefix("fatal: ")) {
+        return Err(fatal.chars().take(200).collect());
+    }
     // npm ends with where its log is, which doesn't help.
     let mut lines = text
         .lines()
@@ -312,14 +316,14 @@ fn run(mut command: Command) -> Result<(), String> {
 }
 
 /// The newest Python on this computer. The `python` in Windows' own folder may only open the Store.
-fn python() -> Option<PathBuf> {
+pub fn python() -> Option<PathBuf> {
     let ask = |program: PathBuf| output(&program, &["-c", "import sys; print(sys.executable)"]);
     let found = ["py", "python3", "python"].iter().filter_map(|p| on_path(p)).find_map(ask)?;
     Some(found.into())
 }
 
 /// Find a program the way a terminal does, but never in the current folder.
-fn on_path(name: &str) -> Option<PathBuf> {
+pub fn on_path(name: &str) -> Option<PathBuf> {
     let ends: &[&str] = if cfg!(windows) { &[".exe", ".cmd"] } else { &[""] };
     let path = std::env::var_os("PATH")?;
     let folders = std::env::split_paths(&path).filter(|f| f.is_absolute());

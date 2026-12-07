@@ -241,21 +241,50 @@ fn corners(ui: &mut Ui, look: &mut Look, p: &Palette) {
         }
     });
     ui.add_space(10.0);
+    let round = look.corners.control;
     let Corners { panel, control } = &mut look.corners;
     for (label, value, max) in [
         ("Panels", panel, Corners::MAX_PANEL),
         ("Buttons, tabs and menus", control, Corners::MAX_CONTROL),
     ] {
         ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = 220.0;
             ui.spacing_mut().item_spacing.x = 10.0;
-            ui.visuals_mut().widgets.inactive.bg_fill = p.line;
             let (rect, _) = ui.allocate_exact_size(vec2(160.0, 28.0), Sense::hover());
             let g = ui.painter().layout_no_wrap(label.to_owned(), icons::ui_font(13.0), p.text);
             ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, p.text);
-            ui.add(egui::Slider::new(value, 0..=max).suffix(" px"));
+            slider(ui, p, round, value, max, label);
+            ui.add(egui::DragValue::new(value).range(0..=max).suffix(" px"));
         });
     }
+}
+
+/// A slider whose knob stays inside its bar. egui handles the input but draws nothing: its knob is
+/// taller than the bar, and its fill comes out on the other side of the knob.
+fn slider(ui: &mut Ui, p: &Palette, round: u8, value: &mut u8, max: u8, label: &str) {
+    let resp = ui.scope(|ui| {
+        ui.spacing_mut().slider_width = 220.0;
+        let w = &mut ui.visuals_mut().widgets;
+        for look in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            look.bg_fill = egui::Color32::TRANSPARENT;
+            look.fg_stroke = Stroke::NONE;
+        }
+        let slider = egui::Slider::new(value, 0..=max).show_value(false).trailing_fill(false);
+        ui.add(slider.handle_shape(egui::style::HandleShape::Circle))
+    });
+    let resp = resp.inner;
+    resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), label));
+    // How far egui keeps the middle of the knob from the ends.
+    let half = resp.rect.height() / 2.5;
+    let bar = Rect::from_center_size(resp.rect.center(), vec2(resp.rect.width(), half * 2.0));
+    let x = egui::lerp(bar.left() + half..=bar.right() - half, f32::from(*value) / f32::from(max));
+    let radius = f32::from(round).min(half);
+    let ring = if resp.has_focus() { p.indicator } else { p.line };
+    ui.painter().rect(bar, radius, p.line, Stroke::new(1.0, ring), egui::StrokeKind::Outside);
+    let fill = Rect::from_min_max(bar.min, pos2(x + half, bar.bottom()));
+    ui.painter().rect_filled(fill, radius, p.select);
+    let knob = Rect::from_center_size(pos2(x, bar.center().y), egui::Vec2::splat(half * 2.0 - 4.0));
+    let color = if resp.hovered() || resp.dragged() { p.text } else { p.muted };
+    ui.painter().rect_filled(knob, (radius - 2.0).max(0.0), color);
 }
 
 pub fn section(ui: &mut Ui, p: &Palette, title: &str, about: &str) {

@@ -10,6 +10,7 @@ use egui::{Color32, CornerRadius, FontFamily, FontId, Rect, Sense, Stroke, Ui, V
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     ChevD,
+    ChevL,
     ChevR,
     ChevU,
     Folder,
@@ -32,6 +33,7 @@ pub enum Icon {
     Rerun,
     More,
     Minus,
+    Plus,
     Roller,
     Git,
     File,
@@ -48,6 +50,7 @@ impl Icon {
     fn source(self) -> egui::ImageSource<'static> {
         match self {
             Icon::ChevD => egui::include_image!("../icons/chev-d.svg"),
+            Icon::ChevL => egui::include_image!("../icons/chev-l.svg"),
             Icon::ChevR => egui::include_image!("../icons/chev-r.svg"),
             Icon::ChevU => egui::include_image!("../icons/chev-u.svg"),
             Icon::Folder => egui::include_image!("../icons/folder.svg"),
@@ -70,6 +73,7 @@ impl Icon {
             Icon::Rerun => egui::include_image!("../icons/rerun.svg"),
             Icon::More => egui::include_image!("../icons/more.svg"),
             Icon::Minus => egui::include_image!("../icons/minus.svg"),
+            Icon::Plus => egui::include_image!("../icons/plus.svg"),
             Icon::Roller => egui::include_image!("../icons/roller.svg"),
             Icon::Git => egui::include_image!("../icons/git.svg"),
             Icon::File => egui::include_image!("../icons/file.svg"),
@@ -203,6 +207,13 @@ pub fn symbol_badge(ui: &Ui, p: &Palette, kind: SymbolKind, center: egui::Pos2) 
     ui.painter().galley(rect.center() - g.size() / 2.0, g, color);
 }
 
+/// Project initials on a green square.
+pub fn initials_badge(ui: &Ui, text: &str, rect: Rect, radius: u8, size: f32) {
+    ui.painter().rect_filled(rect, radius, Color32::from_rgb(0x0B, 0x7A, 0x54));
+    let g = ui.painter().layout_no_wrap(text.to_owned(), semibold(size), Color32::WHITE);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
+}
+
 /// One piece of a [`chip`]: the toolbar widgets, bottom tabs and status segments are rows of these.
 pub enum Part {
     Icon(Icon, f32, Color32),
@@ -271,9 +282,7 @@ pub fn chip(ui: &mut Ui, p: &Palette, style: &ChipStyle, label: &str, parts: Vec
             Part::File(path) => file_badge(ui, p, &path, center),
             Part::Initials(text) => {
                 let r = Rect::from_center_size(center, Vec2::splat(20.0));
-                ui.painter().rect_filled(r, style.radius.min(6), Color32::from_rgb(0x0B, 0x7A, 0x54));
-                let g = ui.painter().layout_no_wrap(text, semibold(10.5), Color32::WHITE);
-                ui.painter().galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
+                initials_badge(ui, &text, r, style.radius.min(6), 10.5);
             }
             Part::Dot(d, color) => {
                 ui.painter().circle_filled(center, d / 2.0, color);

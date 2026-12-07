@@ -193,6 +193,8 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 - **Quick-fix popup:** the reason on top, then options with icons; the selected option uses `select`; a key-hint footer.
 - **Tool-window stripes:** 30px icon buttons; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour.
 - **Theme menu:** "Theme" and "Corners" groups of radio items, with swatches or a corner preview on each row, then **More…**.
+- **Welcome screen:** fills the window when nothing is open, and for New project and Clone over an open project (Back or Escape returns). A 230px list on the shell with 30px rows, next to one island. Projects are 50px rows with a 30px initials badge; without any there are 56px tiles in the middle. Forms are at most 760px wide, with 80px labels, and fields and checkboxes get a `line` border.
+- **Start screen:** shown in a project without an open file. The mark as a faint `line_soft` shape, then rows with an icon, a name and its keys in boxes. The mark goes when there is little room.
 - **Settings tab:** a tab in the editor area with two pages, picked with the buttons at its top.
 - **Languages page:** one `panel` card per language with what it finds, its state and one button. Only Install is filled with `select`.
 - **Appearance page:** corners, theme cards, text colour cards and a live code preview.

@@ -21,7 +21,7 @@ pub fn show(ui: &mut Ui, p: &Palette, servers: &Servers, folder: &str, radius: u
                 "Error checking",
                 "Shows errors and warnings as you type. Colours, outlines and definitions are built in and need nothing.",
             );
-            if !servers.is_trusted() {
+            if !folder.is_empty() && !servers.is_trusted() {
                 card(ui, p, radius, |ui| {
                     ui.horizontal(|ui| {
                         let text = format!("“{folder}” isn't trusted yet, so its code isn't checked. Checking can run parts of it, such as build scripts.");

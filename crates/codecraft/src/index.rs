@@ -70,7 +70,9 @@ impl Index {
         let shared = Arc::new(Shared::default());
         let worker = Worker {
             root: root.to_path_buf(),
-            saved: dir.map(|d| d.join(format!("{:016x}.idx", history::hash(&root.to_string_lossy())))),
+            saved: dir
+                .filter(|_| !root.as_os_str().is_empty())
+                .map(|d| d.join(format!("{:016x}.idx", history::hash(&root.to_string_lossy())))),
             shared: shared.clone(),
             ctx: ctx.clone(),
         };
@@ -314,6 +316,10 @@ pub fn each<T: Sync, R: Send>(items: &[T], stopped: &(impl Fn() -> bool + Sync),
 
 /// The project's files: what Git tracks or would track, or else everything outside build folders.
 fn list_files(root: &Path) -> Vec<(PathBuf, String)> {
+    // No folder is open.
+    if root.as_os_str().is_empty() {
+        return Vec::new();
+    }
     let named = |path: PathBuf| {
         let rel = relative(root, &path);
         (path, rel)

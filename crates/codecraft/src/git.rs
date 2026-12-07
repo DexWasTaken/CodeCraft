@@ -43,6 +43,10 @@ pub struct Repo {
 impl Repo {
     /// Git facts for the repository holding `dir`, or `None` outside a repository or without git.
     pub fn load(dir: &Path) -> Option<Repo> {
+        // No folder is open. Git would take the one the app was started in.
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
         let top = git(dir, &["rev-parse", "--show-toplevel"])?;
         let top = native(top.trim());
         let branch = git(&top, &["symbolic-ref", "--quiet", "--short", "HEAD"])

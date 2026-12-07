@@ -13,7 +13,7 @@ A native IDE in Rust + egui with the JetBrains-style tool-window layout, built f
 cargo run -p codecraft -- C:\path\to\a\project
 ```
 
-With no path it opens the current folder. To switch folders, use **Open folder…** under the project name in the toolbar (Ctrl+Shift+O). The **Theme** menu in the toolbar (the paint roller) switches between the main themes (keys 1–3 while it is open) and corner styles (4–6).
+With no path it opens the folder you had open last; `.` is the current folder, a file opens just that file, and `--new` starts without a folder. A window with nothing open shows the welcome screen: your recent projects, **New project**, **Open folder**, **Clone repository** and **Open file**, with the Appearance and Languages pages at the left. New project makes an empty, Website, Node.js, Express, Python or Rust project itself, and runs the official npm generators for React, Vue, Svelte, Next.js and Vite. It can create a Git repository and install the packages too. The menu under the project name in the toolbar has New project and Clone repository as well, opens a folder or file, closes the folder, opens a new window and lists recent folders (kept in `%APPDATA%\CodeCraft\folders.txt`). Files opened without a folder aren't checked for errors. The **Theme** menu in the toolbar (the paint roller) switches between the main themes (keys 1–3 while it is open) and corner styles (4–6).
 
 **More…** in that menu, or the settings cog, opens the **Settings** tab, with the pages **Appearance** and **Languages** (error checking, see below). Appearance has corner sliders, 11 themes, text colours that go with any theme, and your own of both (**Make my own from this** copies the current one, then you can name it and change every colour). Changes show at once and are kept in `%APPDATA%\CodeCraft\appearance.toml`; your own are files in the `themes` and `text-colours` folders next to it.
 
@@ -60,7 +60,8 @@ JetBrains-style defaults on Windows:
 | Tab / Shift+Tab | Indent / outdent (whole lines when several are selected) |
 | Ctrl+Arrows, Ctrl+Backspace, Ctrl+Delete | Move or delete by word |
 | Home, Ctrl+Home, Ctrl+End | Smart home, start and end of file |
-| Ctrl+Shift+O | Open another folder in this window |
+| Ctrl+Shift+O / Ctrl+O | Open another folder in this window / a single file |
+| Ctrl+Shift+N | New window without a folder |
 | Ctrl+F4 | Close tab (asks first if it has unsaved changes) |
 
 Click the gutter beside a line number to toggle a breakpoint; click a line number to select the line.
@@ -104,7 +105,7 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 | `crates/codecraft-model` | The project index: follows names to their definitions and usages across files (`resolve.rs`), finds modules (`modules.rs`, `config.rs`) and saves it all (`store.rs`) |
 | `crates/codecraft-lsp` | Talks to a language server: starts it, tells it about open files and reads what it finds |
 | `crates/codecraft-theme` | Theme and corner tokens, egui style, the built-in themes and text colours (`presets.rs`) |
-| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), language servers (`servers.rs`), finding and installing them (`setup.rs`), the Problems window and install bar (`problems.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the Languages page (`languages.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
+| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), language servers (`servers.rs`), finding and installing them (`setup.rs`), the welcome screen (`welcome.rs`), making projects (`create.rs`, with its files in `templates`), the Problems window and install bar (`problems.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the start screen (`start.rs`) and recent folders (`recent.rs`), the Languages page (`languages.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
 | `crates/codecraft/servers` | The npm lock files of the language servers CodeCraft installs, and our own server for HTML, CSS and JSON (`web/server.js`; raise the version in its `package.json`, the lock file and `setup.rs` with every change) |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence) |
 | `assets/icon` | App icon (tile, full-bleed, transparent) |

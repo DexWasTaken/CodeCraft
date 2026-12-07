@@ -6,6 +6,7 @@
 mod appearance;
 mod colors;
 mod commands;
+mod create;
 mod editor;
 mod find;
 mod git;
@@ -16,13 +17,16 @@ mod languages;
 mod layout;
 mod look;
 mod problems;
+mod recent;
 mod results;
 mod script;
 mod search;
 mod servers;
 mod setup;
+mod start;
 mod tree;
 mod watch;
+mod welcome;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -44,6 +48,8 @@ const STRIPE_W: f32 = 40.0;
 const HEAD_H: f32 = 34.0;
 const TABS_H: f32 = 36.0;
 const CRUMBS_H: f32 = 28.0;
+/// The argument that starts the app without a folder.
+const NEW_WINDOW: &str = "--new";
 /// Changes on disk re-read Git at most this often, so a constantly written log file can't keep it busy.
 const GIT_EVERY: Duration = Duration::from_secs(2);
 /// How soon to look again at a file another program still has locked.
@@ -56,13 +62,29 @@ const MAX_TRAIL: usize = 100;
 /// A file, and a line and column (from 0) in it.
 type Place = (PathBuf, usize, usize);
 
+/// What to start with, from the first argument: a folder, a file, or `--new` for neither. Without one it
+/// is the folder that was open last.
+enum Start {
+    Last,
+    Empty,
+    Folder(PathBuf),
+    File(PathBuf),
+}
+
+impl Start {
+    fn from_args() -> Start {
+        let Some(arg) = std::env::args_os().nth(1) else { return Start::Last };
+        if arg == NEW_WINDOW {
+            return Start::Empty;
+        }
+        let path = PathBuf::from(arg);
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if path.is_file() { Start::File(path) } else { Start::Folder(path) }
+    }
+}
+
 fn main() -> eframe::Result {
-    let root = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_default();
-    let root = std::path::absolute(&root).unwrap_or(root);
+    let start = Start::from_args();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("CodeCraft")
         .with_inner_size([1440.0, 900.0])
@@ -74,7 +96,7 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native("CodeCraft", options, Box::new(move |cc| Ok(Box::new(App::new(cc, root).with_capture_env()))))
+    eframe::run_native("CodeCraft", options, Box::new(move |cc| Ok(Box::new(App::start(cc, start).with_capture_env()))))
 }
 
 /// A close the user has to confirm because of unsaved changes.
@@ -125,8 +147,21 @@ impl Bottom {
     }
 }
 
+/// What the system's dialog is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Folder,
+    File,
+    /// The folder that a new project goes in.
+    Parent,
+}
+
 struct App {
+    /// The project folder. Empty when no folder is open.
     root: PathBuf,
+    /// Folders opened before.
+    folders: recent::Recent,
+    welcome: welcome::Welcome,
     tree: tree::Node,
     tabs: Vec<editor::Doc>,
     clip: editor::LineClip,
@@ -150,10 +185,10 @@ struct App {
     pending_close: Option<Close>,
     /// The folder to open once unsaved changes are dealt with.
     next_root: Option<PathBuf>,
-    /// Show the folder dialog on this frame.
-    pick_folder: bool,
-    /// The folder dialog is open; it answers here.
-    folder_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
+    /// Show a dialog to pick a folder or file on this frame.
+    pick: Option<Pick>,
+    /// That dialog is open; it answers here.
+    picked: Option<(Pick, mpsc::Receiver<Option<PathBuf>>)>,
     watch: Option<watch::Watch>,
     /// Look at the open files again at this time, after one couldn't be read.
     disk_due: Option<Instant>,
@@ -213,7 +248,26 @@ struct Capture {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
+    fn start(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
+        let (store, look) = look::Store::open();
+        let folders = recent::Recent::load(store.dir().map(Path::to_path_buf));
+        let (root, file) = match start {
+            Start::Last => (folders.last.clone().filter(|f| f.is_dir()).unwrap_or_default(), None),
+            Start::Empty => (PathBuf::new(), None),
+            Start::Folder(folder) => (folder, None),
+            Start::File(file) => (PathBuf::new(), Some(file)),
+        };
+        let mut app = App::new(cc, root, store, look, folders);
+        if app.has_folder() {
+            app.remember_folder();
+        }
+        if let Some(file) = file {
+            app.open(&file);
+        }
+        app
+    }
+
+    fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, store: look::Store, look: look::Look, folders: recent::Recent) -> Self {
         install_fonts(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         // Ctrl+- and Ctrl+= fold code; zoom is on Ctrl+Alt (see `shortcuts`).
@@ -226,8 +280,10 @@ impl App {
             .egui_ctx
             .load_texture("mark", egui::ColorImage::from_rgba_unmultiplied([2, 2], &pixels), egui::TextureOptions::LINEAR);
         let watch = watch::Watch::new(&root, &cc.egui_ctx);
-        let (store, look) = look::Store::open();
         let mut app = App {
+            show_bottom: !root.as_os_str().is_empty(),
+            folders,
+            welcome: welcome::Welcome::default(),
             index: index::Index::new(&root, store.dir().map(|d| d.join("index")), &cc.egui_ctx),
             results: results::Results::default(),
             servers: servers::Servers::new(&root, store.dir().map(Path::to_path_buf)),
@@ -248,8 +304,8 @@ impl App {
             recent: Vec::new(),
             pending_close: None,
             next_root: None,
-            pick_folder: false,
-            folder_rx: None,
+            pick: None,
+            picked: None,
             watch,
             disk_due: None,
             tab_scroll: 0.0,
@@ -269,7 +325,6 @@ impl App {
             gap: 0,
             show_project: true,
             show_outline: false,
-            show_bottom: true,
             bottom: Bottom::Run,
             repo: None,
             repo_rx: None,
@@ -325,6 +380,7 @@ impl App {
 
     /// Show a file, and remember where the user was.
     fn open(&mut self, path: &Path) {
+        self.leave_welcome();
         if self.active.and_then(|i| self.tabs.get(i)).is_some_and(|t| t.path() != Some(path)) {
             self.leave();
         }
@@ -532,6 +588,23 @@ impl App {
 
     /// Do what a shortcut, a menu or Find anything asks for.
     fn run(&mut self, command: Command, ctx: &egui::Context) {
+        // The rest is about a project or file, which isn't on screen then.
+        let anywhere = matches!(
+            command,
+            Command::OpenFolder
+                | Command::OpenFile
+                | Command::NewProject
+                | Command::Clone
+                | Command::NewWindow
+                | Command::Appearance
+                | Command::Languages
+                | Command::ZoomIn
+                | Command::ZoomOut
+                | Command::ZoomReset
+        );
+        if self.at_welcome() && !anywhere {
+            return;
+        }
         let doc = self.active.and_then(|i| self.tabs.get_mut(i));
         match command {
             Command::FindAnything => {
@@ -552,7 +625,24 @@ impl App {
                 Some(i) => self.close(i),
                 None => self.close_page(),
             },
-            Command::OpenFolder => self.pick_folder = true,
+            Command::OpenFolder => self.pick = Some(Pick::Folder),
+            Command::OpenFile => self.pick = Some(Pick::File),
+            Command::CloseFolder => self.change_folder(PathBuf::new(), ctx),
+            Command::NewProject => self.new_project(welcome::Section::New),
+            Command::Clone => self.new_project(welcome::Section::Clone),
+            Command::NewWindow => {
+                let started = std::env::current_exe().and_then(|exe| {
+                    let mut command = std::process::Command::new(exe);
+                    // Those are for this window only.
+                    for name in ["CODECRAFT_SCRIPT", "CODECRAFT_CAPTURE", "CODECRAFT_OPEN"] {
+                        command.env_remove(name);
+                    }
+                    command.arg(NEW_WINDOW).spawn()
+                });
+                if let Err(e) = started {
+                    self.error = Some(format!("Couldn't open a new window: {e}"));
+                }
+            }
             Command::Find | Command::Replace => {
                 if let Some(doc) = doc {
                     self.find.start(doc, command == Command::Replace);
@@ -619,7 +709,11 @@ impl App {
 
     /// Keep the language servers in step, and show what they found.
     fn tick_servers(&mut self, ctx: &egui::Context) {
-        let look = self.languages && self.page.is_some() && self.active.is_none();
+        let look = if self.at_welcome() {
+            self.welcome.section == welcome::Section::Languages
+        } else {
+            self.languages && self.page.is_some() && self.active.is_none()
+        };
         if look && !self.servers.look {
             // The page has just been drawn without knowing anything.
             ctx.request_repaint();
@@ -686,6 +780,12 @@ impl App {
     }
 
     fn open_page(&mut self, languages: bool) {
+        if !self.in_use() {
+            let pages = [welcome::Section::Appearance, welcome::Section::Languages];
+            self.welcome.section = pages[usize::from(languages)];
+            return;
+        }
+        self.leave_welcome();
         self.page.get_or_insert_default();
         self.languages = languages;
         self.active = None;
@@ -863,41 +963,204 @@ impl App {
         ctx.request_repaint();
     }
 
-    /// Show the system's folder dialog when asked to, and open what it returns.
-    fn tick_folder(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        if std::mem::take(&mut self.pick_folder) && self.folder_rx.is_none() {
-            let dialog = rfd::FileDialog::new()
-                .set_title("Open folder")
-                .set_directory(self.root.parent().unwrap_or(&self.root))
+    /// Show the system's dialog for a folder or file when asked to, and open what it returns.
+    fn tick_pick(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if let Some(pick) = self.pick.take().filter(|_| self.picked.is_none()) {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title(match pick {
+                    Pick::Folder => "Open folder",
+                    Pick::File => "Open file",
+                    Pick::Parent => "Where to put the project",
+                })
                 .set_parent(frame);
+            // Next to this folder, or the last one that was open.
+            let near = if self.has_folder() { Some(&self.root) } else { self.folders.list.first() };
+            let from = match pick {
+                Pick::File if self.has_folder() => near.map(PathBuf::as_path),
+                _ => near.map(|f| f.parent().unwrap_or(f)),
+            };
+            if let Some(from) = from {
+                dialog = dialog.set_directory(from);
+            }
             let (tx, rx) = mpsc::channel();
             let ctx = ctx.clone();
             // On its own thread so the window keeps drawing; it can't be clicked until the dialog closes.
             std::thread::spawn(move || {
-                let _ = tx.send(dialog.pick_folder());
+                let _ = tx.send(if pick == Pick::File { dialog.pick_file() } else { dialog.pick_folder() });
                 ctx.request_repaint();
             });
-            self.folder_rx = Some(rx);
+            self.picked = Some((pick, rx));
         }
-        match self.folder_rx.as_ref().map(mpsc::Receiver::try_recv) {
-            None | Some(Err(mpsc::TryRecvError::Empty)) => {}
-            Some(Err(mpsc::TryRecvError::Disconnected)) => self.folder_rx = None,
-            Some(Ok(picked)) => {
-                self.folder_rx = None;
-                if let Some(path) = picked {
-                    self.open_folder(path, ctx);
+        match self.picked.as_ref().map(|(pick, rx)| (*pick, rx.try_recv())) {
+            None | Some((_, Err(mpsc::TryRecvError::Empty))) => {}
+            Some((_, Err(mpsc::TryRecvError::Disconnected))) => self.picked = None,
+            Some((pick, Ok(path))) => {
+                self.picked = None;
+                match (pick, path) {
+                    (Pick::Folder, Some(path)) => self.open_folder(path, ctx),
+                    (Pick::File, Some(path)) => self.open(&path),
+                    (Pick::Parent, Some(path)) => self.welcome.set_parent(&path),
+                    (_, None) => {}
                 }
             }
         }
     }
 
+    /// A folder or file is open.
+    fn in_use(&self) -> bool {
+        self.has_folder() || !self.tabs.is_empty()
+    }
+
+    /// The welcome screen fills the window.
+    fn at_welcome(&self) -> bool {
+        self.welcome.over || !self.in_use()
+    }
+
+    /// Back to what is open, or to the list of projects.
+    fn leave_welcome(&mut self) {
+        self.welcome.over = false;
+        self.welcome.section = welcome::Section::Projects;
+    }
+
+    /// Show the page to make or clone a project, which goes next to the last one.
+    fn new_project(&mut self, section: welcome::Section) {
+        let near = self.folders.list.iter().filter_map(|f| f.parent()).find(|f| f.is_dir());
+        let home = || std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+        let parent = near.map_or_else(|| home().unwrap_or_default().join("CodeCraftProjects"), Path::to_path_buf);
+        self.welcome.make(section, &parent);
+        self.welcome.over = self.in_use();
+    }
+
+    /// Open a project once it has been made or cloned.
+    fn tick_welcome(&mut self, ctx: &egui::Context) {
+        let Some(done) = self.welcome.tick() else { return };
+        let waiting = self.at_welcome() && self.welcome.making();
+        match done {
+            Ok(made) => {
+                let saved = self.servers.trust(&made.folder, made.own);
+                self.languages_saved(saved);
+                let saved = self.folders.add(&made.folder);
+                self.folders_saved(saved);
+                if waiting {
+                    self.leave_welcome();
+                    self.open_folder(made.folder, ctx);
+                } else {
+                    // Something else was opened in the meantime.
+                    self.say(format!("{} is ready to open", start::folder_name(&made.folder)));
+                }
+                if made.warning.is_some() {
+                    self.error = made.warning;
+                }
+            }
+            Err(why) if waiting => self.welcome.error = Some(why),
+            Err(why) => self.error = Some(format!("The project couldn't be made: {why}")),
+        }
+    }
+
+    fn welcome(&mut self, ui: &mut Ui) {
+        use welcome::{Go, Section};
+        let (p, radius) = (self.palette, self.radii().control);
+        let mut go = None;
+        egui::Panel::left("welcome-side")
+            .exact_size(230.0)
+            .frame(Frame::new().fill(p.shell).inner_margin(Margin::symmetric(10, 14)))
+            .resizable(false)
+            .show_separator_line(self.look.corners.joined())
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    self.app_mark(ui);
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new("CodeCraft").font(icons::semibold(14.0)).color(p.text));
+                    ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION")).color(p.muted));
+                });
+                ui.add_space(12.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("welcome-side")
+                    .auto_shrink(false)
+                    .show(ui, |ui| go = self.welcome.side(ui, &p, radius));
+            });
+        if let Some(error) = self.error.clone() {
+            let frame = Frame::new().fill(p.shell).inner_margin(Margin::symmetric(12, 8));
+            egui::Panel::bottom("welcome-error").frame(frame).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if icons::icon_button(ui, &p, radius, 24.0, Icon::X, "Dismiss", icons::Tone::Normal).clicked() {
+                        self.error = None;
+                    }
+                    ui.add(egui::Label::new(egui::RichText::new(error).color(p.error)).wrap());
+                });
+            });
+        }
+        let section = self.welcome.section;
+        egui::CentralPanel::default().frame(self.island(p.editor)).show(ui, |ui| match section {
+            // These have their own margins.
+            Section::Appearance => self.welcome.look.show(ui, &mut self.look, &p, self.store.dir()),
+            Section::Languages => self.languages_page(ui),
+            _ => {
+                Frame::new().inner_margin(Margin::symmetric(28, 22)).show(ui, |ui| {
+                    // Fields and checkboxes are hard to see on this background without one.
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, p.line);
+                    if self.welcome.making() {
+                        ui.set_max_width(760.0);
+                    }
+                    go = go.take().or(match section {
+                        Section::New => self.welcome.new_project(ui, &p),
+                        Section::Clone => self.welcome.clone(ui, &p),
+                        _ => self.welcome.projects(ui, &p, radius, &self.folders.list),
+                    });
+                });
+            }
+        });
+        if self.welcome.making() && !self.dialog_open() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            go = Some(Go::Back);
+        }
+        match go {
+            Some(Go::Command(command)) => self.run(command, ui.ctx()),
+            Some(Go::Folder(folder)) => self.open_folder(folder, ui.ctx()),
+            Some(Go::Forget(folder)) => {
+                let saved = self.folders.forget(&folder);
+                self.folders_saved(saved);
+            }
+            Some(Go::Browse) => self.pick = Some(Pick::Parent),
+            Some(Go::Back) => self.leave_welcome(),
+            None => return,
+        }
+        ui.ctx().request_repaint();
+    }
+
+    fn has_folder(&self) -> bool {
+        !self.root.as_os_str().is_empty()
+    }
+
+    /// Keep the open folder, or that there is none, for next time.
+    fn remember_folder(&mut self) {
+        let saved = self.folders.opened(&self.root);
+        self.folders_saved(saved);
+    }
+
+    fn folders_saved(&mut self, saved: std::io::Result<()>) {
+        if let Err(e) = saved {
+            self.error = Some(format!("Couldn't save the list of folders: {e}"));
+        }
+    }
+
     /// Switch the window to another project folder, asking first when files have unsaved changes.
     fn open_folder(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if path == self.root {
+        if let Err(e) = std::fs::read_dir(&path) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let saved = self.folders.forget(&path);
+                self.folders_saved(saved);
+            }
+            self.error = Some(format!("Couldn't open {}: {e}", path.display()));
             return;
         }
-        if let Err(e) = std::fs::read_dir(&path) {
-            self.error = Some(format!("Couldn't open {}: {e}", path.display()));
+        self.change_folder(path, ctx);
+    }
+
+    /// Like `open_folder`; an empty path closes the folder.
+    fn change_folder(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.leave_welcome();
+        if path == self.root {
             return;
         }
         self.next_root = Some(path);
@@ -936,7 +1199,13 @@ impl App {
         self.disk_due = None;
         self.tree = tree::Node::root(&root);
         self.watch = watch::Watch::new(&root, ctx);
+        // There is nothing to run or search without a folder.
+        let folder = !root.as_os_str().is_empty();
+        if self.has_folder() != folder {
+            self.show_bottom = folder;
+        }
         self.root = root;
+        self.remember_folder();
         self.repo = None;
         // Drops the answer of a refresh still running for the old folder.
         self.repo_rx = None;
@@ -1257,10 +1526,11 @@ impl eframe::App for App {
         self.focused = focused;
         self.tick_disk(ui.ctx());
         self.tick_git(ui.ctx());
-        self.tick_folder(ui.ctx(), frame);
+        self.tick_pick(ui.ctx(), frame);
         if let Some(wait) = self.history.tick(&self.tabs) {
             ui.ctx().request_repaint_after(wait);
         }
+        self.tick_welcome(ui.ctx());
         self.tick_servers(ui.ctx());
         self.shortcuts(ui.ctx());
         self.tick_answer();
@@ -1269,6 +1539,12 @@ impl eframe::App for App {
         let square = self.look.corners.joined();
         ui.painter().rect_filled(ui.max_rect(), 0.0, p.shell);
 
+        if self.at_welcome() {
+            self.welcome(ui);
+            self.close_dialog(ui.ctx());
+            self.conflict_dialog(ui.ctx());
+            return;
+        }
         egui::Panel::top("toolbar")
             .exact_size(TOOLBAR_H)
             .frame(Frame::new().fill(p.shell).inner_margin(Margin {
@@ -1383,30 +1659,27 @@ impl App {
             self.app_mark(ui);
             ui.add_space(6.0);
 
-            let project = self
-                .root
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| self.root.display().to_string());
+            let (project, badge, tip) = if self.has_folder() {
+                let name = start::folder_name(&self.root);
+                let badge = Part::Initials(initials(&name));
+                (name, badge, self.root.display().to_string())
+            } else {
+                let badge = Part::Icon(Icon::Folder, 16.0, p.muted);
+                ("No folder".to_owned(), badge, "No folder is open".to_owned())
+            };
             let chip = icons::chip(
                 ui,
                 &p,
                 &self.widget_style(28.0),
                 &format!("Project: {project}"),
                 vec![
-                    Part::Initials(initials(&project)),
+                    badge,
                     Part::Text(project.clone(), icons::semibold(13.0), p.text),
                     Part::Icon(Icon::ChevD, 14.0, p.faint),
                 ],
             )
-            .on_hover_text(self.root.display().to_string());
-            egui::Popup::menu(&chip).show(|ui| {
-                let keys = commands::keys(Command::OpenFolder);
-                let button = egui::Button::new("Open folder…").shortcut_text(keys).min_size(vec2(220.0, 28.0));
-                if ui.add(button).clicked() {
-                    self.pick_folder = true;
-                }
-            });
+            .on_hover_text(tip);
+            egui::Popup::menu(&chip).show(|ui| self.folder_menu(ui));
 
             if let Some(repo) = &self.repo {
                 let branch = if repo.branch.is_empty() {
@@ -1556,6 +1829,36 @@ impl App {
         }) {
             self.open_page(false);
             ui.close();
+        }
+    }
+
+    /// The menu under the project's name.
+    fn folder_menu(&mut self, ui: &mut Ui) {
+        ui.set_width(260.0);
+        let size = vec2(260.0, 28.0);
+        for (label, command) in [
+            ("New project…", Command::NewProject),
+            ("Clone repository…", Command::Clone),
+            ("Open folder…", Command::OpenFolder),
+            ("Open file…", Command::OpenFile),
+            ("New window", Command::NewWindow),
+            ("Close folder", Command::CloseFolder),
+        ] {
+            let button = egui::Button::new(label).shortcut_text(commands::keys(command)).min_size(size);
+            if (command != Command::CloseFolder || self.has_folder()) && ui.add(button).clicked() {
+                self.run(command, ui.ctx());
+            }
+        }
+        let others: Vec<PathBuf> = self.folders.list.iter().filter(|f| **f != self.root).cloned().collect();
+        if others.is_empty() {
+            return;
+        }
+        ui.separator();
+        for folder in others {
+            let button = egui::Button::new(start::folder_name(&folder)).truncate().min_size(size);
+            if ui.add(button).on_hover_text(folder.display().to_string()).clicked() {
+                self.open_folder(folder, ui.ctx());
+            }
         }
     }
 
@@ -1709,6 +2012,21 @@ impl App {
         let p = self.palette;
         if self.panel_head(ui, "Project") {
             self.show_project = false;
+        }
+        if !self.has_folder() {
+            Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new("You haven't opened a folder yet.").color(p.muted)).wrap());
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let size = vec2(ui.available_width(), 30.0);
+                for (label, command) in [("Open folder", Command::OpenFolder), ("Open file", Command::OpenFile)] {
+                    let fill = if command == Command::OpenFolder { p.select } else { p.panel };
+                    if ui.add_sized(size, appearance::plain_button(&p, label).fill(fill)).clicked() {
+                        self.run(command, ui.ctx());
+                    }
+                }
+            });
+            return;
         }
         let mut open = None;
         let selected = self.active.and_then(|i| self.tabs.get(i)).and_then(|t| t.buffer.path().map(Path::to_path_buf));
@@ -1880,6 +2198,7 @@ impl App {
 
     fn problems_body(&mut self, ui: &mut Ui) {
         let empty = match () {
+            () if !self.has_folder() => "Open a folder to check its code for errors.",
             () if self.servers.busy().is_some() => "Checking the code…",
             () if self.servers.is_running() => "No problems found.",
             () => "Open a file in a language with error checking to see its problems here. Languages in the settings shows what is installed.",
@@ -1986,7 +2305,7 @@ impl App {
             let tab = self.active.and_then(|i| self.tabs.get(i));
             if let Some(path) = tab.and_then(|t| t.buffer.path()) {
                 let rel = path.strip_prefix(self.root.parent().unwrap_or(&self.root)).unwrap_or(path);
-                let names: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                let names = path_parts(rel);
                 let mut job = egui::text::LayoutJob::default();
                 for (i, name) in names.iter().enumerate() {
                     let last = i + 1 == names.len();
@@ -2105,14 +2424,18 @@ impl App {
                 });
             });
         if self.languages {
-            let folder = self.root.file_name().unwrap_or_default().to_string_lossy();
-            if let Some((kind, answer)) = languages::show(ui, &p, &self.servers, &folder, self.radii().control) {
-                let saved = self.servers.answer(kind, answer, ui.ctx());
-                self.languages_saved(saved);
-                ui.ctx().request_repaint();
-            }
+            self.languages_page(ui);
         } else if let Some(page) = &mut self.page {
             page.show(ui, &mut self.look, &p, self.store.dir());
+        }
+    }
+
+    fn languages_page(&mut self, ui: &mut Ui) {
+        let folder = start::folder_name(&self.root);
+        if let Some((kind, answer)) = languages::show(ui, &self.palette, &self.servers, &folder, self.radii().control) {
+            let saved = self.servers.answer(kind, answer, ui.ctx());
+            self.languages_saved(saved);
+            ui.ctx().request_repaint();
         }
     }
 
@@ -2125,14 +2448,9 @@ impl App {
                 self.settings(ui);
                 return;
             }
-            ui.centered_and_justified(|ui| {
-                let keys = [Command::FindAnything, Command::OpenFolder].map(commands::keys);
-                let text = format!(
-                    "{} or double Shift finds any file, symbol or action. {} opens another folder.",
-                    keys[0], keys[1]
-                );
-                ui.label(egui::RichText::new(text).color(p.muted));
-            });
+            if let Some(command) = start::show(ui, &p, self.radii().control) {
+                self.run(command, ui.ctx());
+            }
             return;
         };
         if self.layout == Layout::One {
@@ -2198,7 +2516,7 @@ impl App {
             .path()
             .map(|path| path.strip_prefix(&root).unwrap_or(path).to_path_buf())
             .unwrap_or_default();
-        let names: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        let names = path_parts(&rel);
         let mut x = crumbs.left() + 12.0;
         for (i, name) in names.iter().enumerate() {
             let last = i + 1 == names.len();
@@ -2525,6 +2843,12 @@ fn initials(name: &str) -> String {
         [] => "?".into(),
     };
     letters.to_uppercase()
+}
+
+/// The folders and name in a path, without the `\` after a drive.
+fn path_parts(path: &Path) -> Vec<String> {
+    let parts = path.components().filter(|c| *c != std::path::Component::RootDir);
+    parts.map(|c| c.as_os_str().to_string_lossy().into_owned()).collect()
 }
 
 /// `C:\Users\me\Dev\x` → `~\Dev\x` when it sits under the home folder.

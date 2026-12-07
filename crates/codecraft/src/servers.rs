@@ -136,6 +136,16 @@ impl Servers {
         std::fs::write(dir.join(SETTINGS), trusted.chain(skipped).collect::<String>())
     }
 
+    /// Trust a new folder, or not. An older one in the same place may have been trusted.
+    pub fn trust(&mut self, folder: &Path, trusted: bool) -> std::io::Result<()> {
+        let folder = folder.to_string_lossy();
+        self.trusted.retain(|t| *t != folder);
+        if trusted {
+            self.trusted.push(folder.into_owned());
+        }
+        self.save()
+    }
+
     pub fn is_trusted(&self) -> bool {
         self.trusted.iter().any(|t| self.root.starts_with(t))
     }
@@ -172,7 +182,7 @@ impl Servers {
     /// What to ask or say above a file in `kind`.
     pub fn bar(&self, kind: Kind, path: &Path) -> Option<Bar> {
         let server = self.list.iter().find(|s| s.kind == kind)?;
-        if !path.starts_with(&self.root) {
+        if !covers(&self.root, path) {
             return None;
         }
         let quiet = self.later.contains(&kind) || self.skipped.iter().any(|s| s == kind.name());
@@ -249,7 +259,8 @@ impl Servers {
                 server.find(&folder, ctx);
             }
             let ours = tabs.iter().filter(|t| Kind::of(t.lang) == Some(server.kind));
-            let ours: Vec<(&Path, &Doc)> = ours.filter_map(|t| Some((t.path()?, t))).filter(|t| t.0.starts_with(&self.root)).collect();
+            let ours = ours.filter_map(|t| Some((t.path()?, t)));
+            let ours: Vec<(&Path, &Doc)> = ours.filter(|t| covers(&self.root, t.0)).collect();
             server.step(&folder, &self.root, trusted && server.failed.is_none(), !ours.is_empty(), &mut changed, ctx);
             server.hear(&self.root, &mut changed, &mut note);
             server.tell(&ours);
@@ -316,6 +327,11 @@ impl Servers {
         let busy = self.list.iter().find_map(|s| Some((s.kind, s.busy.as_ref()?)));
         busy.map(|(kind, text)| format!("{}: {text}", kind.name()))
     }
+}
+
+/// Whether a file is in the project. Without a folder none is.
+fn covers(root: &Path, path: &Path) -> bool {
+    !root.as_os_str().is_empty() && path.starts_with(root)
 }
 
 /// Run something on another thread.
