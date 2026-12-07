@@ -198,3 +198,9 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 | `assets/icon` | App icon (tile, full-bleed, transparent, and `icon.ico` for the exe) |
 | `tools` | The installer, and the scripts that measure speed and long runs |
 | `design/` | HTML sketch and screenshots |
+
+## Licence
+
+CodeCraft is under the [MIT licence](LICENSE). Most line icons are from Lucide, under [their own licence](crates/codecraft/icons/LICENSE).
+
+CodeCraft is not connected to or endorsed by JetBrains. JetBrains and the names of its products are trademarks of JetBrains s.r.o.

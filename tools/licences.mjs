@@ -21,6 +21,10 @@ function licenceFiles(folder, depth = 0) {
   });
 }
 
+const ours = (file) => fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8').replace(/\r\n/g, '\n').trim();
+add(ours('LICENSE'), 'CodeCraft (MIT)');
+add(ours('crates/codecraft/icons/LICENSE'), 'Most line icons: Lucide (ISC) https://lucide.dev');
+
 const without = [];
 for (const p of all.filter((p) => p.source && used.has(`${p.name} v${p.version}`))) {
   const name = `${p.name} ${p.version} (${p.license}) ${p.repository ?? ''}`.trim();
@@ -30,7 +34,6 @@ for (const p of all.filter((p) => p.source && used.has(`${p.name} v${p.version}`
 }
 const line = '='.repeat(80);
 const parts = [...texts].map(([text, names]) => `${line}\n${[...new Set(names)].join('\n')}\n${line}\n\n${text}\n`);
-const icons = 'The line icons are mostly from Lucide (ISC), https://lucide.dev/license\n';
 const rest = `${line}\nThese come without a file of their own. Their licence is in brackets; its text is above.\n${line}\n\n${without.join('\n')}\n`;
-fs.writeFileSync(process.argv[2], `CodeCraft is made with the work of others, under these licences.\n\n${icons}\n${parts.join('\n')}\n${rest}`);
+fs.writeFileSync(process.argv[2], `CodeCraft's own licence comes first, then those of the work of others it is made with.\n\n${parts.join('\n')}\n${rest}`);
 console.log(`${texts.size} texts; ${without.length} parts without a file: ${without.map((w) => w.split(' ')[0]).join(', ')}`);
