@@ -25,7 +25,9 @@ if ($Uninstall) {
 if (-not $Exe) {
     $root = Split-Path $PSScriptRoot
     if (-not (Test-Path (Join-Path $root 'Cargo.toml'))) { throw 'Give the exe to install with -Exe.' }
-    cargo build --release -p codecraft --manifest-path (Join-Path $root 'Cargo.toml')
+    # Cargo looks for the build settings in the current folder.
+    Push-Location $root
+    try { cargo build --release -p codecraft } finally { Pop-Location }
     if ($LASTEXITCODE) { throw 'The build failed, so nothing was installed.' }
     $builds = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
     $Exe = Join-Path $builds 'release\codecraft.exe'
@@ -37,6 +39,11 @@ Copy-Item $Exe $new -Force
 Get-ChildItem $folder -Filter 'codecraft.old-*.exe' | ForEach-Object { try { Remove-Item $_.FullName -Force } catch {} }
 if (Test-Path $target) { Rename-Item $target "codecraft.old-$(Get-Date -Format yyyyMMddHHmmss).exe" }
 Rename-Item $new 'codecraft.exe'
+if (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7B0E2C52-6E0B-4B7C-9C1D-2F0A5C0DEC4A}_is1') {
+    # Installed with the setup file, which did the rest.
+    Write-Host 'CodeCraft is updated. Start it again to use the new one.'
+    exit 0
+}
 $script = Join-Path $folder 'install.ps1'
 if ($PSCommandPath -ne $script) { Copy-Item $PSCommandPath $script -Force }
 

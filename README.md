@@ -25,6 +25,8 @@ powershell -ExecutionPolicy Bypass -File tools\install.ps1
 
 This builds a release and installs it for your Windows user, without admin rights, in `%LOCALAPPDATA%\Programs\CodeCraft`, with a Start menu entry. Run it again to update, also while CodeCraft is open: the new version starts the next time. Uninstall it from the installed apps in Windows; the settings in `%APPDATA%\CodeCraft` stay. The installed app and one from `cargo run` can be open at the same time and share those settings.
 
+**For other PCs** there is a setup file for Windows 10 (1809 or newer) and 11. Raise the version in `Cargo.toml`, commit, and push a tag with the same version, such as `v0.2.1`: GitHub builds it (`.github/workflows/release.yml`, `tools/installer.iss`) and puts it in a draft release, which you publish on the Releases page.
+
 ## Checks
 
 ```powershell

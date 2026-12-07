@@ -1,0 +1,37 @@
+# A pushed tag such as v0.2.1 builds the Windows installer and puts it in a draft release, to publish by hand.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          if (-not (Select-String -Path Cargo.toml -SimpleMatch "version = `"$version`"" -Quiet)) { throw "The tag isn't the version in Cargo.toml" }
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo build --release --locked -p codecraft
+          if ($LASTEXITCODE) { exit 1 }
+          node tools/licences.mjs target/LICENCES.txt
+          if ($LASTEXITCODE) { exit 1 }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --version 6.7.3 -y --no-progress }
+          & $iscc "/DVersion=$version" tools\installer.iss
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          gh release create $env:GITHUB_REF_NAME "target/CodeCraft-$version-setup.exe" --draft --verify-tag --title "CodeCraft $version" --notes-file tools/release-notes.md

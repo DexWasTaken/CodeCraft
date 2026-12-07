@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "codecraft"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "codecraft-lsp",
  "codecraft-model",
@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "codecraft-lsp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "codecraft-text",
  "serde_json",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "codecraft-model"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "codecraft-syntax",
  "serde_json",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "codecraft-syntax"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "codecraft-text",
  "ropey",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "codecraft-terminal"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "alacritty_terminal",
  "codecraft-text",
@@ -680,14 +680,14 @@ dependencies = [
 
 [[package]]
 name = "codecraft-text"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ropey",
 ]
 
 [[package]]
 name = "codecraft-theme"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "egui",
 ]

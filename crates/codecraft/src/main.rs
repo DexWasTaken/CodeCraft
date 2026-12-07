@@ -148,7 +148,18 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native("CodeCraft", options, Box::new(move |cc| Ok(Box::new(App::start(cc, start).with_capture_env()))))
+    let ended = eframe::run_native("CodeCraft", options, Box::new(move |cc| Ok(Box::new(App::start(cc, start).with_capture_env()))));
+    if let Err(e) = &ended {
+        // There is no window or console to say it in.
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("CodeCraft")
+            .set_description(format!(
+                "CodeCraft couldn't open its window. It needs OpenGL 2 or newer: updating the graphics driver may help.\n\n{e}"
+            ))
+            .show();
+    }
+    ended
 }
 
 /// A close the user has to confirm because of unsaved changes.

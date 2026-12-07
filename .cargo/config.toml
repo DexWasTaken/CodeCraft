@@ -1,0 +1,3 @@
+# The exe brings the C runtime along, as a clean Windows doesn't have it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
