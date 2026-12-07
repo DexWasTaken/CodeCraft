@@ -209,6 +209,10 @@ pub struct Look {
     pub corners: Corners,
     /// Lines in the code that show its blocks.
     pub indent_lines: bool,
+    /// Format files when they are saved.
+    pub format_on_save: bool,
+    /// Let ESLint and Ruff fix what they can then.
+    pub fix_on_save: bool,
 }
 
 impl Default for Look {
@@ -218,6 +222,8 @@ impl Default for Look {
             text: Choice::default(),
             corners: Corners::STANDARD,
             indent_lines: true,
+            format_on_save: false,
+            fix_on_save: false,
         }
     }
 }
@@ -274,6 +280,8 @@ impl Look {
             look.corners.control = control;
         }
         look.indent_lines = find(&values, "indent_lines") != Some("false");
+        look.format_on_save = find(&values, "format_on_save") == Some("true");
+        look.fix_on_save = find(&values, "fix_on_save") == Some("true");
         look
     }
 
@@ -285,6 +293,8 @@ impl Look {
         text += &line("corners_panel", &self.corners.panel.to_string());
         text += &line("corners_control", &self.corners.control.to_string());
         text += &line("indent_lines", &self.indent_lines.to_string());
+        text += &line("format_on_save", &self.format_on_save.to_string());
+        text += &line("fix_on_save", &self.fix_on_save.to_string());
         write(&dir.join(SETTINGS), &text)
     }
 }

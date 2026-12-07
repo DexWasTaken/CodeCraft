@@ -503,6 +503,40 @@ impl Buffer {
         }
     }
 
+    /// The step that is undone next, or redone. Its number never changes.
+    pub fn next_step(&self, redo: bool) -> Option<u64> {
+        if redo { self.redo.last() } else { self.undo.last() }.map(|g| g.id)
+    }
+
+    /// Something else changed the file before it was loaded, and `other` is what it was. Make that a step
+    /// to undo, or with `redo` one to redo. Returns its number.
+    pub fn adopt(&mut self, other: &str, redo: bool) -> u64 {
+        let now = self.text();
+        let (old, new) = if redo { (now.as_str(), other) } else { (other, now.as_str()) };
+        let (head, tail) = common_lines(old, new);
+        let at = old[..head].chars().count();
+        let part = |text: &str| text[head..text.len() - tail].to_owned();
+        let edits = vec![Edit::Remove { at, text: part(old) }, Edit::Insert { at, text: part(new) }];
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        let group = Group {
+            id,
+            kind: EditKind::Other,
+            edits,
+            before: vec![Selection::caret(at)],
+            after: vec![Selection::caret(at)],
+        };
+        if redo {
+            self.redo.push(group);
+        } else {
+            if !self.is_modified() {
+                self.saved_id = id;
+            }
+            self.undo.push(group);
+        }
+        id
+    }
+
     /// Make the next edit start a new undo step (call when the caret moves without editing).
     pub fn seal(&mut self) {
         self.sealed = true;

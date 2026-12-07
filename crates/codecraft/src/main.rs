@@ -4,14 +4,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appearance;
+mod changes;
 mod colors;
 mod commands;
 mod complete;
 mod create;
 mod docs;
 mod editor;
+mod edits;
 mod find;
 mod fit;
+mod fixes;
+mod format;
 mod git;
 mod guides;
 mod history;
@@ -23,6 +27,7 @@ mod look;
 mod options;
 mod problems;
 mod recent;
+mod rename;
 mod results;
 mod script;
 mod search;
@@ -192,6 +197,10 @@ struct App {
     clip: editor::LineClip,
     complete: complete::Complete,
     tips: tips::Tips,
+    changes: changes::Changes,
+    fixes: fixes::Fixes,
+    format: format::Format,
+    rename: Option<rename::Rename>,
     find: find::Find,
     history: history::History,
     search: search::Search,
@@ -330,6 +339,10 @@ impl App {
             clip: editor::LineClip::default(),
             complete: complete::Complete::default(),
             tips: tips::Tips::default(),
+            changes: changes::Changes::default(),
+            fixes: fixes::Fixes::default(),
+            format: format::Format::default(),
+            rename: None,
             find: find::Find::default(),
             history: history::History::new(store.dir().map(|d| d.join("history"))),
             search: search::Search::default(),
@@ -617,8 +630,10 @@ impl App {
             return;
         }
         match Buffer::open(path) {
-            Ok(buffer) => {
+            Ok(mut buffer) => {
+                let shared = self.changes.opened(path, &mut buffer);
                 let mut doc = editor::Doc::new(path, buffer);
+                doc.shared = shared;
                 doc.set_problems(self.servers.problems(path));
                 self.history.keep(&doc);
                 self.tabs.push(doc);
@@ -714,12 +729,19 @@ impl App {
             }
             Command::Save => {
                 if let Some(i) = self.active {
-                    self.save(i, ctx);
+                    self.save_nicely(i, ctx);
                 }
             }
             Command::SaveAll => {
-                self.save_all(ctx);
+                for i in 0..self.tabs.len() {
+                    if self.tabs[i].buffer.is_modified() {
+                        self.save_nicely(i, ctx);
+                    }
+                }
             }
+            Command::Fixes => self.quick_fixes(ctx),
+            Command::Format => self.format(ctx),
+            Command::Rename => self.start_rename(ctx),
             Command::CloseTab => match self.active {
                 Some(i) => self.close(i),
                 None => self.close_page(),
@@ -848,7 +870,11 @@ impl App {
         let answers = self.servers.take_answers();
         let (names, others): (Vec<_>, Vec<_>) = answers.into_iter().partition(|a| matches!(a.1, Event::Items(..) | Event::Item(..)));
         let (places, about): (Vec<_>, Vec<_>) = others.into_iter().partition(|a| matches!(a.1, Event::Places(..)));
+        let (about, changes): (Vec<_>, Vec<_>) = about.into_iter().partition(|a| matches!(a.1, Event::Hover(..) | Event::Calls(..)));
+        self.tick_rename(&changes, &places, ctx);
         self.tick_exact(places, ctx);
+        self.tick_format(&changes, ctx);
+        self.tick_fixes(changes, ctx);
         let doc = self.active.and_then(|i| self.tabs.get_mut(i));
         self.complete.tick(names, doc, &self.servers, &self.index, ctx);
         let doc = self.active.and_then(|i| self.tabs.get(i));
@@ -957,6 +983,7 @@ impl App {
                 self.history.keep(&tab);
             }
             self.history.forget(path);
+            self.changes.closed(path);
         }
         let Some(last) = self.tabs.len().checked_sub(1) else {
             self.views.clear();
@@ -1313,6 +1340,11 @@ impl App {
         self.servers = servers::Servers::new(&root, self.store.dir().map(Path::to_path_buf));
         self.problems = problems::Window::default();
         self.asked = None;
+        self.exact = None;
+        self.changes = changes::Changes::default();
+        self.fixes = fixes::Fixes::default();
+        self.format = format::Format::default();
+        self.rename = None;
         self.back.clear();
         self.forward.clear();
         self.recent.clear();
@@ -1341,7 +1373,11 @@ impl App {
 
     /// A dialog is open and owns the keyboard.
     fn dialog_open(&self) -> bool {
-        self.search.open || self.pending_close.is_some() || self.tabs.iter().any(|t| t.conflict.is_some())
+        self.search.open
+            || self.changes.is_asking()
+            || self.rename.as_ref().is_some_and(rename::Rename::is_open)
+            || self.pending_close.is_some()
+            || self.tabs.iter().any(|t| t.conflict.is_some())
     }
 
     /// A dialog with buttons from right to left, the first one highlighted. Returns the clicked button
@@ -1419,6 +1455,7 @@ impl App {
         use egui::{Event, PointerButton};
         let find_now = std::mem::take(&mut self.find_now);
         let dialog = self.dialog_open();
+        self.fixes_keys(ctx);
         let mut commands = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|event| {
@@ -1460,6 +1497,7 @@ impl App {
             && !doc.picker_open()
             && !self.complete.is_open()
             && !self.tips.is_open()
+            && !self.fixes.is_open()
             && !egui::Popup::is_any_open(ctx)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -1645,6 +1683,7 @@ impl eframe::App for App {
         if focused && !self.focused {
             self.refresh_git(ui.ctx());
             self.servers.check_python();
+            self.servers.check_tools();
             // The watcher covers the project folder; this catches open files outside it.
             self.check_files();
             if self.watch.is_none() {
@@ -1731,7 +1770,11 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(self.island(p.editor))
             .show(ui, |ui| self.in_island(ui, Self::editor));
+        self.tick_changes(ui.ctx());
+        self.show_fixes(ui.ctx());
+        self.show_rename(ui.ctx());
         self.find_anything(ui.ctx());
+        self.changes_dialog(ui.ctx());
         self.close_dialog(ui.ctx());
         self.conflict_dialog(ui.ctx());
     }
@@ -2673,8 +2716,7 @@ impl App {
         }
         ui.painter().hline(crumbs.x_range(), crumbs.bottom(), Stroke::new(1.0, p.line_soft));
 
-        let kind = setup::Kind::of(tab.lang);
-        let notice = kind.zip(tab.path()).and_then(|(kind, path)| Some((kind, self.servers.bar(kind, path)?)));
+        let notice = tab.path().and_then(|path| self.servers.notice(tab.lang, path));
         let mut saved = Ok(());
         if let Some((kind, notice)) = notice {
             let folder = root.file_name().unwrap_or_default().to_string_lossy();
@@ -2712,6 +2754,9 @@ impl App {
         }
         if outcome.definition {
             self.ask(false, ui.ctx());
+        }
+        if outcome.fixes {
+            self.quick_fixes(ui.ctx());
         }
         self.languages_saved(saved);
     }

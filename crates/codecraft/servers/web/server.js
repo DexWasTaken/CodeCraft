@@ -263,6 +263,41 @@ function explain(document, position) {
   }
 }
 
+const styleFixes = (document, language, range, context) =>
+  styles[language].doCodeActions2(document, range, context, styles[language].parseStylesheet(document));
+
+/** What can be done about problems in a range. Only the CSS checker knows. */
+function fixes(document, range, context) {
+  if (document.getText().length > MAX_TEXT || document.languageId.startsWith('json')) {
+    return [];
+  }
+  if (document.languageId !== 'html') {
+    return styleFixes(document, document.languageId, range, context);
+  }
+  const at = document.offsetAt(range.start);
+  const part = embedded(document).find((one) => one.kind === 'css' && one.start <= at && at <= one.end);
+  return part ? styleFixes(only(document, [part], 'css'), 'css', range, context) : [];
+}
+
+/** The changes that format a file, or a part of it. */
+function format(document, range, options) {
+  const text = document.getText();
+  if (text.length > MAX_TEXT) {
+    return null;
+  }
+  const newline = { insertFinalNewline: text.endsWith('\n'), endWithNewline: text.endsWith('\n') };
+  const all = range ?? { start: { line: 0, character: 0 }, end: document.positionAt(text.length) };
+  switch (document.languageId) {
+    case 'html':
+      return pages.format(document, all, { ...options, ...newline, wrapLineLength: 120, templating: true });
+    case 'json':
+    case 'jsonc':
+      return data.format(document, all, { ...options, ...newline });
+    default:
+      return styles[document.languageId].format(document, all, { ...options, ...newline });
+  }
+}
+
 const waiting = new Map();
 
 function checkSoon(document) {
@@ -286,6 +321,9 @@ connection.onInitialize(() => ({
   capabilities: {
     textDocumentSync: TextDocumentSyncKind.Incremental,
     hoverProvider: true,
+    codeActionProvider: true,
+    documentFormattingProvider: true,
+    documentRangeFormattingProvider: true,
     completionProvider: { triggerCharacters: ['<', '/', '"', '=', ':', '-', '@', '#', '.'] },
   },
 }));
@@ -296,6 +334,18 @@ connection.onCompletion(({ textDocument, position }) => {
 connection.onHover(({ textDocument, position }) => {
   const document = documents.get(textDocument.uri);
   return document ? explain(document, position) : null;
+});
+connection.onCodeAction(({ textDocument, range, context }) => {
+  const document = documents.get(textDocument.uri);
+  return document ? fixes(document, range, context) : [];
+});
+connection.onDocumentFormatting(({ textDocument, options }) => {
+  const document = documents.get(textDocument.uri);
+  return document ? format(document, undefined, options) : null;
+});
+connection.onDocumentRangeFormatting(({ textDocument, range, options }) => {
+  const document = documents.get(textDocument.uri);
+  return document ? format(document, range, options) : null;
 });
 // A schema in the project may have changed.
 connection.onDidChangeWatchedFiles(({ changes }) => {

@@ -1,4 +1,4 @@
-//! The Editor page: how the editor shows code.
+//! The Editor page: how the editor shows code, and what saving does to it.
 
 use codecraft_theme::Palette;
 use egui::{Frame, Margin, RichText, Stroke, Ui};
@@ -21,6 +21,26 @@ pub fn show(ui: &mut Ui, look: &mut Look, p: &Palette) {
                 &mut look.indent_lines,
                 "Indent lines",
                 "Thin lines that show where blocks start and end.",
+            );
+            section(
+                ui,
+                p,
+                "When you save",
+                "What happens to a file right before Ctrl+S saves it. One undo brings it back.",
+            );
+            option(
+                ui,
+                p,
+                &mut look.format_on_save,
+                "Format code",
+                "With Prettier or Ruff where the project uses them, and with the language's own formatter otherwise. Ctrl+Alt+L formats at any time.",
+            );
+            option(
+                ui,
+                p,
+                &mut look.fix_on_save,
+                "Fix problems with ESLint and Ruff",
+                "Only in projects that use them, and only the fixes they say are safe to make on their own.",
             );
         });
     });

@@ -9,13 +9,17 @@ use std::process::Command;
 use codecraft_syntax::Lang;
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     TypeScript,
     Python,
     Rust,
     /// HTML, CSS and JSON, with a server of our own.
     Web,
+    /// The ESLint and Prettier of the project, with a server of our own around them.
+    Tools,
+    /// The Ruff of the project.
+    Ruff,
 }
 
 /// A server from npm.
@@ -50,7 +54,7 @@ const PYTHON: Package = Package {
 
 /// Its version goes up with every change to these files.
 const WEB: Package = Package {
-    folder: "web-1.2.0",
+    folder: "web-1.3.0",
     script: "server.js",
     command: "",
     files: &[
@@ -59,6 +63,9 @@ const WEB: Package = Package {
         ("server.js", include_str!("../servers/web/server.js")),
     ],
 };
+
+/// It only needs what comes with Node.
+const TOOLS: &str = include_str!("../servers/tools/server.js");
 
 /// Written once everything else is there.
 const DONE: &str = "installed";
@@ -86,7 +93,37 @@ const NODE: Missing = Missing::Tool("Node.js", "https://nodejs.org/en/download")
 const RUSTUP: Missing = Missing::Tool("Rust", "https://www.rust-lang.org/tools/install");
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::TypeScript, Kind::Python, Kind::Rust, Kind::Web];
+    pub const ALL: [Kind; 6] = [Kind::TypeScript, Kind::Python, Kind::Rust, Kind::Web, Kind::Tools, Kind::Ruff];
+
+    /// Comes with the project, not with CodeCraft.
+    pub fn is_tool(self) -> bool {
+        matches!(self, Kind::Tools | Kind::Ruff)
+    }
+
+    /// What may check and format files in a language next to its server.
+    pub fn tool(lang: Lang) -> Option<Kind> {
+        match lang {
+            Lang::Python => Some(Kind::Ruff),
+            Lang::Markdown => Some(Kind::Tools),
+            lang => Kind::of(lang).filter(|k| matches!(k, Kind::TypeScript | Kind::Web)).map(|_| Kind::Tools),
+        }
+    }
+
+    /// Whether the project in `root` uses the tool for files in `folder`.
+    pub fn used(self, root: &Path, folder: &Path) -> bool {
+        let mut up = folder.ancestors().take_while(|f| f.starts_with(root));
+        match self {
+            Kind::Tools => up.any(|f| ["eslint", "prettier"].iter().any(|t| f.join("node_modules").join(t).is_dir())),
+            Kind::Ruff => {
+                let has = |f: &Path| {
+                    let project = std::fs::read_to_string(f.join("pyproject.toml")).unwrap_or_default();
+                    f.join("ruff.toml").is_file() || f.join(".ruff.toml").is_file() || project.contains("[tool.ruff")
+                };
+                up.any(has) || own_ruff(root).is_some()
+            }
+            _ => true,
+        }
+    }
 
     pub fn of(lang: Lang) -> Option<Kind> {
         match lang {
@@ -104,6 +141,8 @@ impl Kind {
             Kind::Python => "Python",
             Kind::Rust => "Rust",
             Kind::Web => "HTML, CSS and JSON",
+            Kind::Tools => "ESLint and Prettier",
+            Kind::Ruff => "Ruff",
         }
     }
 
@@ -116,6 +155,7 @@ impl Kind {
             Kind::Web => {
                 "Mistakes in HTML, CSS, SCSS, Less and JSON files. What belongs in a package.json or tsconfig.json, or in a file with a $schema, is looked up online."
             }
+            Kind::Tools | Kind::Ruff => "What the project has set up.",
         }
     }
 
@@ -126,6 +166,7 @@ impl Kind {
             Kind::Python => "basedpyright from npm, 28 MB",
             Kind::Rust => "rust-analyzer and rust-src, added to your Rust by rustup, 16 MB",
             Kind::Web => "html-validate and the checkers from VS Code, from npm, 22 MB",
+            Kind::Tools | Kind::Ruff => "nothing",
         }
     }
 
@@ -143,7 +184,9 @@ impl Kind {
             (Kind::Web, _) if name.starts_with("tsconfig") || name.starts_with("jsconfig") => "jsonc",
             (Kind::Web, _) if path.parent().is_some_and(|p| p.ends_with(".vscode")) => "jsonc",
             (Kind::Web, _) => "json",
-            (Kind::Python, _) => "python",
+            // It goes by the name of the file.
+            (Kind::Tools, _) => "plaintext",
+            (Kind::Python | Kind::Ruff, _) => "python",
             (Kind::Rust, _) => "rust",
             (_, "tsx") => "typescriptreact",
             (_, "jsx") => "javascriptreact",
@@ -157,18 +200,26 @@ impl Kind {
             Kind::TypeScript => Some(&TYPESCRIPT),
             Kind::Python => Some(&PYTHON),
             Kind::Web => Some(&WEB),
-            Kind::Rust => None,
+            Kind::Rust | Kind::Tools | Kind::Ruff => None,
         }
     }
 
-    /// Look for the server: ours in the folder `dir`, or one the user has. Takes a moment.
-    pub fn find(self, dir: Option<&Path>) -> Result<Launch, Missing> {
+    /// Look for the server: ours in the folder `dir`, or one the user or the project in `root` has. Takes a
+    /// moment.
+    pub fn find(self, dir: Option<&Path>, root: &Path) -> Result<Launch, Missing> {
         let launch = |program: PathBuf, args: &[&str]| Launch {
             program,
             args: args.iter().map(OsString::from).collect(),
             own: false,
             python: if self == Kind::Python { python() } else { None },
         };
+        if self == Kind::Tools {
+            return on_path("node").map(|node| launch(node, &["-e", TOOLS])).ok_or(NODE);
+        }
+        if self == Kind::Ruff {
+            let ruff = own_ruff(root).or_else(|| on_path("ruff"));
+            return ruff.map(|ruff| launch(ruff, &["server"])).ok_or(Missing::Server);
+        }
         let Some(package) = self.package() else {
             let rustup = on_path("rustup");
             // The `rust-analyzer` next to rustup is there even when the real one isn't.
@@ -254,7 +305,7 @@ impl Kind {
         match self {
             Kind::TypeScript => json!({ "vtsls": { "autoUseWorkspaceTsdk": false }, "typescript": {}, "javascript": {} }),
             Kind::Rust => json!({ "rust-analyzer": self.options() }),
-            Kind::Web => json!({}),
+            Kind::Web | Kind::Tools | Kind::Ruff => json!({}),
             // The project's own settings still win over the kind of checking.
             Kind::Python => json!({
                 "python": { "pythonPath": python },
@@ -295,6 +346,12 @@ impl Python {
             path,
         })
     }
+}
+
+/// The Ruff in the environment of a project.
+fn own_ruff(root: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "Scripts/ruff.exe" } else { "bin/ruff" };
+    environment(root).map(|e| e.join(name)).filter(|r| r.is_file())
 }
 
 fn name_of(folder: &Path) -> String {
@@ -454,6 +511,21 @@ mod tests {
         assert_eq!(environment(&root), Some(root.join("my-env")));
         make(".venv");
         assert_eq!(environment(&root), Some(root.join(".venv")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn tools_are_used_where_the_project_has_them() {
+        let root = std::env::temp_dir().join(format!("codecraft-tools-{}", std::process::id()));
+        let (web, src) = (root.join("web"), root.join("web").join("src"));
+        std::fs::create_dir_all(web.join("node_modules/prettier")).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        assert!(Kind::Tools.used(&root, &src) && !Kind::Tools.used(&root, &root));
+        assert!(!Kind::Tools.used(&src, &src), "outside the project");
+        std::fs::write(root.join("pyproject.toml"), "[project]\n").unwrap();
+        assert!(!Kind::Ruff.used(&root, &src));
+        std::fs::write(root.join("pyproject.toml"), "[tool.ruff.lint]\n").unwrap();
+        assert!(Kind::Ruff.used(&root, &src));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

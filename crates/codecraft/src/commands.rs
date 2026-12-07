@@ -27,6 +27,9 @@ pub enum Command {
     Definition,
     Usages,
     Complete,
+    Fixes,
+    Format,
+    Rename,
     NextProblem,
     PreviousProblem,
     RestartServers,
@@ -106,6 +109,9 @@ pub const ALL: &[Entry] = &[
     entry(Command::Definition, "Go to definition", &[(CTRL, Key::B)]),
     entry(Command::Usages, "Find usages", &[(ALT, Key::F7)]),
     entry(Command::Complete, "Complete code", &[(CTRL, Key::Space)]),
+    entry(Command::Fixes, "Quick fixes", &[(ALT, Key::Enter)]),
+    entry(Command::Format, "Format code", &[(CTRL_ALT, Key::L)]),
+    entry(Command::Rename, "Rename", &[(SHIFT, Key::F6)]),
     entry(Command::Split, "Split the editor, or go back to one view", &[(CTRL, Key::Backslash)]),
     entry(Command::OpenFolder, "Open folder…", &[(CTRL_SHIFT, Key::O)]),
     entry(Command::OpenFile, "Open file…", &[(CTRL, Key::O)]),
@@ -121,7 +127,7 @@ pub const ALL: &[Entry] = &[
     entry(Command::NextProblem, "Next problem in file", &[(NONE, Key::F2)]),
     entry(Command::PreviousProblem, "Previous problem in file", &[(SHIFT, Key::F2)]),
     entry(Command::RestartServers, "Restart language support, and ask again what to install", &[]),
-    entry(Command::EditorPage, "Editor settings: indent lines", &[]),
+    entry(Command::EditorPage, "Editor settings: indent lines, formatting when saving", &[]),
     entry(Command::NewProject, "New project…", &[]),
     entry(Command::Clone, "Clone repository…", &[]),
     entry(Command::CloseFolder, "Close folder", &[]),
@@ -169,7 +175,7 @@ pub const ALL: &[Entry] = &[
 ];
 
 /// How many of `ALL` to suggest.
-pub const SUGGESTED: usize = 13;
+pub const SUGGESTED: usize = 16;
 
 impl Entry {
     /// Its keys as text, or nothing when it has none.

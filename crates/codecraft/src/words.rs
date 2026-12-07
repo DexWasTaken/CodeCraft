@@ -36,7 +36,7 @@ pub fn part(lang: Lang, c: char) -> bool {
     c.is_alphanumeric() || c == '_' || more
 }
 
-fn is_name(lang: Lang, word: &str) -> bool {
+pub fn is_name(lang: Lang, word: &str) -> bool {
     word.chars().all(|c| part(lang, c)) && !word.starts_with(|c: char| c.is_numeric()) && word.chars().any(char::is_alphabetic)
 }
 

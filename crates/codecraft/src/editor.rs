@@ -18,6 +18,7 @@ use egui::{Color32, Event, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2, pos2, 
 use crate::colors;
 use crate::commands::{self, Command, Edit};
 use crate::complete::Complete;
+use crate::edits;
 use crate::git::{self, LineMark};
 use crate::guides;
 use crate::icons::{self, Icon};
@@ -197,6 +198,15 @@ pub struct Doc {
     picker: Option<Picker>,
     /// Another program changed the file while this tab had unsaved changes; the user has to choose.
     pub conflict: Option<DiskVersion>,
+    /// Undo steps that are part of a change to several files.
+    pub shared: Vec<u64>,
+    /// The user wants to undo one of those, or redo it. The app does that in all the files.
+    pub together: Option<bool>,
+    /// The line with a quick fix for the problem at the caret.
+    pub bulb: Option<usize>,
+    /// A place in the text that a popup is at, and where that is on screen, as high as its line.
+    pub anchor: Option<usize>,
+    pub anchor_at: Option<Rect>,
 }
 
 /// Colours for a line, by byte range.
@@ -258,6 +268,11 @@ impl Doc {
             view: Vec2::ZERO,
             picker: None,
             conflict: None,
+            shared: Vec::new(),
+            together: None,
+            bulb: None,
+            anchor: None,
+            anchor_at: None,
         };
         doc.lex(LEX_OPEN);
         doc
@@ -296,6 +311,41 @@ impl Doc {
         self.after_move(false);
         self.sync();
         Ok(())
+    }
+
+    /// Change the text to `text` as one undo step, touching only what is different. Carets stay with their
+    /// text.
+    pub fn change_text(&mut self, text: &str) -> Result<(), TextError> {
+        let old = self.buffer.rope().clone();
+        let changes = edits::differences(&old.to_string(), text);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.picker = None;
+        self.stops.clear();
+        let before = self.carets();
+        self.buffer.seal();
+        self.buffer.begin(&before);
+        let mut result = Ok(());
+        for (at, text) in changes.iter().rev() {
+            let caret = Selection::caret(at.start);
+            result = result.and_then(|()| self.buffer.replace(at.clone(), text, EditKind::Other, caret, caret));
+        }
+        let moved = |at: usize| edits::moved(&old, &changes, at);
+        let mut sels: Vec<Selection> = before.iter().map(|s| Selection::new(moved(s.anchor), moved(s.head))).collect();
+        multi::merge(&mut sels);
+        self.set_carets(&sels);
+        self.buffer.finish(&sels);
+        self.buffer.seal();
+        self.after_move(false);
+        self.sync();
+        result
+    }
+
+    /// How wide an indent is, and whether it is made of spaces.
+    pub fn indent(&self) -> (usize, bool) {
+        let tabs = self.indent_unit.contains('\t');
+        (if tabs { TAB_COLUMNS } else { self.indent_unit.chars().count() }, !tabs)
     }
 
     /// Switch to the caret and scroll position of a view. One the file wasn't in yet starts where the
@@ -819,17 +869,8 @@ impl Doc {
     }
 
     /// A language server's position: a line, and a column in UTF-16 units.
-    fn place(&self, (line, col): (u32, u32)) -> usize {
-        let Some(text) = self.buffer.rope().get_line(line as usize) else {
-            return self.buffer.len_chars();
-        };
-        let mut left = col as usize;
-        let chars = text.chars().take_while(|c| {
-            let fits = left >= c.len_utf16();
-            left = left.saturating_sub(c.len_utf16());
-            fits
-        });
-        cursor::pos(&self.buffer, line as usize, chars.count())
+    fn place(&self, at: (u32, u32)) -> usize {
+        edits::place(self.buffer.rope(), at)
     }
 
     /// The other way around: where `at` is for a language server.
@@ -986,6 +1027,24 @@ impl Doc {
     pub fn problems_in(&self, range: &Range<usize>) -> Vec<&Problem> {
         let touches = |at: &Range<usize>| at.start < range.end.max(range.start + 1) && at.end.max(at.start + 1) > range.start;
         self.problems.iter().filter(|q| touches(&q.0)).map(|q| &q.1).collect()
+    }
+
+    /// The problems at the caret or selection, or else the nearest one on the caret's line, with where each
+    /// is by now. The worst come first, and then those about the least code.
+    pub fn problems_here(&self) -> Vec<(Range<usize>, Problem)> {
+        let sel = self.sel.range();
+        let touches = |q: &&(Range<usize>, Problem)| q.0.start <= sel.end && q.0.end >= sel.start;
+        let mut here: Vec<_> = self.problems.iter().filter(touches).cloned().collect();
+        if !here.is_empty() {
+            here.sort_by_key(|q| (q.1.severity, q.0.len()));
+            return here;
+        }
+        let line = self.buffer.char_to_line(sel.end);
+        let on_line = self
+            .problems
+            .iter()
+            .filter(|q| q.1.severity != Severity::Hint && self.buffer.char_to_line(q.0.start) == line);
+        on_line.min_by_key(|q| q.0.start.abs_diff(sel.end)).cloned().into_iter().collect()
     }
 
     pub fn set_problems(&mut self, list: Vec<Problem>) {
@@ -1204,6 +1263,17 @@ impl Doc {
         self.after_move(false);
     }
 
+    /// Find out where a place near the caret is on screen, for a popup. The first call scrolls there. `None`
+    /// until it is known.
+    pub fn anchor_to(&mut self, at: usize) -> Option<Rect> {
+        if self.anchor != Some(at) {
+            self.anchor = Some(at);
+            self.anchor_at = None;
+            self.reveal = true;
+        }
+        self.anchor_at
+    }
+
     fn after_move(&mut self, keep_preferred: bool) {
         if !keep_preferred {
             self.preferred.clear();
@@ -1271,8 +1341,16 @@ impl Doc {
         (named && codecraft_model::File::is_code(self.lang)).then_some(word)
     }
 
-    /// Undo or redo, restoring the selection from that step.
+    /// Undo or redo. A step that is part of a change to several files is left to the app.
     pub fn undo(&mut self, redo: bool) {
+        match self.buffer.next_step(redo) {
+            Some(step) if self.shared.contains(&step) => self.together = Some(redo),
+            _ => self.undo_here(redo),
+        }
+    }
+
+    /// Undo or redo in this file, restoring the selection from that step.
+    pub fn undo_here(&mut self, redo: bool) {
         self.stops.clear();
         let sel = if redo { self.buffer.redo_all() } else { self.buffer.undo_all() };
         if let Some(sels) = sel {
@@ -1353,6 +1431,8 @@ pub struct Outcome {
     pub focused: bool,
     /// Go to the definition of the name at the caret.
     pub definition: bool,
+    /// Show what can be done about the problem at the caret.
+    pub fixes: bool,
 }
 
 /// Draw `doc` in the rest of `ui` and apply this frame's input to it. With `blocked` a dialog is
@@ -1501,7 +1581,10 @@ pub fn show(
                 doc.buffer.seal();
                 doc.picker = swatch;
             } else if in_gutter && resp.clicked() {
-                if pos.x >= gutter_x + NUM_W {
+                let bulb = main && doc.bulb == Some(line) && !doc.breakpoints.contains(&line);
+                if pos.x >= gutter_x + NUM_W && bulb {
+                    out.fixes = true;
+                } else if pos.x >= gutter_x + NUM_W {
                     if !doc.breakpoints.remove(&line) {
                         doc.breakpoints.insert(line);
                     }
@@ -1586,6 +1669,9 @@ pub fn show(
         let around = shown_lines.iter().position(|l| *l == caret_line);
         let around = around.and_then(|row| guides::current(&guides, row));
         let tips_for = tips.places(doc, main);
+        if main {
+            doc.anchor_at = None;
+        }
         for (at, (row, index)) in range.clone().zip(shown_lines).enumerate() {
             let row = Rect::from_min_size(pos2(rows.left(), line0_y + row as f32 * LINE_H), vec2(width, LINE_H));
             let y = row.center().y;
@@ -1692,6 +1778,10 @@ pub fn show(
                     *place = Some(Rect::from_x_y_ranges(x..=x, row.y_range()));
                 }
             }
+            if let Some(at) = doc.anchor.filter(|at| main && (start..next).contains(at) && clip_rect.y_range().contains(y)) {
+                let x = text_left + view.x((at - start).min(len));
+                doc.anchor_at = Some(Rect::from_x_y_ranges(x..=x, row.y_range()));
+            }
             if current && main && clip_rect.y_range().contains(y) {
                 let x = list.column().map(|col| text_left + view.x(col));
                 name = x.map(|x| Rect::from_x_y_ranges(x..=x, row.y_range()));
@@ -1738,6 +1828,10 @@ pub fn show(
             if doc.breakpoints.contains(&index) {
                 painter.circle_filled(mark.center(), 8.0, BREAKPOINT.gamma_multiply(0.18));
                 painter.circle_filled(mark.center(), 6.0, BREAKPOINT);
+            } else if main && doc.bulb == Some(index) {
+                let fill = if mark_hover { p.hover } else { Color32::TRANSPARENT };
+                painter.rect_filled(mark.shrink2(vec2(0.0, 2.0)), 4.0, fill);
+                icons::paint(ui, Icon::Bulb, mark.center(), 14.0, p.modified_text);
             } else if mark_hover {
                 painter.circle_filled(mark.center(), 6.0, BREAKPOINT.gamma_multiply(0.35));
             }
@@ -2323,6 +2417,7 @@ mod tests {
             message: message.to_owned(),
             source: String::new(),
             unused: false,
+            raw: serde_json::Value::Null,
         };
         let (x, bad) = (problem((1, 4), (1, 5), "x"), problem((0, 6), (0, 9), "bad"));
         doc.set_problems(vec![x.clone(), bad, problem((9, 0), (9, 4), "past the end")]);

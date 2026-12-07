@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
-use codecraft_lsp::{Can, Client, Completes, Event, Item, Location, Problem, Setup, Severity};
+use codecraft_lsp::{Can, Client, Completes, Edits, Event, Fix, Item, Location, Problem, Setup, Severity, Span};
 use codecraft_syntax::Lang;
+use codecraft_text::Rope;
+use serde_json::{Value, json};
 
 use crate::editor::Doc;
 use crate::setup::{self, Kind, Launch, Missing, Python};
@@ -26,6 +28,9 @@ fn environment(root: &Path) -> Environment {
     let changed = setup::packages_changed(&found);
     Some((found, changed))
 }
+
+/// A file for a server: where it is, its revision and text.
+type Known<'a> = (&'a Path, u64, &'a Rope);
 
 enum State {
     /// Not looked for yet.
@@ -103,7 +108,11 @@ pub struct Servers {
     root: PathBuf,
     /// The settings folder. `None` keeps everything in memory.
     dir: Option<PathBuf>,
-    list: [Server; 4],
+    list: [Server; 6],
+    /// Whether the files in a folder use a tool, as far as was looked.
+    used: HashMap<(Kind, PathBuf), bool>,
+    /// Files without a tab that a server has to know for a while.
+    extra: Option<(Kind, BTreeMap<PathBuf, Rope>)>,
     trusted: Vec<String>,
     /// Languages to never ask about, by name.
     skipped: Vec<String>,
@@ -141,6 +150,8 @@ impl Servers {
                 failed: None,
                 unused: None,
             }),
+            used: HashMap::new(),
+            extra: None,
             trusted: all("trust "),
             skipped: all("skip "),
             later: Vec::new(),
@@ -175,7 +186,7 @@ impl Servers {
 
     /// Every language and how far it is.
     pub fn status(&self) -> impl Iterator<Item = (Kind, Status)> {
-        self.list.iter().map(|s| {
+        self.list.iter().filter(|s| !s.kind.is_tool()).map(|s| {
             let status = match (&s.state, &s.failed) {
                 (State::Installing(_), _) => Status::Installing,
                 (State::Removing(_), _) => Status::Removing,
@@ -202,8 +213,41 @@ impl Servers {
         self.dir.as_ref().map(|d| d.join("servers"))
     }
 
-    /// What to ask or say above a file in `kind`.
-    pub fn bar(&self, kind: Kind, path: &Path) -> Option<Bar> {
+    /// What to ask or say above a file, and what that is about.
+    pub fn notice(&self, lang: Lang, path: &Path) -> Option<(Kind, Bar)> {
+        let of = |kind: Kind| Some((kind, self.bar(kind, path)?));
+        // Tools only need to know whether the folder is trusted.
+        let tool = || Kind::tool(lang).filter(|k| self.uses(*k, path)).and_then(of);
+        Kind::of(lang).and_then(of).or_else(|| tool().filter(|b| b.1 == Bar::Trust))
+    }
+
+    /// Whether the project uses a tool for a file.
+    fn uses(&self, kind: Kind, path: &Path) -> bool {
+        let folder = path.parent().unwrap_or(path).to_path_buf();
+        self.used.get(&(kind, folder)).copied().unwrap_or(false)
+    }
+
+    fn look_for_tools(&mut self, tabs: &[Doc]) {
+        for (kind, path) in tabs.iter().filter_map(|t| Kind::tool(t.lang).zip(t.path())) {
+            let folder = path.parent().unwrap_or(path);
+            if covers(&self.root, path) && !self.used.contains_key(&(kind, folder.to_path_buf())) {
+                let used = kind.used(&self.root, folder);
+                self.used.insert((kind, folder.to_path_buf()), used);
+            }
+        }
+    }
+
+    /// Look again which tools the project has.
+    pub fn check_tools(&mut self) {
+        self.used.clear();
+        for server in self.list.iter_mut().filter(|s| s.kind.is_tool()) {
+            if matches!(server.state, State::Missing(_)) {
+                server.state = State::New;
+            }
+        }
+    }
+
+    fn bar(&self, kind: Kind, path: &Path) -> Option<Bar> {
         let server = self.list.iter().find(|s| s.kind == kind)?;
         if !covers(&self.root, path) {
             return None;
@@ -264,6 +308,7 @@ impl Servers {
 
     /// Ask everything again and start over.
     pub fn restart(&mut self) -> std::io::Result<()> {
+        self.used.clear();
         self.later.clear();
         self.trust_later = false;
         self.list.iter_mut().for_each(Server::reset);
@@ -277,18 +322,129 @@ impl Servers {
         let mut changed = BTreeSet::new();
         let mut note = None;
         let (folder, trusted, look) = (self.folder(), self.is_trusted(), self.look);
-        for server in &mut self.list {
-            if look && matches!(server.state, State::New) {
-                server.find(&folder, ctx);
+        self.look_for_tools(tabs);
+        for n in 0..self.list.len() {
+            let kind = self.list[n].kind;
+            let ours = tabs.iter().filter_map(|t| Some((t.path()?, t)));
+            let ours = ours.filter(|(path, t)| covers(&self.root, path) && self.is_for(kind, t.lang, path));
+            let mut ours: Vec<Known> = ours.map(|(path, t)| (path, t.buffer.revision(), t.buffer.rope())).collect();
+            if let Some((_, extra)) = self.extra.as_ref().filter(|e| e.0 == kind) {
+                let open: Vec<&Path> = ours.iter().map(|o| o.0).collect();
+                ours.extend(
+                    extra
+                        .iter()
+                        .filter(|e| !open.contains(&e.0.as_path()))
+                        .map(|(path, text)| (path.as_path(), 0, text)),
+                );
             }
-            let ours = tabs.iter().filter(|t| Kind::of(t.lang) == Some(server.kind));
-            let ours = ours.filter_map(|t| Some((t.path()?, t)));
-            let ours: Vec<(&Path, &Doc)> = ours.filter(|t| covers(&self.root, t.0)).collect();
-            server.step(&folder, &self.root, trusted && server.failed.is_none(), !ours.is_empty(), &mut changed, ctx);
+            let server = &mut self.list[n];
+            if look && !kind.is_tool() && matches!(server.state, State::New) {
+                server.find(&folder, &self.root, ctx);
+            }
+            let worked = server.failed.is_none();
+            server.step(&folder, &self.root, trusted && worked, !ours.is_empty(), &mut changed, ctx);
             server.hear(&self.root, &mut changed, &mut note, &mut self.answers);
             server.tell(&ours);
+            // The languages have a bar for this.
+            if let Some(why) = server.failed.as_ref().filter(|_| worked && kind.is_tool()) {
+                note = Some(format!("What runs {} {why}", kind.name()));
+            }
         }
         (changed, note)
+    }
+
+    fn is_for(&self, kind: Kind, lang: Lang, path: &Path) -> bool {
+        if kind.is_tool() {
+            Kind::tool(lang) == Some(kind) && self.uses(kind, path)
+        } else {
+            Kind::of(lang) == Some(kind)
+        }
+    }
+
+    /// The servers for a file, the project's own tools first.
+    pub fn kinds(&self, doc: &Doc) -> Vec<Kind> {
+        let Some(path) = doc.path() else { return Vec::new() };
+        let all = [Kind::tool(doc.lang), Kind::of(doc.lang)].into_iter().flatten();
+        all.filter(|k| self.is_for(*k, doc.lang, path)).collect()
+    }
+
+    /// Whether a server will know a file in a moment.
+    pub fn is_starting(&self, kind: Kind, doc: &Doc) -> bool {
+        let Some(server) = self.list.iter().find(|s| s.kind == kind && s.failed.is_none()) else {
+            return false;
+        };
+        let soon = match &server.state {
+            State::New | State::Looking(_) | State::Found(_) | State::Preparing(..) => true,
+            State::Running(..) => server.can.is_none(),
+            _ => false,
+        };
+        soon && self.is_trusted() && doc.path().is_some_and(|p| covers(&self.root, p))
+    }
+
+    /// What one of the servers of a file can do, once it knows the file.
+    pub fn can_in(&self, kind: Kind, doc: &Doc) -> Option<&Can> {
+        let (server, _) = self.running(kind)?;
+        server.can.as_ref().filter(|_| doc.path().is_some_and(|p| server.open.contains_key(p)))
+    }
+
+    /// Ask what can be done at a place, about `problem` or in general. With `only`, just for that kind.
+    pub fn fixes(&self, kind: Kind, doc: &Doc, at: &std::ops::Range<usize>, problem: Option<&Problem>, only: Option<&str>) -> Option<u64> {
+        self.can_in(kind, doc).filter(|c| c.fixes)?;
+        let (server, client) = self.running(kind)?;
+        let path = doc.path()?;
+        let span = (doc.server_place(at.start), doc.server_place(at.end));
+        let mut about = Vec::new();
+        if let Some(problem) = problem {
+            // Each only knows its own.
+            server.problems.get(path)?.iter().find(|q| q.raw == problem.raw)?;
+            let mut raw = problem.raw.clone();
+            let place = |at: (u32, u32)| json!({ "line": at.0, "character": at.1 });
+            raw["range"] = json!({ "start": place(span.0), "end": place(span.1) });
+            about.push(raw);
+        }
+        Some(client.fixes(path, span, &about, only))
+    }
+
+    /// Ask for what a fix changes, if the server tells that later.
+    pub fn resolve_fix(&self, kind: Kind, fix: &Fix) -> Option<u64> {
+        let (server, client) = self.running(kind)?;
+        server.can.as_ref().filter(|c| c.fixes_later).map(|_| client.resolve_fix(fix))
+    }
+
+    /// Let a server run one of its commands.
+    pub fn run(&self, kind: Kind, name: &str, arguments: &Value) -> Option<u64> {
+        let (server, client) = self.running(kind)?;
+        let known = server.can.as_ref()?.commands.iter().any(|c| c == name);
+        known.then(|| client.run(name, arguments))
+    }
+
+    /// Tell whether the changes a server asked for were made.
+    pub fn applied(&self, kind: Kind, id: Value, applied: bool) {
+        if let Some((_, client)) = self.running(kind) {
+            client.applied(id, applied);
+        }
+    }
+
+    /// Ask for a file to be formatted, or a part of it.
+    pub fn format(&self, kind: Kind, doc: &Doc, part: Option<Span>) -> Option<u64> {
+        self.can_in(kind, doc).filter(|c| if part.is_some() { c.format_part } else { c.format })?;
+        let (tab, spaces) = doc.indent();
+        Some(self.running(kind)?.1.format(doc.path()?, part, tab, spaces))
+    }
+
+    /// Ask whether the name at the caret can be changed, if the server can tell.
+    pub fn can_rename(&self, doc: &Doc) -> Option<(Kind, u64)> {
+        self.ask(doc, |c| c.can_rename, |client, path| client.can_rename(path, doc.server_place(doc.sel.head)))
+    }
+
+    /// Give the thing at a place in a file that the server knows another name.
+    pub fn rename(&self, kind: Kind, path: &Path, at: (u32, u32), name: &str) -> Option<u64> {
+        Some(self.running(kind)?.1.rename(path, at, name))
+    }
+
+    /// Let a server know files that have no tab, until the next call.
+    pub fn know(&mut self, files: Option<(Kind, BTreeMap<PathBuf, Rope>)>) {
+        self.extra = files;
     }
 
     fn running(&self, kind: Kind) -> Option<(&Server, &Client)> {
@@ -300,8 +456,7 @@ impl Servers {
 
     /// What the server of a file can do, if there is one that knows the file.
     pub fn can(&self, doc: &Doc) -> Option<&Can> {
-        let (server, _) = self.running(Kind::of(doc.lang)?)?;
-        server.can.as_ref().filter(|_| doc.path().is_some_and(|p| server.open.contains_key(p)))
+        self.can_in(Kind::of(doc.lang)?, doc)
     }
 
     /// Ask the server of a file something, if it `can`. The answer has the same number.
@@ -397,7 +552,11 @@ impl Servers {
     }
 
     /// Files changed on disk.
-    pub fn files_changed(&self, paths: &BTreeSet<PathBuf>) {
+    pub fn files_changed(&mut self, paths: &BTreeSet<PathBuf>) {
+        let sets_up = |p: &PathBuf| ["package.json", "pyproject.toml", "ruff.toml", ".ruff.toml"].iter().any(|n| p.ends_with(n));
+        if paths.iter().any(sets_up) {
+            self.check_tools();
+        }
         for server in &self.list {
             let State::Running(_, client, _) = &server.state else { continue };
             client.files_changed(paths);
@@ -472,9 +631,9 @@ impl Server {
         self.crashes.clear();
     }
 
-    fn find(&mut self, folder: &Option<PathBuf>, ctx: &egui::Context) {
-        let (kind, folder) = (self.kind, folder.clone());
-        self.state = State::Looking(later(ctx, move || kind.find(folder.as_deref())));
+    fn find(&mut self, folder: &Option<PathBuf>, root: &Path, ctx: &egui::Context) {
+        let (kind, folder, root) = (self.kind, folder.clone(), root.to_path_buf());
+        self.state = State::Looking(later(ctx, move || kind.find(folder.as_deref(), &root)));
     }
 
     /// Get closer to running when it is needed, and stop when it isn't.
@@ -489,7 +648,7 @@ impl Server {
             }
         }
         if needed && matches!(self.state, State::New) {
-            self.find(folder, ctx);
+            self.find(folder, root, ctx);
         }
         self.state = match std::mem::replace(&mut self.state, State::New) {
             State::Looking(rx) => match rx.try_recv() {
@@ -566,7 +725,21 @@ impl Server {
         for event in events.try_iter() {
             match event {
                 Event::Ready(can) => self.can = Some(can),
-                Event::Items(..) | Event::Item(..) | Event::Hover(..) | Event::Calls(..) => answers.push((self.kind, event)),
+                Event::Fixes(id, all) => {
+                    let ours = |mut fix: Fix| {
+                        fix.edits = fix.edits.map(|e| changed_under(root, e));
+                        fix
+                    };
+                    answers.push((self.kind, Event::Fixes(id, all.into_iter().map(ours).collect())));
+                }
+                Event::Fix(id, mut found) => {
+                    if let Ok(fix) = &mut found {
+                        fix.edits = fix.edits.take().map(|e| changed_under(root, e));
+                    }
+                    answers.push((self.kind, Event::Fix(id, found)));
+                }
+                Event::Renamed(id, edits) => answers.push((self.kind, Event::Renamed(id, edits.map(|e| changed_under(root, e))))),
+                Event::Apply(id, edits) => answers.push((self.kind, Event::Apply(id, changed_under(root, edits)))),
                 Event::Places(id, found) => {
                     let ours = |mut at: Location| {
                         at.path = under(root, &at.path).unwrap_or(at.path);
@@ -591,6 +764,8 @@ impl Server {
                     changed.insert(path);
                 }
                 Event::Stopped(why) => stopped = Some((launch.clone(), why)),
+                // The rest are answers.
+                event => answers.push((self.kind, event)),
             }
         }
         let Some((launch, why)) = stopped else { return };
@@ -607,18 +782,17 @@ impl Server {
         }
     }
 
-    fn tell(&mut self, tabs: &[(&Path, &Doc)]) {
+    fn tell(&mut self, files: &[Known]) {
         let State::Running(_, client, _) = &self.state else { return };
-        for (path, doc) in tabs {
-            let (revision, text) = (doc.buffer.revision(), doc.buffer.rope());
+        for &(path, revision, text) in files {
             match self.open.insert(path.to_path_buf(), revision) {
                 None => client.open(path, self.kind.language(path), revision, text.clone()),
                 Some(known) if known != revision => client.change(path, revision, text.clone()),
                 Some(_) => {}
             }
         }
-        if self.open.len() > tabs.len() {
-            let closed: Vec<PathBuf> = self.open.keys().filter(|p| tabs.iter().all(|t| t.0 != *p)).cloned().collect();
+        if self.open.len() > files.len() {
+            let closed: Vec<PathBuf> = self.open.keys().filter(|p| files.iter().all(|f| f.0 != *p)).cloned().collect();
             for path in closed {
                 self.open.remove(&path);
                 client.close(&path);
@@ -633,6 +807,16 @@ fn same(a: &Problem, b: &Problem) -> bool {
         return false;
     };
     a.start == b.start && x.1 == y.1 && x.0 != y.0
+}
+
+/// The same changes, to files written the way `root` is.
+fn changed_under(root: &Path, mut edits: Edits) -> Edits {
+    for (path, _) in &mut edits.files {
+        if let Some(ours) = under(root, path) {
+            *path = ours;
+        }
+    }
+    edits
 }
 
 /// `path` written the way `root` is, when it is in there. Servers may change the case of the drive letter.
@@ -689,6 +873,7 @@ mod tests {
             message: String::new(),
             source: source.to_owned(),
             unused: false,
+            raw: Value::Null,
         };
         let first = problem(1, "rust-analyzer E0308");
         let others = [

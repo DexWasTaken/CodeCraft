@@ -194,13 +194,16 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 - **Explain popup:** a `raised` popup under the name (above it when there is more room), at most 560px wide and 320px high, then it scrolls. Problems come first, then a `line` divider, the type as coloured code, and the documentation.
 - **Parameter popup:** a small `raised` popup above the call, in the code font. Text is `muted`; the parameter at the caret is in `text` with an underline.
 - **Language bar:** a `raised` strip under the breadcrumbs that says what is missing and from where it comes, with the main answer in `select` and the others plain. It never covers code and never takes the keyboard.
-- **Quick-fix popup:** the reason on top, then options with icons; the selected option uses `select`; a key-hint footer.
+- **Quick-fix popup:** the reason on top in `muted`, at most three lines, then 26px options with icons: a yellow bulb for a fix, a file for another way to write the code, a minus for hiding the problem. At most ten, then it scrolls. The selected option uses `select`; a key-hint footer.
+- **Quick-fix bulb:** in the marker column of the caret's line, 14px in the yellow for text. A breakpoint there wins.
+- **Rename field:** a small `raised` popup under the name with one field in the code font, the old name selected. A key hint below it makes room for what is wrong with the new name.
+- **Rename preview:** a 760px dialog. Files and, indented under them, the lines that change, each with a checkbox. In a line the old text is `muted` and struck through, and the new text follows on a soft `indicator` background. Only Rename is filled with `select`.
 - **Tool-window stripes:** 30px icon buttons; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour.
 - **Theme menu:** "Theme" and "Corners" groups of radio items, with swatches or a corner preview on each row, then **More…**.
 - **Welcome screen:** fills the window when nothing is open, and for New project and Clone over an open project (Back or Escape returns). A 230px list on the shell with 30px rows, next to one island. Projects are 50px rows with a 30px initials badge; without any there are 56px tiles in the middle. Forms are at most 760px wide, with 80px labels, and fields and checkboxes get a `line` border.
 - **Start screen:** shown in a project without an open file. The mark as a faint `line_soft` shape, then rows with an icon, a name and its keys in boxes. The mark goes when there is little room.
 - **Settings tab:** a tab in the editor area with three pages, picked with the buttons at its top.
-- **Editor page:** checkboxes with a `muted` line under each that says what it does. Switches for how the editor shows code go here.
+- **Editor page:** checkboxes with a `muted` line under each that says what it does. Switches for how the editor shows code, and for what saving does to a file, go here.
 - **Languages page:** one `panel` card per language with what it finds, its state and one button. Only Install is filled with `select`.
 - **Appearance page:** corners, theme cards, text colour cards and a live code preview.
 

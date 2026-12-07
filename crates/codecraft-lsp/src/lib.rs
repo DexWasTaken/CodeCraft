@@ -2,11 +2,13 @@
 //! with them. One thread writes to it and one reads from it, so nothing here makes the caller wait.
 
 mod about;
+mod edits;
 mod items;
 mod text;
 mod uri;
 
 pub use about::{Call, Calls, Location};
+pub use edits::{Edits, Fix, TextEdits};
 pub use items::{Item, ItemKind, Items, Span};
 pub use uri::{from_uri, to_uri};
 
@@ -27,6 +29,12 @@ const ITEM: &str = "item";
 const HOVER: &str = "hover";
 const CALLS: &str = "calls";
 const PLACES: &str = "places";
+const FIXES: &str = "fixes";
+const FIX: &str = "fix";
+const RUN: &str = "run";
+const FORMAT: &str = "format";
+const NAME: &str = "name";
+const RENAME: &str = "rename";
 /// Larger messages than this can only be a mistake.
 const MAX_MESSAGE: usize = 256 * 1024 * 1024;
 /// How long a server gets to stop by itself.
@@ -54,6 +62,8 @@ pub struct Problem {
     pub source: String,
     /// The code there isn't used.
     pub unused: bool,
+    /// As the server wrote it, to ask for fixes with.
+    pub raw: Value,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +80,20 @@ pub enum Event {
     Calls(u64, Option<Calls>),
     /// The answer to [`Client::definition`] or [`Client::usages`], or `None` when it couldn't be answered.
     Places(u64, Option<Vec<Location>>),
+    /// The answer to [`Client::fixes`].
+    Fixes(u64, Vec<Fix>),
+    /// The answer to [`Client::resolve_fix`], or why there is none.
+    Fix(u64, Result<Box<Fix>, String>),
+    /// What [`Client::run`] asked for is done, or why not.
+    Ran(u64, Result<(), String>),
+    /// The answer to [`Client::format`]. `Ok(None)` when the server doesn't format this file.
+    Formatted(u64, Result<Option<TextEdits>, String>),
+    /// The answer to [`Client::can_rename`]: where the name is, or `Ok(None)` to find it ourselves.
+    Named(u64, Result<Option<Span>, String>),
+    /// The answer to [`Client::rename`].
+    Renamed(u64, Result<Edits, String>),
+    /// The server wants this changed. It waits for [`Client::applied`] with the same value.
+    Apply(Value, Edits),
     /// Everything wrong with a file, in place of what was known before.
     Problems(PathBuf, Vec<Problem>),
     /// What the server is busy with.
@@ -89,6 +113,17 @@ pub struct Can {
     pub calls: Option<String>,
     pub definition: bool,
     pub usages: bool,
+    pub fixes: bool,
+    /// It works a fix out once it is picked.
+    pub fixes_later: bool,
+    /// What it can run for a fix.
+    pub commands: Vec<String>,
+    pub format: bool,
+    /// Format only a part of a file.
+    pub format_part: bool,
+    pub rename: bool,
+    /// Say whether something can get another name.
+    pub can_rename: bool,
 }
 
 /// What a server can do to complete names.
@@ -172,6 +207,9 @@ impl Client {
                 "capabilities": {
                     "general": { "positionEncodings": ["utf-16"] },
                     "workspace": {
+                        "applyEdit": true,
+                        "workspaceEdit": { "documentChanges": true },
+                        "executeCommand": {},
                         "configuration": true,
                         "workspaceFolders": true,
                         "didChangeConfiguration": { "dynamicRegistration": true },
@@ -203,8 +241,18 @@ impl Client {
                         },
                         "definition": { "linkSupport": true },
                         "references": {},
+                        "codeAction": {
+                            "isPreferredSupport": true,
+                            "disabledSupport": true,
+                            "dataSupport": true,
+                            "resolveSupport": { "properties": ["edit", "command"] },
+                            "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["quickfix", "refactor", "refactor.rewrite", "source", "source.fixAll"] } }
+                        },
+                        "formatting": {},
+                        "rangeFormatting": {},
+                        "rename": { "prepareSupport": true, "prepareSupportDefaultBehavior": 1 },
                         "synchronization": { "didSave": true },
-                        "publishDiagnostics": { "relatedInformation": true, "versionSupport": true, "tagSupport": { "valueSet": [1, 2] } }
+                        "publishDiagnostics": { "relatedInformation": true, "versionSupport": true, "tagSupport": { "valueSet": [1, 2] }, "dataSupport": true }
                     },
                     "window": { "workDoneProgress": true }
                 }
@@ -320,6 +368,57 @@ impl Client {
         self.ask(PLACES, "textDocument/references", params)
     }
 
+    /// Ask what can be done to the code in a range about some problems there, as the server wrote them.
+    /// `only` one kind of fix if that is all that's wanted.
+    pub fn fixes(&self, path: &Path, at: Span, problems: &[Value], only: Option<&str>) -> u64 {
+        let mut context = json!({ "diagnostics": problems, "triggerKind": 1 });
+        if let Some(only) = only {
+            context["only"] = json!([only]);
+        }
+        let params = json!({ "textDocument": { "uri": to_uri(path) }, "range": range(at), "context": context });
+        self.ask(FIXES, "textDocument/codeAction", params)
+    }
+
+    /// Ask for the changes a fix makes.
+    pub fn resolve_fix(&self, fix: &Fix) -> u64 {
+        self.ask(FIX, "codeAction/resolve", fix.raw.clone())
+    }
+
+    /// Let the server do something. What it changes comes as [`Event::Apply`].
+    pub fn run(&self, name: &str, arguments: &Value) -> u64 {
+        self.ask(RUN, "workspace/executeCommand", json!({ "command": name, "arguments": arguments }))
+    }
+
+    /// Whether what came with [`Event::Apply`] was changed.
+    pub fn applied(&self, id: Value, applied: bool) {
+        self.send(Out::Message(json!({ "jsonrpc": "2.0", "id": id, "result": { "applied": applied } })));
+    }
+
+    /// Ask for the changes that format a file, or only `part` of it. `tab` is how wide an indent is, and
+    /// `spaces` whether it is made of them.
+    pub fn format(&self, path: &Path, part: Option<Span>, tab: usize, spaces: bool) -> u64 {
+        let mut params = json!({ "textDocument": { "uri": to_uri(path) }, "options": { "tabSize": tab, "insertSpaces": spaces } });
+        match part {
+            Some(part) => {
+                params["range"] = range(part);
+                self.ask(FORMAT, "textDocument/rangeFormatting", params)
+            }
+            None => self.ask(FORMAT, "textDocument/formatting", params),
+        }
+    }
+
+    /// Ask whether the name at a place can be changed.
+    pub fn can_rename(&self, path: &Path, at: (u32, u32)) -> u64 {
+        self.ask(NAME, "textDocument/prepareRename", place(path, at))
+    }
+
+    /// Ask for the changes that give the name at a place another one, everywhere.
+    pub fn rename(&self, path: &Path, at: (u32, u32), name: &str) -> u64 {
+        let mut params = place(path, at);
+        params["newName"] = json!(name);
+        self.ask(RENAME, "textDocument/rename", params)
+    }
+
     /// Files that were made, written or deleted.
     pub fn files_changed(&self, paths: &BTreeSet<PathBuf>) {
         if !paths.is_empty() {
@@ -331,6 +430,11 @@ impl Client {
 /// A line and a column in UTF-16 units, the way servers are told.
 fn place(path: &Path, (line, character): (u32, u32)) -> Value {
     json!({ "textDocument": { "uri": to_uri(path) }, "position": { "line": line, "character": character } })
+}
+
+fn range((start, end): Span) -> Value {
+    let at = |(line, character): (u32, u32)| json!({ "line": line, "character": character });
+    json!({ "start": at(start), "end": at(end) })
 }
 
 /// Give the server a moment to stop, then make it.
@@ -467,6 +571,7 @@ impl Reader {
             let id = message.get("id").cloned();
             let params = &message["params"];
             match (message["method"].as_str(), id) {
+                (Some("workspace/applyEdit"), Some(id)) => (self.events)(Event::Apply(id, edits::edits(&params["edit"]))),
                 (Some(method), Some(id)) => {
                     let answer = match self.answer(method, params) {
                         Some(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
@@ -493,6 +598,27 @@ impl Reader {
         let Some((what, id)) = id.split_once(' ').and_then(|(what, id)| Some((what, id.parse().ok()?))) else {
             return;
         };
+        // Either a result or why there is none.
+        let known = || message.get("result").map_or_else(|| Err(why(&message["error"]["message"])), Ok);
+        match what {
+            FIXES => {
+                let list = message["result"].take();
+                let list = if let Value::Array(list) = list { list } else { Vec::new() };
+                return (self.events)(Event::Fixes(id, list.into_iter().filter_map(edits::fix).collect()));
+            }
+            FIX => {
+                let fix = known().and_then(|r| edits::fix(r.clone()).ok_or_else(String::new));
+                return (self.events)(Event::Fix(id, fix.map(Box::new)));
+            }
+            RUN => return (self.events)(Event::Ran(id, known().map(|_| ()))),
+            FORMAT => {
+                let edits = known().map(|r| r.is_array().then(|| edits::text_edits(r)));
+                return (self.events)(Event::Formatted(id, edits));
+            }
+            NAME => return (self.events)(Event::Named(id, known().and_then(edits::renamed))),
+            RENAME => return (self.events)(Event::Renamed(id, known().map(edits::edits))),
+            _ => {}
+        }
         let result = message.get_mut("result").map(Value::take);
         match (what, result) {
             (ITEMS, result) => (self.events)(Event::Items(id, result.map(items::items))),
@@ -532,6 +658,16 @@ impl Reader {
                 .then(|| characters(calls, "triggerCharacters") + &characters(calls, "retriggerCharacters")),
             definition: can("definitionProvider"),
             usages: can("referencesProvider"),
+            fixes: can("codeActionProvider"),
+            fixes_later: capabilities["codeActionProvider"]["resolveProvider"] == true,
+            commands: {
+                let all = capabilities["executeCommandProvider"]["commands"].as_array().into_iter().flatten();
+                all.map(text_of).collect()
+            },
+            format: can("documentFormattingProvider"),
+            format_part: can("documentRangeFormattingProvider"),
+            rename: can("renameProvider"),
+            can_rename: capabilities["renameProvider"]["prepareProvider"] == true,
         }));
     }
 
@@ -544,7 +680,6 @@ impl Reader {
             }
             "workspace/workspaceFolders" => Some(self.folders.clone()),
             "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => Some(Value::Null),
-            "workspace/applyEdit" => Some(json!({ "applied": false })),
             _ => None,
         }
     }
@@ -580,6 +715,13 @@ impl Reader {
 
 fn text_of(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
+}
+
+/// The part of an error that is about the user's question, on one line.
+fn why(message: &Value) -> String {
+    let text = text_of(message);
+    let text = text.split_once("failed with message: ").map_or(text.as_str(), |t| t.1);
+    text.lines().next().unwrap_or_default().trim().chars().take(200).collect()
 }
 
 /// `a.b` in the settings, or all of them for an empty name.
@@ -632,6 +774,7 @@ fn problem(value: &Value) -> Option<Problem> {
         message: text_of(&value["message"]).trim().to_owned(),
         source: format!("{} {code}", text_of(&value["source"])).trim().to_owned(),
         unused: value["tags"].as_array().is_some_and(|t| t.contains(&json!(1))),
+        raw: value.clone(),
     })
 }
 
@@ -730,6 +873,32 @@ mod tests {
         let completes = &can.completes;
         assert_eq!((completes.names, completes.more, completes.after.as_str()), (true, true, ".<"));
         assert_eq!((items.list[0].label.as_str(), item.detail.as_str()), ("a", "b"));
+    }
+
+    #[test]
+    fn says_why_something_did_not_work() {
+        let failed = |id: &str, text: &str| json!({ "id": id, "error": { "code": 1, "message": text } });
+        let (answers, events, _) = hear(&[
+            failed(
+                "name 1",
+                "Request textDocument/prepareRename failed with message: You cannot rename this.\nat x",
+            ),
+            failed("rename 2", "no"),
+            json!({ "id": "format 3", "result": null }),
+            json!({ "id": "format 4", "result": [] }),
+            json!({ "id": "fixes 5", "result": null }),
+            json!({ "id": 9, "method": "workspace/applyEdit", "params": { "edit": {} } }),
+        ]);
+        let expected = [
+            Event::Named(1, Err("You cannot rename this.".into())),
+            Event::Renamed(2, Err("no".into())),
+            Event::Formatted(3, Ok(None)),
+            Event::Formatted(4, Ok(Some(Vec::new()))),
+            Event::Fixes(5, Vec::new()),
+            Event::Apply(json!(9), Edits::default()),
+        ];
+        assert_eq!(events, expected);
+        assert!(answers.is_empty(), "the app answers once the changes are in");
     }
 
     #[test]
