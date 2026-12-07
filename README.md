@@ -1,6 +1,50 @@
+<div align="center">
+
+<img src="assets/icon/icon-tile.png" alt="" width="128">
+
 # CodeCraft
 
-A native IDE in Rust + egui with the JetBrains-style tool-window layout, built for daily TypeScript/JavaScript and Python work. Working title.
+**A fast, native IDE for TypeScript, JavaScript and Python, built in Rust.**
+
+The layout and keys of a JetBrains-style IDE, in one small program that opens in a blink.
+
+[![Release](https://img.shields.io/github/v/release/DexWasTaken/CodeCraft?color=0E8C60)](https://github.com/DexWasTaken/CodeCraft/releases/latest)
+![Runs on Windows 10 and 11](https://img.shields.io/badge/runs_on-Windows_10_%C2%B7_11-0E8C60)
+[![MIT licence](https://img.shields.io/badge/licence-MIT-0E8C60)](LICENSE)
+
+**[Download for Windows](https://github.com/DexWasTaken/CodeCraft/releases/latest)**
+
+<img src="design/screenshots/readme/dark.png" alt="CodeCraft with a TypeScript file open, the project at the left and the output of a run below">
+
+</div>
+
+| See what you changed | Find anything |
+|---|---|
+| ![Two versions of a file side by side, with the Git window at the left](design/screenshots/readme/forest.png) | ![A search box with symbols, files and text that match](design/screenshots/readme/light.png) |
+
+- **Understands your code:** errors as you type, completion, go to definition, find usages, rename and quick fixes
+- **Find anything:** press Shift twice for files, symbols, actions and text
+- **Git built in:** commit, push, pull, branches and a side-by-side diff
+- **Run and Terminal windows:** start a file or a `package.json` script with one key
+- **Yours to style:** see below
+
+It also works with Rust, HTML, CSS and JSON, and colours SCSS, Less, TOML, XML and Markdown. There is no debugger or test runner yet.
+
+## Make it yours
+
+![The same window in all 11 themes and one of your own](design/screenshots/readme/themes.png)
+
+- **11 themes**, from Black to Paper, and one with high contrast
+- **Your own themes:** copy any theme, then change every colour of the window and watch it happen
+- **Text colours apart from the theme:** 9 sets for code that go with any theme, or your own
+- **Corners:** square, standard or rounded, or set them with two sliders
+- **Share them:** a theme is one small file
+
+| Every colour of your own theme | Text colours for any theme |
+|---|---|
+| ![The settings with a list of colours to change](design/screenshots/readme/own-theme.png) | ![The settings with sets of text colours](design/screenshots/readme/text-colours.png) |
+
+## About the project
 
 - [PLAN.md](PLAN.md): architecture, milestones, risks
 - [PRODUCT.md](PRODUCT.md): who it is for and what it must do
