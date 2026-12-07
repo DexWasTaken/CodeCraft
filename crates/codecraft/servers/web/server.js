@@ -236,6 +236,33 @@ function complete(document, position) {
   }
 }
 
+function explainStyles(document, language, position) {
+  const service = styles[language];
+  return service.doHover(document, position, service.parseStylesheet(document));
+}
+
+/** What is known about the name at a place. */
+function explain(document, position) {
+  if (document.getText().length > MAX_TEXT) {
+    return null;
+  }
+  switch (document.languageId) {
+    case 'html': {
+      const at = document.offsetAt(position);
+      const part = embedded(document).find((one) => one.start <= at && at <= one.end);
+      if (part?.kind === 'css') {
+        return explainStyles(only(document, [part], 'css'), 'css', position);
+      }
+      return part ? null : pages.doHover(document, position, pages.parseHTMLDocument(document));
+    }
+    case 'json':
+    case 'jsonc':
+      return data.doHover(document, position, data.parseJSONDocument(document));
+    default:
+      return explainStyles(document, document.languageId, position);
+  }
+}
+
 const waiting = new Map();
 
 function checkSoon(document) {
@@ -258,12 +285,17 @@ function checkSoon(document) {
 connection.onInitialize(() => ({
   capabilities: {
     textDocumentSync: TextDocumentSyncKind.Incremental,
+    hoverProvider: true,
     completionProvider: { triggerCharacters: ['<', '/', '"', '=', ':', '-', '@', '#', '.'] },
   },
 }));
 connection.onCompletion(({ textDocument, position }) => {
   const document = documents.get(textDocument.uri);
   return document ? complete(document, position) : null;
+});
+connection.onHover(({ textDocument, position }) => {
+  const document = documents.get(textDocument.uri);
+  return document ? explain(document, position) : null;
 });
 // A schema in the project may have changed.
 connection.onDidChangeWatchedFiles(({ changes }) => {

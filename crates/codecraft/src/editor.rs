@@ -23,6 +23,7 @@ use crate::guides;
 use crate::icons::{self, Icon};
 use crate::problems;
 use crate::snippet::Snippet;
+use crate::tips::Tips;
 
 pub const LINE_H: f32 = 22.0;
 // Gutter columns, left to right: line number, breakpoint, fold, change bar.
@@ -165,7 +166,7 @@ pub struct Doc {
     /// What is wrong, in order, and where that is by now.
     problems: Vec<(Range<usize>, Problem)>,
     /// The view the fields from `sel` to `picker` are for, and those of the other views the file was in.
-    side: usize,
+    pub side: usize,
     away: Vec<(usize, Side)>,
     pub sel: Selection,
     /// More carets, oldest first. `sel` is the newest.
@@ -981,6 +982,12 @@ impl Doc {
         true
     }
 
+    /// The problems that touch a range.
+    pub fn problems_in(&self, range: &Range<usize>) -> Vec<&Problem> {
+        let touches = |at: &Range<usize>| at.start < range.end.max(range.start + 1) && at.end.max(at.start + 1) > range.start;
+        self.problems.iter().filter(|q| touches(&q.0)).map(|q| &q.1).collect()
+    }
+
     pub fn set_problems(&mut self, list: Vec<Problem>) {
         let placed = list.into_iter().map(|q| {
             let start = self.place(q.start);
@@ -1247,7 +1254,7 @@ impl Doc {
     }
 
     /// The name around `at`, in languages where its definition can be looked up.
-    fn name_at(&self, at: usize) -> Option<Range<usize>> {
+    pub fn name_at(&self, at: usize) -> Option<Range<usize>> {
         let mut word = cursor::word_at(&self.buffer, at);
         if matches!(self.lang, Lang::Html | Lang::Css) {
             // `nav-bar` is one name there.
@@ -1350,7 +1357,7 @@ pub struct Outcome {
 
 /// Draw `doc` in the rest of `ui` and apply this frame's input to it. With `blocked` a dialog is
 /// open and the keyboard belongs to it; `main` is the side that gets it back. `matches` are the search
-/// results to highlight, in order. `list` completes names in the main side, and `guides` shows indent lines.
+/// results to highlight, in order. `list` completes names in the main side, `tips` explains them, and `guides` shows indent lines.
 #[expect(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
@@ -1358,6 +1365,7 @@ pub fn show(
     p: &Palette,
     clip: &mut LineClip,
     list: &mut Complete,
+    tips: &mut Tips,
     matches: &[Range<usize>],
     guides: bool,
     blocked: bool,
@@ -1398,13 +1406,16 @@ pub fn show(
                 },
             )
         });
-        keyboard(ui, doc, clip, list, &mut out);
+        keyboard(ui, doc, clip, list, tips, &mut out);
     }
     if main && (blocked || !window_focused || ui.memory(|m| m.focused().is_some_and(|f| f != id))) {
         list.close();
+        tips.close();
     }
     // Where the name being completed starts.
     let mut name = None;
+    // Where the popups of `tips` go.
+    let mut tip_at = [None; 2];
 
     let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
     let area = ui.available_rect_before_wrap();
@@ -1527,13 +1538,20 @@ pub fn show(
         }
         // With Ctrl held, the name under the pointer is a link to its definition.
         let mut link = None;
+        let mut over = None;
         if resp.hovered()
             && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
         {
             let icon = if pos.x < gutter_x + GUTTER_W {
                 egui::CursorIcon::Default
             } else {
-                let (_, at, swatch, dots) = hit(doc, pos);
+                let (line, at, swatch, dots) = hit(doc, pos);
+                over = doc.name_at(at).filter(|name| {
+                    // Past the end of a line, the name at its end is still the nearest.
+                    let view = doc.view(ui.painter(), line, &visible, p, &mono);
+                    let x = |at: usize| text_left + view.x(at.saturating_sub(doc.buffer.line_to_char(line)));
+                    pos.y < rows.bottom() && (x(name.start)..x(name.end)).contains(&pos.x)
+                });
                 if ui.input(|i| i.modifiers.matches_exact(Modifiers::COMMAND)) {
                     link = doc.name_at(at);
                 }
@@ -1567,6 +1585,7 @@ pub fn show(
         };
         let around = shown_lines.iter().position(|l| *l == caret_line);
         let around = around.and_then(|row| guides::current(&guides, row));
+        let tips_for = tips.places(doc, main);
         for (at, (row, index)) in range.clone().zip(shown_lines).enumerate() {
             let row = Rect::from_min_size(pos2(rows.left(), line0_y + row as f32 * LINE_H), vec2(width, LINE_H));
             let y = row.center().y;
@@ -1634,8 +1653,8 @@ pub fn show(
                 if problem.severity != Severity::Hint {
                     waves.push((place, problems::mark(p, problem.severity).1));
                 }
-                if pointer.is_some_and(|pos| place.contains(pos) && pos.x > gutter_x + GUTTER_W) {
-                    under_pointer.push(problem);
+                if over.is_none() && resp.hovered() && pointer.is_some_and(|pos| place.contains(pos) && pos.x > gutter_x + GUTTER_W) {
+                    over = Some(at.clone());
                 }
             }
             // On top of what is faded.
@@ -1665,6 +1684,12 @@ pub fn show(
                 for caret in more.iter().filter(|s| (start..next).contains(&s.head)) {
                     let x = text_left + view.x((caret.head - start).min(len));
                     painter.rect_filled(Rect::from_min_size(pos2(x - 1.0, y - 9.0), vec2(2.0, 18.0)), 0.0, p.caret);
+                }
+            }
+            for (place, at) in tip_at.iter_mut().zip(tips_for) {
+                if let Some(at) = at.filter(|at| (start..next).contains(at) && clip_rect.y_range().contains(y)) {
+                    let x = text_left + view.x((at - start).min(len));
+                    *place = Some(Rect::from_x_y_ranges(x..=x, row.y_range()));
                 }
             }
             if current && main && clip_rect.y_range().contains(y) {
@@ -1739,6 +1764,7 @@ pub fn show(
             // Room for the widest line so horizontal scrolling reaches it.
             ui.allocate_space(vec2(TEXT_X + view.width + 40.0, LINE_H));
         }
+        tips.over(ui, doc, over.filter(|_| window_focused && !blocked));
         if !under_pointer.is_empty() {
             resp.on_hover_ui_at_pointer(|ui| problems::details(ui, p, &under_pointer));
         }
@@ -1748,10 +1774,20 @@ pub fn show(
     problem_strip(ui, doc, p, output.inner_rect);
     color_picker(ui, doc, id, &mut out);
     if main {
+        let before = doc.buffer.revision();
         list.show(ui, doc, p, name, &mut out.error);
+        after_name(doc, before, tips);
     }
+    tips.show(ui, doc, p, tip_at, list.is_open());
     out.focused = ui.memory(|m| m.has_focus(id));
     out
+}
+
+/// A function that was just completed shows its parameters. `before` is the revision without it.
+fn after_name(doc: &Doc, before: u64, tips: &mut Tips) {
+    if doc.buffer.revision() != before && doc.sel.head > 0 && doc.buffer.char(doc.sel.head - 1) == Some('(') {
+        tips.call(doc, Some('('));
+    }
 }
 
 /// A wavy line under `place`, as far as that is on screen.
@@ -1865,10 +1901,11 @@ fn reveal_offset(ui: &Ui, doc: &Doc, p: &Palette, mono: &egui::FontId) -> Vec2 {
     off
 }
 
-fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, list: &mut Complete, out: &mut Outcome) {
+fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, list: &mut Complete, tips: &mut Tips, out: &mut Outcome) {
     let events = ui.input(|i| i.events.clone());
     let page = ((doc.view.y / LINE_H).floor() as isize - 1).max(1);
     for event in events {
+        let before = doc.buffer.revision();
         match event {
             Event::Text(text) if !text.chars().any(char::is_control) => {
                 if let Some(c) = text.chars().next() {
@@ -1877,6 +1914,7 @@ fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, list: &mut Complete
                 out.error = doc.edit(|b, s, _| ops::type_text(b, s, &text)).or(out.error.take());
                 if let Some(c) = text.chars().last() {
                     list.typed(doc, c);
+                    tips.typed(doc, c);
                 }
             }
             Event::Ime(egui::ImeEvent::Commit(text)) if !text.is_empty() => {
@@ -1913,7 +1951,8 @@ fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, list: &mut Complete
             }
             Event::Key {
                 key, pressed: true, modifiers, ..
-            } if list.key(doc, key, modifiers, &mut out.error) => {}
+            } if list.key(doc, key, modifiers, &mut out.error) => after_name(doc, before, tips),
+            Event::Key { key, pressed: true, .. } if tips.key(key) => {}
             Event::Key {
                 key, pressed: true, modifiers, ..
             } => key_press(doc, key, modifiers, page, out),
@@ -2436,7 +2475,18 @@ mod tests {
                 };
                 let start = Instant::now();
                 let mut out = ctx.run_ui(input, |ui| {
-                    show(ui, doc, &codecraft_theme::DARK, &mut clip, &mut Complete::default(), &[], true, false, true);
+                    show(
+                        ui,
+                        doc,
+                        &codecraft_theme::DARK,
+                        &mut clip,
+                        &mut Complete::default(),
+                        &mut Tips::default(),
+                        &[],
+                        true,
+                        false,
+                        true,
+                    );
                 });
                 let took = start.elapsed();
                 out.textures_delta.clear();

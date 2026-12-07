@@ -8,6 +8,7 @@ mod colors;
 mod commands;
 mod complete;
 mod create;
+mod docs;
 mod editor;
 mod find;
 mod fit;
@@ -29,6 +30,7 @@ mod servers;
 mod setup;
 mod snippet;
 mod start;
+mod tips;
 mod tree;
 mod watch;
 mod welcome;
@@ -38,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use codecraft_lsp::Event;
 use codecraft_syntax as syntax;
 use codecraft_text::{Buffer, TextError};
 use codecraft_theme::{Corners, Palette, THEMES};
@@ -162,6 +165,22 @@ enum Pick {
     Parent,
 }
 
+/// How long the language server may take before the index answers instead.
+const DEFINITION_WAIT: Duration = Duration::from_secs(2);
+const USAGES_WAIT: Duration = Duration::from_secs(10);
+
+/// A question about a name that a language server is working on.
+struct Exact {
+    id: (setup::Kind, u64),
+    until: Instant,
+    question: index::Question,
+    /// Where it is defined, once that is known and the question is where it is used.
+    defined: Option<Vec<codecraft_lsp::Location>>,
+    /// The file, revision and caret it was asked at, and that place the way servers count.
+    place: (PathBuf, u64, usize),
+    at: (u32, u32),
+}
+
 struct App {
     /// The project folder. Empty when no folder is open.
     root: PathBuf,
@@ -172,6 +191,7 @@ struct App {
     tabs: Vec<editor::Doc>,
     clip: editor::LineClip,
     complete: complete::Complete,
+    tips: tips::Tips,
     find: find::Find,
     history: history::History,
     search: search::Search,
@@ -181,6 +201,8 @@ struct App {
     problems: problems::Window,
     /// A question about a name, with the file, revision and caret it was asked at.
     asked: Option<(mpsc::Receiver<index::Answer>, (PathBuf, u64, usize))>,
+    /// The same, while the language server has it.
+    exact: Option<Exact>,
     /// Places left by a jump, the latest last, and those gone back from.
     back: Vec<Place>,
     forward: Vec<Place>,
@@ -296,6 +318,7 @@ impl App {
             servers: servers::Servers::new(&root, store.dir().map(Path::to_path_buf)),
             problems: problems::Window::default(),
             asked: None,
+            exact: None,
             back: Vec::new(),
             forward: Vec::new(),
             double_shift: commands::DoubleShift::default(),
@@ -306,6 +329,7 @@ impl App {
             tabs: Vec::new(),
             clip: editor::LineClip::default(),
             complete: complete::Complete::default(),
+            tips: tips::Tips::default(),
             find: find::Find::default(),
             history: history::History::new(store.dir().map(|d| d.join("history"))),
             search: search::Search::default(),
@@ -459,19 +483,84 @@ impl App {
             return self.say("Definitions and usages work for TypeScript, JavaScript, Python, Rust, HTML, CSS and JSON.");
         }
         let place = (path.clone(), doc.buffer.revision(), doc.sel.head);
+        let name = doc.name_at(doc.sel.head).map(|n| doc.buffer.slice(n)).unwrap_or_default();
+        let at = doc.server_place(doc.sel.head);
+        // The language server knows types. What it can't answer goes to the index.
+        let asked = self.servers.definition(doc);
         let question = index::Question {
             path,
             line,
             col,
+            name,
             open: self.open_texts(),
             usages,
+            exact: Vec::new(),
         };
-        self.asked = Some((self.index.ask(question, ctx), place));
         self.note = None;
+        self.asked = None;
+        self.exact = None;
+        if let Some(id) = asked {
+            ctx.request_repaint_after(DEFINITION_WAIT);
+            self.exact = Some(Exact {
+                id,
+                until: Instant::now() + DEFINITION_WAIT,
+                question,
+                defined: None,
+                place,
+                at,
+            });
+            return;
+        }
+        self.asked = Some((self.index.ask(question, ctx), place));
         if usages && !self.index.project().ready {
             self.results.wait();
             self.show_window(Bottom::Find);
         }
+    }
+
+    /// Go on with what the language server said about a definition or usages, or without it.
+    fn tick_exact(&mut self, answers: Vec<(setup::Kind, Event)>, ctx: &egui::Context) {
+        let Some(exact) = &self.exact else { return };
+        let answer = answers.into_iter().find_map(|(kind, event)| match event {
+            Event::Places(id, found) if (kind, id) == exact.id => Some(found.unwrap_or_default()),
+            _ => None,
+        });
+        if answer.is_none() && Instant::now() < exact.until {
+            return;
+        }
+        let Some(mut exact) = self.exact.take() else { return };
+        let mut found = answer.unwrap_or_default();
+        if let Some(defined) = &exact.defined {
+            // Servers list the definition too, also when told not to.
+            found.retain(|f| !defined.iter().any(|d| (&d.path, d.span.0) == (&f.path, f.span.0)));
+        } else {
+            let here = |l: &codecraft_lsp::Location| l.path == exact.question.path && (l.span.0..=l.span.1).contains(&exact.at);
+            // On the definition itself, its usages are more help.
+            exact.question.usages |= found.iter().any(here);
+            let doc = self.active.and_then(|i| self.tabs.get(i));
+            if exact.question.usages
+                && !self.moved_from(&exact.place)
+                && let Some(id) = doc.and_then(|d| self.servers.usages(d))
+            {
+                ctx.request_repaint_after(USAGES_WAIT);
+                exact.id = id;
+                exact.until = Instant::now() + USAGES_WAIT;
+                exact.defined = Some(found);
+                self.exact = Some(exact);
+                return;
+            }
+            if exact.question.usages {
+                found.clear();
+            }
+        }
+        exact.question.exact = found;
+        self.asked = Some((self.index.ask(exact.question, ctx), exact.place));
+    }
+
+    /// Whether the user went on with something else.
+    fn moved_from(&self, (path, revision, head): &(PathBuf, u64, usize)) -> bool {
+        let doc = self.active.and_then(|i| self.tabs.get(i));
+        doc.is_none_or(|d| d.path() != Some(path) || (d.buffer.revision(), d.sel.head) != (*revision, *head))
     }
 
     /// Show the answer to the last question.
@@ -482,8 +571,7 @@ impl App {
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => return self.asked = None,
         };
-        let doc = self.active.and_then(|i| self.tabs.get(i));
-        let moved = doc.is_none_or(|d| d.path() != Some(&asked_at.0) || (d.buffer.revision(), d.sel.head) != (asked_at.1, asked_at.2));
+        let moved = self.moved_from(asked_at);
         self.asked = None;
         match answer {
             index::Answer::Usages(name, _) if name.is_empty() => self.say("There is no name at the caret."),
@@ -504,7 +592,9 @@ impl App {
                 [spot] => {
                     let (path, line, col) = (spot.path.clone(), spot.line, spot.col);
                     self.jump(&path, line, col);
-                    if guess {
+                    if !path.starts_with(&self.root) {
+                        self.say("This file isn't part of the project.");
+                    } else if guess {
                         self.say(format!("Found by name only: the type in front of “{name}” isn't known."));
                     }
                 }
@@ -703,6 +793,17 @@ impl App {
             Command::ZoomIn => egui::gui_zoom::zoom_in(ctx),
             Command::ZoomOut => egui::gui_zoom::zoom_out(ctx),
             Command::ZoomReset => ctx.set_zoom_factor(1.0),
+            Command::Explain => {
+                if let Some(doc) = doc {
+                    self.complete.close();
+                    self.tips.explain(doc);
+                }
+            }
+            Command::Parameters => {
+                if let Some(doc) = doc {
+                    self.tips.call(doc, None);
+                }
+            }
             Command::Complete => {
                 if let Some(doc) = doc {
                     self.complete.request(doc);
@@ -744,8 +845,14 @@ impl App {
         if let Some(note) = note {
             self.say(note);
         }
+        let answers = self.servers.take_answers();
+        let (names, others): (Vec<_>, Vec<_>) = answers.into_iter().partition(|a| matches!(a.1, Event::Items(..) | Event::Item(..)));
+        let (places, about): (Vec<_>, Vec<_>) = others.into_iter().partition(|a| matches!(a.1, Event::Places(..)));
+        self.tick_exact(places, ctx);
         let doc = self.active.and_then(|i| self.tabs.get_mut(i));
-        self.complete.tick(doc, &mut self.servers, &self.index, ctx);
+        self.complete.tick(names, doc, &self.servers, &self.index, ctx);
+        let doc = self.active.and_then(|i| self.tabs.get(i));
+        self.tips.tick(about, doc, &self.tabs, &self.servers, ctx);
     }
 
     /// Show the active file a second time on the right, or go back to one view.
@@ -1352,6 +1459,7 @@ impl App {
             && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
             && !doc.picker_open()
             && !self.complete.is_open()
+            && !self.tips.is_open()
             && !egui::Popup::is_any_open(ctx)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -1536,6 +1644,7 @@ impl eframe::App for App {
         let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.focused {
             self.refresh_git(ui.ctx());
+            self.servers.check_python();
             // The watcher covers the project folder; this catches open files outside it.
             self.check_files();
             if self.watch.is_none() {
@@ -1718,7 +1827,7 @@ impl App {
                         Part::Icon(Icon::ChevD, 14.0, p.faint),
                     ],
                 )
-                .on_hover_text("Branches arrive with the Git tool window in M6");
+                .on_hover_text("Branches arrive with the Git tool window in M5");
 
                 let (m, a, d) = (repo.count(Change::Modified), repo.count(Change::Added), repo.count(Change::Removed));
                 if m + a + d > 0 {
@@ -1764,7 +1873,7 @@ impl App {
                 ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, p.line_soft));
                 icons::icon_button(ui, &p, r, 30.0, Icon::Stop, "Stop", Tone::Disabled);
                 icons::icon_button(ui, &p, r, 30.0, Icon::Bug, "Debug (arrives in M7)", Tone::Colored(p.indicator));
-                icons::icon_button(ui, &p, r, 30.0, Icon::Play, "Run (arrives in M5)", Tone::Colored(p.ok));
+                icons::icon_button(ui, &p, r, 30.0, Icon::Play, "Run (arrives in M4)", Tone::Colored(p.ok));
                 let mut parts = Vec::new();
                 if let Some(path) = self.active.and_then(|i| self.tabs.get(i)).and_then(|t| t.buffer.path()) {
                     parts.push(Part::File(path.to_path_buf()));
@@ -1776,7 +1885,7 @@ impl App {
                     stroke: Some(p.line_soft),
                     ..self.widget_style(28.0)
                 };
-                icons::chip(ui, &p, &style, "Run configuration: Current File", parts).on_hover_text("Run configurations arrive in M5");
+                icons::chip(ui, &p, &style, "Run configuration: Current File", parts).on_hover_text("Run configurations arrive in M4");
             });
         });
     }
@@ -2179,7 +2288,7 @@ impl App {
         match self.bottom {
             Bottom::Find => self.find_body(&mut child),
             Bottom::Run => self.run_body(&mut child),
-            Bottom::Terminal => empty_state(&mut child, &p, "The terminal arrives in milestone M5 (see PLAN.md), with run configurations."),
+            Bottom::Terminal => empty_state(&mut child, &p, "The terminal arrives in milestone M4 (see PLAN.md), with run configurations."),
             Bottom::Problems => self.problems_body(&mut child),
             Bottom::Git => self.git_body(&mut child),
             Bottom::History => {
@@ -2257,7 +2366,7 @@ impl App {
                 empty_state(
                     ui,
                     &p,
-                    "Nothing has run yet. Run configurations and test results arrive in milestone M5 (see PLAN.md).",
+                    "Nothing has run yet. Run configurations and test results arrive in milestone M4 (see PLAN.md).",
                 )
             });
         });
@@ -2400,6 +2509,9 @@ impl App {
                         icons::chip(ui, &p, &style, &text, vec![Part::Text(text.clone(), font.clone(), p.muted)]).on_hover_text(tip)
                     };
                     show_languages = seg(ui, tab.lang.name().to_owned(), "Language. Click for error checking.").clicked();
+                    if let Some(python) = self.servers.python().filter(|_| tab.lang == syntax::Lang::Python) {
+                        seg(ui, python.label.clone(), &format!("Packages come from {}", python.path.display()));
+                    }
                     seg(ui, tab.indent_label.clone(), "Indentation");
                     seg(ui, "UTF-8".to_owned(), "File encoding");
                     seg(ui, if tab.buffer.line_ending() == "\r\n" { "CRLF" } else { "LF" }.to_owned(), "Line separator");
@@ -2580,7 +2692,18 @@ impl App {
             }
         }
         let matches = if main { self.find.shown() } else { &[] };
-        let outcome = editor::show(ui, tab, &p, &mut self.clip, &mut self.complete, matches, self.look.indent_lines, blocked, main);
+        let outcome = editor::show(
+            ui,
+            tab,
+            &p,
+            &mut self.clip,
+            &mut self.complete,
+            &mut self.tips,
+            matches,
+            self.look.indent_lines,
+            blocked,
+            main,
+        );
         if outcome.error.is_some() {
             self.error = outcome.error;
         }

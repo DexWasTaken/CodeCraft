@@ -4,7 +4,7 @@
 //! names such as Enter, Tab, ArrowLeft, Z), `paste:TEXT`, `copy`, `cut`, `goto:LINE:COL` and
 //! `sel:LINE:COL:LINE:COL` (lines and columns from 0), and `click:X:Y` (a left click at window
 //! point X, Y; press and release play on separate steps; `altclick` holds Alt and `ctrlclick` Ctrl),
-//! `ctrlhover:X:Y` (hold Ctrl with the pointer at X, Y), `shift` (press and let go of Shift),
+//! `hover:X:Y` (move the pointer there; `ctrlhover` holds Ctrl), `shift` (press and let go of Shift),
 //! `wheel:X:Y:DY` (turn the wheel over X, Y), `wait:MS`, and `folder:PATH` (as if PATH was picked in the
 //! "Open folder" dialog).
 
@@ -92,6 +92,10 @@ fn one(step: &str) -> Option<Step> {
             Event::ModifiersChanged(Modifiers::SHIFT),
             Event::ModifiersChanged(Modifiers::NONE),
         ])),
+        "hover" => {
+            let (x, y) = arg.split_once(':')?;
+            Some(Step::Events(vec![Event::PointerMoved(egui::pos2(x.parse().ok()?, y.parse().ok()?))]))
+        }
         "ctrlhover" => {
             let (x, y) = arg.split_once(':')?;
             Some(Step::Events(vec![

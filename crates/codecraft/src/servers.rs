@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use codecraft_lsp::{Client, Completes, Event, Item, Problem, Setup, Severity};
+use codecraft_lsp::{Can, Client, Completes, Event, Item, Location, Problem, Setup, Severity};
 use codecraft_syntax::Lang;
 
 use crate::editor::Doc;
-use crate::setup::{Kind, Launch, Missing};
+use crate::setup::{self, Kind, Launch, Missing, Python};
 
 /// A server without open files stops after this long.
 const IDLE: Duration = Duration::from_secs(5 * 60);
@@ -18,6 +18,14 @@ const IDLE: Duration = Duration::from_secs(5 * 60);
 const MAX_CRASHES: usize = 3;
 const CRASH_TIME: Duration = Duration::from_secs(3 * 60);
 const SETTINGS: &str = "languages.txt";
+
+type Environment = Option<(PathBuf, Option<SystemTime>)>;
+
+fn environment(root: &Path) -> Environment {
+    let found = setup::environment(root)?;
+    let changed = setup::packages_changed(&found);
+    Some((found, changed))
+}
 
 enum State {
     /// Not looked for yet.
@@ -27,18 +35,24 @@ enum State {
     Installing(mpsc::Receiver<Result<(), String>>),
     Removing(mpsc::Receiver<Result<(), String>>),
     Found(Launch),
+    /// Looking for the Python of the project first.
+    Preparing(Launch, mpsc::Receiver<Option<Python>>),
     Running(Launch, Client, mpsc::Receiver<Event>),
 }
 
 struct Server {
     kind: Kind,
+    /// The Python of the project.
+    python: Option<Python>,
+    /// The environment in the project when the server started, and when its packages last changed.
+    environment: Environment,
     state: State,
     /// The revision of each open file it knows.
     open: HashMap<PathBuf, u64>,
     problems: BTreeMap<PathBuf, Vec<Problem>>,
     busy: Option<String>,
-    /// What it can complete, once it is ready.
-    completes: Option<Completes>,
+    /// What it can do, once it is ready.
+    can: Option<Can>,
     crashes: Vec<Instant>,
     /// Why it isn't used until the user says so.
     failed: Option<String>,
@@ -96,7 +110,7 @@ pub struct Servers {
     /// Not asked about again until the app starts again.
     later: Vec<Kind>,
     trust_later: bool,
-    /// Answers about completion, for `take_answers`.
+    /// Answers to questions, for `take_answers`.
     answers: Vec<(Kind, Event)>,
     /// Look for every server, also without files for it: the Languages page is open.
     pub look: bool,
@@ -116,11 +130,13 @@ impl Servers {
             root: root.to_path_buf(),
             list: Kind::ALL.map(|kind| Server {
                 kind,
+                python: None,
+                environment: None,
                 state: State::New,
                 open: HashMap::new(),
                 problems: BTreeMap::new(),
                 busy: None,
-                completes: None,
+                can: None,
                 crashes: Vec::new(),
                 failed: None,
                 unused: None,
@@ -168,7 +184,7 @@ impl Servers {
                 (State::New | State::Looking(_), _) => Status::Looking,
                 (State::Missing(Missing::Server), _) => Status::Missing,
                 (State::Missing(Missing::Tool(name, url)), _) => Status::Tool(name, url),
-                (State::Found(launch), _) => Status::Installed {
+                (State::Found(launch) | State::Preparing(launch, _), _) => Status::Installed {
                     own: launch.own,
                     running: false,
                 },
@@ -282,13 +298,45 @@ impl Servers {
         })
     }
 
+    /// What the server of a file can do, if there is one that knows the file.
+    pub fn can(&self, doc: &Doc) -> Option<&Can> {
+        let (server, _) = self.running(Kind::of(doc.lang)?)?;
+        server.can.as_ref().filter(|_| doc.path().is_some_and(|p| server.open.contains_key(p)))
+    }
+
+    /// Ask the server of a file something, if it `can`. The answer has the same number.
+    fn ask(&self, doc: &Doc, can: impl Fn(&Can) -> bool, ask: impl Fn(&Client, &Path) -> u64) -> Option<(Kind, u64)> {
+        self.can(doc).filter(|c| can(c))?;
+        let kind = Kind::of(doc.lang)?;
+        Some((kind, ask(self.running(kind)?.1, doc.path()?)))
+    }
+
+    /// Ask what is known about the name at `at`.
+    pub fn hover(&self, doc: &Doc, at: usize) -> Option<(Kind, u64)> {
+        self.ask(doc, |c| c.hover, |client, path| client.hover(path, doc.server_place(at)))
+    }
+
+    /// Ask for the parameters of the call around the caret. `again` when they are on screen already.
+    pub fn calls(&self, doc: &Doc, typed: Option<char>, again: bool) -> Option<(Kind, u64)> {
+        let at = doc.server_place(doc.sel.head);
+        self.ask(doc, |c| c.calls.is_some(), |client, path| client.calls(path, at, typed, again))
+    }
+
+    /// Ask where the name at the caret is defined.
+    pub fn definition(&self, doc: &Doc) -> Option<(Kind, u64)> {
+        self.ask(doc, |c| c.definition, |client, path| client.definition(path, doc.server_place(doc.sel.head)))
+    }
+
+    /// Ask where the name at the caret is used.
+    pub fn usages(&self, doc: &Doc) -> Option<(Kind, u64)> {
+        self.ask(doc, |c| c.usages, |client, path| client.usages(path, doc.server_place(doc.sel.head)))
+    }
+
     /// What the server of a file can complete at its caret, if there is one that can.
     pub fn completes(&self, doc: &Doc) -> Option<&Completes> {
-        let (server, _) = self.running(Kind::of(doc.lang)?)?;
         // Ours doesn't look into the scripts of a page.
         let script = doc.lang == Lang::Html && doc.lang_at_caret() == Lang::JavaScript;
-        let known = server.open.contains_key(doc.path()?) && !script;
-        server.completes.as_ref().filter(|c| c.names && known)
+        self.can(doc).map(|c| &c.completes).filter(|c| c.names && !script)
     }
 
     /// Ask what can stand at the caret, after `typed` if that led to it. The answer has the same number.
@@ -302,7 +350,7 @@ impl Servers {
     /// Ask for the rest of an item, if the server has more to tell.
     pub fn resolve(&self, kind: Kind, item: &Item) -> Option<u64> {
         let (server, client) = self.running(kind)?;
-        server.completes.as_ref().filter(|c| c.more).map(|_| client.resolve(item))
+        server.can.as_ref().filter(|c| c.completes.more).map(|_| client.resolve(item))
     }
 
     /// An answer is no longer needed.
@@ -319,6 +367,22 @@ impl Servers {
     /// Whether a server is still getting ready or checking.
     pub fn is_busy(&self, kind: Kind) -> bool {
         self.running(kind).is_some_and(|r| r.0.busy.is_some())
+    }
+
+    /// The Python that the running server uses.
+    pub fn python(&self) -> Option<&Python> {
+        self.running(Kind::Python)?.0.python.as_ref()
+    }
+
+    /// Start the Python server again when the project got another environment or other packages.
+    pub fn check_python(&mut self) {
+        let now = self.running(Kind::Python).map(|_| environment(&self.root));
+        if let Some(now) = now
+            && let Some(server) = self.list.iter_mut().find(|s| s.kind == Kind::Python)
+            && server.environment != now
+        {
+            server.state = State::New;
+        }
     }
 
     /// A file was written by the app.
@@ -451,14 +515,26 @@ impl Server {
                 Err(mpsc::TryRecvError::Empty) => State::Removing(rx),
                 _ => State::New,
             },
+            State::Found(launch) if needed && allowed && self.kind == Kind::Python => {
+                self.environment = environment(root);
+                let (root, other) = (root.to_path_buf(), launch.python.clone());
+                State::Preparing(launch, later(ctx, move || Python::find(&root, other)))
+            }
             State::Found(launch) if needed && allowed => self.start(launch, root, ctx),
+            State::Preparing(launch, rx) => match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => State::Preparing(launch, rx),
+                found => {
+                    self.python = found.ok().flatten();
+                    self.start(launch, root, ctx)
+                }
+            },
             state => state,
         };
         if !matches!(self.state, State::Running(..)) {
             changed.extend(std::mem::take(&mut self.problems).into_keys());
             self.open.clear();
             self.busy = None;
-            self.completes = None;
+            self.can = None;
         }
     }
 
@@ -467,7 +543,7 @@ impl Server {
             command: launch.command(root),
             root: root.to_path_buf(),
             options: self.kind.options(),
-            settings: self.kind.settings(&launch, root),
+            settings: self.kind.settings(self.python.as_ref().map(|p| p.path.as_path())),
         };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
@@ -489,8 +565,16 @@ impl Server {
         let mut stopped = None;
         for event in events.try_iter() {
             match event {
-                Event::Ready(completes) => self.completes = Some(completes),
-                Event::Items(..) | Event::Item(..) => answers.push((self.kind, event)),
+                Event::Ready(can) => self.can = Some(can),
+                Event::Items(..) | Event::Item(..) | Event::Hover(..) | Event::Calls(..) => answers.push((self.kind, event)),
+                Event::Places(id, found) => {
+                    let ours = |mut at: Location| {
+                        at.path = under(root, &at.path).unwrap_or(at.path);
+                        at
+                    };
+                    let found = found.map(|all| all.into_iter().map(ours).collect());
+                    answers.push((self.kind, Event::Places(id, found)));
+                }
                 Event::Busy(busy) => self.busy = busy,
                 Event::Message(text) => *note = Some(text.lines().next().unwrap_or_default().chars().take(200).collect()),
                 Event::Problems(path, mut list) => {
@@ -514,7 +598,7 @@ impl Server {
         self.state = State::Found(launch);
         self.open.clear();
         self.busy = None;
-        self.completes = None;
+        self.can = None;
         changed.extend(std::mem::take(&mut self.problems).into_keys());
         self.crashes.retain(|c| c.elapsed() < CRASH_TIME);
         self.crashes.push(Instant::now());

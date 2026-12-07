@@ -1,10 +1,12 @@
 //! Talks to a language server: a program that is told what is in the open files and says what is wrong
 //! with them. One thread writes to it and one reads from it, so nothing here makes the caller wait.
 
+mod about;
 mod items;
 mod text;
 mod uri;
 
+pub use about::{Call, Calls, Location};
 pub use items::{Item, ItemKind, Items, Span};
 pub use uri::{from_uri, to_uri};
 
@@ -22,6 +24,9 @@ use serde_json::{Value, json};
 /// What the ids of our requests start with.
 const ITEMS: &str = "items";
 const ITEM: &str = "item";
+const HOVER: &str = "hover";
+const CALLS: &str = "calls";
+const PLACES: &str = "places";
 /// Larger messages than this can only be a mistake.
 const MAX_MESSAGE: usize = 256 * 1024 * 1024;
 /// How long a server gets to stop by itself.
@@ -53,12 +58,18 @@ pub struct Problem {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// What it can complete.
-    Ready(Completes),
+    /// What it can do.
+    Ready(Can),
     /// The answer to [`Client::complete`], or `None` when it couldn't be answered.
     Items(u64, Option<Items>),
     /// The answer to [`Client::resolve`].
     Item(u64, Box<Item>),
+    /// The answer to [`Client::hover`], as Markdown.
+    Hover(u64, Option<String>),
+    /// The answer to [`Client::calls`].
+    Calls(u64, Option<Calls>),
+    /// The answer to [`Client::definition`] or [`Client::usages`], or `None` when it couldn't be answered.
+    Places(u64, Option<Vec<Location>>),
     /// Everything wrong with a file, in place of what was known before.
     Problems(PathBuf, Vec<Problem>),
     /// What the server is busy with.
@@ -67,6 +78,17 @@ pub enum Event {
     Message(String),
     /// It is gone without being asked to, and why.
     Stopped(String),
+}
+
+/// What a server can do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Can {
+    pub completes: Completes,
+    pub hover: bool,
+    /// Tell the parameters of a call, and the characters to ask after.
+    pub calls: Option<String>,
+    pub definition: bool,
+    pub usages: bool,
 }
 
 /// What a server can do to complete names.
@@ -170,6 +192,17 @@ impl Client {
                             "completionItemKind": { "valueSet": (1..=25).collect::<Vec<u8>>() },
                             "completionList": { "itemDefaults": ["editRange", "insertTextFormat", "data"] }
                         },
+                        "hover": { "contentFormat": ["markdown", "plaintext"] },
+                        "signatureHelp": {
+                            "contextSupport": true,
+                            "signatureInformation": {
+                                "documentationFormat": ["markdown", "plaintext"],
+                                "parameterInformation": { "labelOffsetSupport": true },
+                                "activeParameterSupport": true
+                            }
+                        },
+                        "definition": { "linkSupport": true },
+                        "references": {},
                         "synchronization": { "didSave": true },
                         "publishDiagnostics": { "relatedInformation": true, "versionSupport": true, "tagSupport": { "valueSet": [1, 2] } }
                     },
@@ -240,13 +273,13 @@ impl Client {
 
     /// Ask what can stand at a place (a line, and a column in UTF-16 units), after `typed` if that is what
     /// the question is about. Returns the number the answer comes with.
-    pub fn complete(&self, path: &Path, (line, character): (u32, u32), typed: Option<char>) -> u64 {
+    pub fn complete(&self, path: &Path, at: (u32, u32), typed: Option<char>) -> u64 {
         let context = match typed {
             Some(c) => json!({ "triggerKind": 2, "triggerCharacter": c }),
             None => json!({ "triggerKind": 1 }),
         };
-        let position = json!({ "line": line, "character": character });
-        let params = json!({ "textDocument": { "uri": to_uri(path) }, "position": position, "context": context });
+        let mut params = place(path, at);
+        params["context"] = context;
         self.ask(ITEMS, "textDocument/completion", params)
     }
 
@@ -260,12 +293,44 @@ impl Client {
         self.ask(ITEM, "completionItem/resolve", item.raw.clone())
     }
 
+    /// Ask what is known about the name at a place.
+    pub fn hover(&self, path: &Path, at: (u32, u32)) -> u64 {
+        self.ask(HOVER, "textDocument/hover", place(path, at))
+    }
+
+    /// Ask for the parameters of the call around a place. `again` when they are on screen already.
+    pub fn calls(&self, path: &Path, at: (u32, u32), typed: Option<char>, again: bool) -> u64 {
+        let mut params = place(path, at);
+        params["context"] = match typed {
+            Some(c) => json!({ "triggerKind": 2, "triggerCharacter": c, "isRetrigger": again }),
+            None => json!({ "triggerKind": if again { 3 } else { 1 }, "isRetrigger": again }),
+        };
+        self.ask(CALLS, "textDocument/signatureHelp", params)
+    }
+
+    /// Ask where the name at a place is defined.
+    pub fn definition(&self, path: &Path, at: (u32, u32)) -> u64 {
+        self.ask(PLACES, "textDocument/definition", place(path, at))
+    }
+
+    /// Ask where the name at a place is used.
+    pub fn usages(&self, path: &Path, at: (u32, u32)) -> u64 {
+        let mut params = place(path, at);
+        params["context"] = json!({ "includeDeclaration": false });
+        self.ask(PLACES, "textDocument/references", params)
+    }
+
     /// Files that were made, written or deleted.
     pub fn files_changed(&self, paths: &BTreeSet<PathBuf>) {
         if !paths.is_empty() {
             self.send(Out::Files(paths.clone()));
         }
     }
+}
+
+/// A line and a column in UTF-16 units, the way servers are told.
+fn place(path: &Path, (line, character): (u32, u32)) -> Value {
+    json!({ "textDocument": { "uri": to_uri(path) }, "position": { "line": line, "character": character } })
 }
 
 /// Give the server a moment to stop, then make it.
@@ -432,6 +497,9 @@ impl Reader {
         match (what, result) {
             (ITEMS, result) => (self.events)(Event::Items(id, result.map(items::items))),
             (ITEM, Some(result)) if result.is_object() => (self.events)(Event::Item(id, Box::new(items::item(result, None)))),
+            (HOVER, result) => (self.events)(Event::Hover(id, result.as_ref().and_then(about::hover))),
+            (CALLS, result) => (self.events)(Event::Calls(id, result.as_ref().and_then(about::calls))),
+            (PLACES, result) => (self.events)(Event::Places(id, result.as_ref().map(about::locations))),
             _ => {}
         }
     }
@@ -446,11 +514,24 @@ impl Reader {
         let kind = sync.as_u64().or_else(|| sync["change"].as_u64());
         let _ = self.out.send(Out::Ready(kind == Some(1)));
         let completes = &capabilities["completionProvider"];
-        let after = completes["triggerCharacters"].as_array().into_iter().flatten();
-        (self.events)(Event::Ready(Completes {
-            names: completes.is_object(),
-            more: completes["resolveProvider"] == true,
-            after: after.filter_map(Value::as_str).collect(),
+        let characters = |from: &Value, key: &str| -> String {
+            let all = from[key].as_array().into_iter().flatten();
+            all.filter_map(Value::as_str).collect()
+        };
+        let calls = &capabilities["signatureHelpProvider"];
+        let can = |name: &str| capabilities[name] == true || capabilities[name].is_object();
+        (self.events)(Event::Ready(Can {
+            completes: Completes {
+                names: completes.is_object(),
+                more: completes["resolveProvider"] == true,
+                after: characters(completes, "triggerCharacters"),
+            },
+            hover: can("hoverProvider"),
+            calls: calls
+                .is_object()
+                .then(|| characters(calls, "triggerCharacters") + &characters(calls, "retriggerCharacters")),
+            definition: can("definitionProvider"),
+            usages: can("referencesProvider"),
         }));
     }
 
@@ -621,21 +702,32 @@ mod tests {
     #[test]
     fn answers_come_with_their_number() {
         let (_, events, _) = hear(&[
-            json!({ "id": 0, "result": { "capabilities": { "completionProvider": { "resolveProvider": true, "triggerCharacters": [".", "<"] } } } }),
+            json!({ "id": 0, "result": { "capabilities": {
+                "completionProvider": { "resolveProvider": true, "triggerCharacters": [".", "<"] },
+                "signatureHelpProvider": { "triggerCharacters": ["("] }, "hoverProvider": {}, "definitionProvider": true, "referencesProvider": false
+            } } }),
             json!({ "id": "items 3", "result": [{ "label": "a" }] }),
             json!({ "id": "items 4", "error": { "code": -32800, "message": "cancelled" } }),
             json!({ "id": "item 5", "result": { "label": "a", "detail": "b" } }),
+            json!({ "id": "hover 6", "result": null }),
+            json!({ "id": "places 7", "result": [] }),
+            json!({ "id": "places 8", "error": { "code": 1, "message": "no" } }),
             json!({ "id": "stop", "result": null }),
         ]);
         let [
-            Event::Ready(completes),
+            Event::Ready(can),
             Event::Items(3, Some(items)),
             Event::Items(4, None),
             Event::Item(5, item),
+            Event::Hover(6, None),
+            Event::Places(7, Some(_)),
+            Event::Places(8, None),
         ] = events.as_slice()
         else {
             unreachable!("{events:?}")
         };
+        assert_eq!((can.hover, can.definition, can.usages, can.calls.as_deref()), (true, true, false, Some("(")));
+        let completes = &can.completes;
         assert_eq!((completes.names, completes.more, completes.after.as_str()), (true, true, ".<"));
         assert_eq!((items.list[0].label.as_str(), item.detail.as_str()), ("a", "b"));
     }

@@ -13,6 +13,7 @@ use codecraft_theme::Palette;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Key, Modifiers, Rect, Sense, Stroke, Ui, pos2, vec2};
 
+use crate::docs::{self, paragraphs};
 use crate::editor::Doc;
 use crate::fit::{Fit, fit};
 use crate::icons::{self, Icon};
@@ -34,8 +35,6 @@ const MIN_W: f32 = 300.0;
 const MAX_W: f32 = 620.0;
 const DOCS_W: f32 = 400.0;
 const DOCS_H: f32 = 260.0;
-/// Longer documentation is cut off.
-const MAX_DOCS: usize = 4_000;
 /// Typing one of these puts the picked name in first, when the user went through the list for it.
 const FINISH: [char; 4] = ['.', ',', ';', '('];
 
@@ -120,7 +119,7 @@ fn name_start(doc: &Doc) -> (usize, usize, String, String) {
 }
 
 /// How many characters of `text` are in its first `units` UTF-16 units.
-fn chars_in(text: &str, units: u32) -> usize {
+pub fn chars_in(text: &str, units: u32) -> usize {
     let mut at = 0;
     let fits = |c: &char| {
         at += c.len_utf16() as u32;
@@ -216,8 +215,7 @@ impl Complete {
     }
 
     /// Talk to the language server and the index. `doc` is the file with the keyboard.
-    pub fn tick(&mut self, doc: Option<&mut Doc>, servers: &mut Servers, index: &Index, ctx: &egui::Context) {
-        let answers = servers.take_answers();
+    pub fn tick(&mut self, answers: Vec<(Kind, Event)>, doc: Option<&mut Doc>, servers: &Servers, index: &Index, ctx: &egui::Context) {
         let Some(doc) = doc else { return self.close() };
         self.after = servers.completes(doc).map(|c| c.after.clone()).unwrap_or_default();
         for (kind, event) in answers {
@@ -422,7 +420,7 @@ impl Complete {
         let Some(open) = self.open.as_mut().filter(|o| o.shows()) else { return };
         let Some(name) = name else { return self.close() };
         let (list, accepted) = open.draw(ui, p, name);
-        let docs = open.draw_docs(ui, p, list);
+        let docs = open.draw_docs(ui, p, doc.lang, list);
         let pressed = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
         if accepted {
             *error = self.accept(doc, false, None).or(error.take());
@@ -707,7 +705,7 @@ impl Open {
     }
 
     /// Draw what is known about the picked name, beside the list.
-    fn draw_docs(&self, ui: &Ui, p: &Palette, list: Rect) -> Option<Rect> {
+    fn draw_docs(&self, ui: &Ui, p: &Palette, lang: Lang, list: Rect) -> Option<Rect> {
         let at = self.hits.get(self.picked)?.item;
         let item = self.more.get(&at).or_else(|| self.picked_item())?;
         let parts = paragraphs(&item.detail, &item.docs);
@@ -732,10 +730,7 @@ impl Open {
                 ui.set_width(DOCS_W - 22.0);
                 let scroll = egui::ScrollArea::vertical().id_salt(("completion-docs", at)).max_height(DOCS_H);
                 scroll.show(ui, |ui| {
-                    for (code, text) in parts {
-                        let text = egui::RichText::new(text).color(p.text);
-                        ui.label(if code { text.monospace().size(12.5) } else { text });
-                    }
+                    docs::show(ui, p, lang, &parts);
                 });
             });
         });
@@ -820,58 +815,6 @@ fn badge(ui: &Ui, p: &Palette, kind: ItemKind, at: egui::Pos2, quiet: egui::Colo
         ItemKind::Keyword | ItemKind::Text | ItemKind::Other => return,
     };
     icons::letter_badge(ui, letter, color, at);
-}
-
-/// The text without pictures, and with links as their text only.
-fn without_links(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once("](") {
-        let (Some(open), Some((_, next))) = (before.rfind('['), after.split_once(')')) else {
-            out.push_str(before);
-            out.push_str("](");
-            rest = after;
-            continue;
-        };
-        match before[..open].strip_suffix('!') {
-            Some(start) => out.push_str(start),
-            None => {
-                out.push_str(&before[..open]);
-                out.push_str(&before[open + 1..]);
-            }
-        }
-        rest = next;
-    }
-    out + rest
-}
-
-/// Split documentation into code and text, without most of its Markdown marks.
-fn paragraphs(detail: &str, docs: &str) -> Vec<(bool, String)> {
-    let detail = detail.trim();
-    let mut all = vec![(true, detail.to_owned())];
-    let docs: String = without_links(docs).chars().take(MAX_DOCS).collect();
-    for (i, text) in docs.split("```").enumerate() {
-        let code = i % 2 == 1;
-        let text = if code {
-            // The first line names the language.
-            text.split_once('\n').map_or("", |t| t.1).to_owned()
-        } else {
-            let lines = text.lines().filter(|l| l.trim() != "---");
-            let lines = lines.map(|l| {
-                l.trim_start_matches('#')
-                    .trim_start()
-                    .replace("**", "")
-                    .replace("*@", "@")
-                    .replace("* — ", " — ")
-                    .replace('`', "")
-            });
-            lines.collect::<Vec<_>>().join("\n")
-        };
-        all.push((code, text.trim().to_owned()));
-    }
-    let mut first = true;
-    all.retain(|(_, text)| !text.is_empty() && (std::mem::take(&mut first) || text != detail));
-    all
 }
 
 #[cfg(test)]
@@ -1031,12 +974,5 @@ mod tests {
         let items = &open.list.as_ref().unwrap().items;
         let labels: Vec<&str> = open.hits.iter().map(|h| items[h.item].label.as_str()).collect();
         assert_eq!(labels, ["userA", "userB", "User", "getUser"]);
-    }
-
-    #[test]
-    fn documentation_loses_its_marks() {
-        assert_eq!(without_links("a ![b](data:x) [c d](https://e.f) g](h"), "a  c d g](h");
-        let got = paragraphs("", "```python\ndef a() -> int\n```\n---\n## Does `a`\n**now**");
-        assert_eq!(got, [(true, "def a() -> int".to_owned()), (false, "Does a\nnow".to_owned())]);
     }
 }

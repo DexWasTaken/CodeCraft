@@ -10,10 +10,12 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use codecraft_lsp::Location;
 use codecraft_model::{Config, Definition, File, Model, Place};
 use codecraft_syntax::Lang;
 use codecraft_text::Rope;
 
+use crate::complete::chars_in;
 use crate::{git, history, tree, watch};
 
 const MAX_FILES: usize = 50_000;
@@ -358,9 +360,12 @@ pub struct Question {
     pub path: PathBuf,
     pub line: usize,
     pub col: usize,
+    pub name: String,
     pub open: Vec<Open>,
     /// Where is it used, rather than defined?
     pub usages: bool,
+    /// What the language server said. Empty when it didn't know.
+    pub exact: Vec<Location>,
 }
 
 /// A place in a file and the line it is on.
@@ -391,6 +396,20 @@ impl Question {
     fn answer(&self, root: &Path, shared: &Shared, tx: &mpsc::Sender<Answer>) {
         let rel = relative(root, &self.path);
         let mut project = shared.project();
+        if !self.exact.is_empty() {
+            let spots = self.exact_spots(root);
+            let _ = tx.send(if !self.usages {
+                Answer::Definition {
+                    name: self.name.clone(),
+                    spots,
+                    guess: false,
+                    ready: true,
+                }
+            } else {
+                Answer::Usages(self.name.clone(), self.with_ours(root, &project, spots))
+            });
+            return;
+        }
         if !self.usages {
             let found = self.model(root, &project.model).definition(&rel, self.line, self.col);
             if !found.here {
@@ -418,6 +437,63 @@ impl Question {
         let _ = tx.send(Answer::Usages(found.name, spots));
     }
 
+    /// The places the language server named, in order and without other people's code among the usages.
+    fn exact_spots(&self, root: &Path) -> Vec<Spot> {
+        let mut texts = HashMap::new();
+        let foreign = |l: &&Location| !l.path.starts_with(root) || l.path.iter().any(|p| p == "node_modules" || p == "site-packages");
+        let places = self.exact.iter().filter(|l| !self.usages || !foreign(l));
+        let mut spots: Vec<Spot> = places
+            .map(|at| {
+                let ((line, from), (end, to)) = at.span;
+                let text = self.lines(&mut texts, &at.path).get(line as usize).cloned();
+                // A file that is too large to read keeps the server's columns.
+                let col = |units: u32| text.as_ref().map_or(units as usize, |t| chars_in(t, units));
+                Spot {
+                    rel: relative(root, &at.path),
+                    path: at.path.clone(),
+                    line: line as usize,
+                    col: col(from),
+                    len: if end == line { col(to).saturating_sub(col(from)) } else { 0 },
+                    text: text.clone().unwrap_or_default(),
+                    possible: false,
+                }
+            })
+            .collect();
+        self.order(&mut spots);
+        spots
+    }
+
+    /// The asked file first, every place once.
+    fn order(&self, spots: &mut Vec<Spot>) {
+        spots.sort_by(|a, b| (a.path != self.path, &a.rel, a.line, a.col).cmp(&(b.path != self.path, &b.rel, b.line, b.col)));
+        spots.dedup_by(|b, a| (&a.path, a.line, a.col) == (&b.path, b.line, b.col));
+    }
+
+    /// Add usages that the index is sure of. A server may not look at every file: TypeScript's only knows
+    /// those that a `tsconfig.json` or an open file leads to, so without one even possible ones help.
+    fn with_ours(&self, root: &Path, project: &Project, mut spots: Vec<Spot>) -> Vec<Spot> {
+        if !project.ready {
+            return spots;
+        }
+        let script = !matches!(Lang::from_path(&self.path), Lang::Python | Lang::Rust);
+        let loose = script && !["tsconfig.json", "jsconfig.json"].iter().any(|f| root.join(f).is_file());
+        let found = self.model(root, &project.model).usages(&relative(root, &self.path), self.line, self.col);
+        let ours = found.list.into_iter().filter(|u| loose || !u.possible).map(|u| (u.place, u.possible));
+        spots.extend(self.spots(root, ours));
+        self.order(&mut spots);
+        spots
+    }
+
+    /// The lines of a file, as they are on screen if it is open.
+    fn lines<'a>(&self, texts: &'a mut HashMap<PathBuf, Vec<String>>, path: &Path) -> &'a Vec<String> {
+        texts.entry(path.to_path_buf()).or_insert_with(|| {
+            let open = self.open.iter().find(|o| o.0 == path).map(|o| o.1.to_string());
+            let text = open.or_else(|| read_text(path)).unwrap_or_default();
+            let lines = text.split('\n').map(|l| l.trim_end_matches('\r').to_owned());
+            if text.is_empty() { Vec::new() } else { lines.collect() }
+        })
+    }
+
     /// The project with the open files as they are on screen.
     fn model(&self, root: &Path, model: &Arc<Model>) -> Arc<Model> {
         let mut changed = Vec::new();
@@ -432,17 +508,11 @@ impl Question {
     }
 
     fn spots(&self, root: &Path, places: impl Iterator<Item = (Place, bool)>) -> Vec<Spot> {
-        let mut texts: HashMap<String, Vec<String>> = HashMap::new();
+        let mut texts = HashMap::new();
         let spot = |(place, possible): (Place, bool)| {
             let path = absolute(root, &place.path);
-
-            let lines = texts.entry(place.path.clone()).or_insert_with(|| {
-                let open = self.open.iter().find(|o| o.0 == path).map(|o| o.1.to_string());
-                let text = open.or_else(|| read_text(&path)).unwrap_or_default();
-                text.split('\n').map(|l| l.trim_end_matches('\r').to_owned()).collect()
-            });
             Spot {
-                text: lines.get(place.line).cloned().unwrap_or_default(),
+                text: self.lines(&mut texts, &path).get(place.line).cloned().unwrap_or_default(),
                 path,
                 rel: place.path,
                 line: place.line,
@@ -489,8 +559,10 @@ mod tests {
                 path: root.join("b.py"),
                 line: 1,
                 col: 0,
+                name: "f".into(),
                 open,
                 usages,
+                exact: Vec::new(),
             };
             index.ask(question, &ctx).recv_timeout(Duration::from_secs(10)).unwrap()
         };

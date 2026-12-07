@@ -50,7 +50,7 @@ const PYTHON: Package = Package {
 
 /// Its version goes up with every change to these files.
 const WEB: Package = Package {
-    folder: "web-1.1.0",
+    folder: "web-1.2.0",
     script: "server.js",
     command: "",
     files: &[
@@ -71,7 +71,7 @@ pub struct Launch {
     /// CodeCraft installed it, so it can remove it.
     pub own: bool,
     /// The Python to use for projects without their own.
-    python: Option<PathBuf>,
+    pub python: Option<PathBuf>,
 }
 
 /// Why there is no server.
@@ -249,20 +249,17 @@ impl Kind {
         }
     }
 
-    pub fn settings(self, launch: &Launch, root: &Path) -> Value {
+    /// `python` is the one the project uses.
+    pub fn settings(self, python: Option<&Path>) -> Value {
         match self {
             Kind::TypeScript => json!({ "vtsls": { "autoUseWorkspaceTsdk": false }, "typescript": {}, "javascript": {} }),
             Kind::Rust => json!({ "rust-analyzer": self.options() }),
             Kind::Web => json!({}),
-            Kind::Python => {
-                let inside = if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" };
-                let own = [".venv", "venv"].iter().map(|v| root.join(v).join(inside)).find(|p| p.is_file());
-                // The project's own settings still win over the kind of checking.
-                json!({
-                    "python": { "pythonPath": own.or(launch.python.clone()) },
-                    "basedpyright": { "analysis": { "typeCheckingMode": "standard", "diagnosticMode": "openFilesOnly" } }
-                })
-            }
+            // The project's own settings still win over the kind of checking.
+            Kind::Python => json!({
+                "python": { "pythonPath": python },
+                "basedpyright": { "analysis": { "typeCheckingMode": "standard", "diagnosticMode": "openFilesOnly" } }
+            }),
         }
     }
 }
@@ -273,6 +270,93 @@ impl Launch {
         command.args(&self.args).current_dir(root);
         command
     }
+}
+
+/// The Python a project uses.
+#[derive(Clone, Debug)]
+pub struct Python {
+    pub path: PathBuf,
+    /// Such as `Python 3.13 (.venv)`.
+    pub label: String,
+}
+
+impl Python {
+    /// Look for it: an environment in the project, then one that Poetry or Pipenv keeps elsewhere, then
+    /// `other`. This runs programs and takes a moment, so only for trusted folders.
+    pub fn find(root: &Path, other: Option<PathBuf>) -> Option<Python> {
+        let own = environment(root).map(|e| (python_in(&e), name_of(&e)));
+        let found = own.or_else(|| managed(root)).or_else(|| Some((other?, String::new())));
+        let (path, from) = found?;
+        let version = output(&path, &["-c", "import sys; print('%d.%d' % sys.version_info[:2])"]).unwrap_or_default();
+        let from = if from.is_empty() { from } else { format!("({from})") };
+        let label = ["Python", &version, &from].into_iter().filter(|t| !t.is_empty());
+        Some(Python {
+            label: label.collect::<Vec<_>>().join(" "),
+            path,
+        })
+    }
+}
+
+fn name_of(folder: &Path) -> String {
+    folder.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// The Python in an environment. Conda puts it somewhere else.
+fn python_in(environment: &Path) -> PathBuf {
+    let places = if cfg!(windows) {
+        ["Scripts/python.exe", "python.exe"]
+    } else {
+        ["bin/python", "bin/python3"]
+    };
+    let all = places.map(|p| environment.join(p));
+    let found = all.iter().find(|p| p.is_file()).unwrap_or(&all[0]);
+    // With the same slashes throughout, as it is shown.
+    found.components().collect()
+}
+
+/// The environment in a project: in its folder, or in one of the folders in there.
+pub fn environment(root: &Path) -> Option<PathBuf> {
+    let is = |folder: &PathBuf| (folder.join("pyvenv.cfg").is_file() || folder.join("conda-meta").is_dir()) && python_in(folder).is_file();
+    let inside = |folder: &Path| {
+        let usual = [".venv", "venv", ".conda"].map(|n| folder.join(n)).into_iter().find(is);
+        usual.or_else(|| folders(folder).into_iter().find(is))
+    };
+    inside(root).or_else(|| {
+        let parts = folders(root).into_iter().filter(|f| !f.ends_with("node_modules") && !f.ends_with(".git"));
+        parts.take(50).find_map(|f| inside(&f))
+    })
+}
+
+/// The folders in a folder, by name.
+fn folders(folder: &Path) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut all: Vec<PathBuf> = all.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
+    all.sort();
+    all
+}
+
+/// When packages were last added to an environment or removed.
+pub fn packages_changed(environment: &Path) -> Option<std::time::SystemTime> {
+    let mut places = vec![environment.join("Lib")];
+    places.extend(folders(&environment.join("lib")));
+    places.iter().find_map(|p| std::fs::metadata(p.join("site-packages")).ok()?.modified().ok())
+}
+
+/// The environment that a tool made for the project outside of it.
+fn managed(root: &Path) -> Option<(PathBuf, String)> {
+    let poetry = || {
+        let project = std::fs::read_to_string(root.join("pyproject.toml")).unwrap_or_default();
+        root.join("poetry.lock").is_file() || project.contains("[tool.poetry]")
+    };
+    let (tool, args, name): (_, &[&str], _) = match () {
+        () if poetry() => ("poetry", &["env", "info", "--path"], "Poetry"),
+        () if root.join("Pipfile").is_file() => ("pipenv", &["--venv"], "Pipenv"),
+        () => return None,
+    };
+    let out = quiet(&on_path(tool)?).args(args).current_dir(root).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let python = python_in(Path::new(text.lines().next()?.trim()));
+    (out.status.success() && python.is_absolute() && python.is_file()).then(|| (python, name.to_owned()))
 }
 
 /// Something that isn't there doesn't have to be deleted.
@@ -351,6 +435,26 @@ mod tests {
             let mut all = lock["packages"].as_object().unwrap().iter().filter(|(k, _)| !k.is_empty());
             assert!(all.all(|(_, p)| p["integrity"].is_string() && p["resolved"].as_str().unwrap().starts_with("https://registry.npmjs.org/")));
         }
+    }
+
+    #[test]
+    fn environments_are_found_by_what_is_in_them() {
+        let root = std::env::temp_dir().join(format!("codecraft-python-{}", std::process::id()));
+        let make = |name: &str| {
+            let python = root.join(name).join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
+            std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+            std::fs::write(&python, "").unwrap();
+            std::fs::write(root.join(name).join("pyvenv.cfg"), "").unwrap();
+        };
+        std::fs::create_dir_all(root.join(".venv")).unwrap();
+        assert_eq!(environment(&root), None, "nothing in it");
+        make("backend/.venv");
+        assert_eq!(environment(&root), Some(root.join("backend").join(".venv")));
+        make("my-env");
+        assert_eq!(environment(&root), Some(root.join("my-env")));
+        make(".venv");
+        assert_eq!(environment(&root), Some(root.join(".venv")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

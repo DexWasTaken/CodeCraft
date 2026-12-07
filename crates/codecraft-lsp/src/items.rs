@@ -97,7 +97,7 @@ fn text_of(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
 }
 
-fn span(range: &Value) -> Option<Span> {
+pub fn span(range: &Value) -> Option<Span> {
     let place = |at: &Value| Some((at["line"].as_u64()? as u32, at["character"].as_u64()? as u32));
     Some((place(&range["start"])?, place(&range["end"])?))
 }

@@ -191,6 +191,8 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 - **Problems:** a wavy underline, the line number in the problem's colour with its icon at the gutter's left edge, and a 6x3px mark on the right edge of the editor. Unused code is faded, except on the caret's line.
 - **Indent lines:** 1px `line_soft` lines from under a block's first line to above its last, none at the left edge. The one for the block around the caret uses `line_number` at 70%.
 - **Completion list:** a `raised` popup whose names line up with the code, under the caret's line or above it. At most ten 24px rows in the code font: a letter badge, the name with the typed letters in the accent colour and underlined, and where it is from at the right edge. The picked row uses `select`, and a footer names the keys. Documentation shows beside it after half a second.
+- **Explain popup:** a `raised` popup under the name (above it when there is more room), at most 560px wide and 320px high, then it scrolls. Problems come first, then a `line` divider, the type as coloured code, and the documentation.
+- **Parameter popup:** a small `raised` popup above the call, in the code font. Text is `muted`; the parameter at the caret is in `text` with an underline.
 - **Language bar:** a `raised` strip under the breadcrumbs that says what is missing and from where it comes, with the main answer in `select` and the others plain. It never covers code and never takes the keyboard.
 - **Quick-fix popup:** the reason on top, then options with icons; the selected option uses `select`; a key-hint footer.
 - **Tool-window stripes:** 30px icon buttons; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour.
