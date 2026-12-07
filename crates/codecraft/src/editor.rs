@@ -23,6 +23,7 @@ use crate::git::{self, LineMark};
 use crate::guides;
 use crate::icons::{self, Icon};
 use crate::problems;
+use crate::session::Spot;
 use crate::snippet::Snippet;
 use crate::tips::Tips;
 
@@ -402,6 +403,34 @@ impl Doc {
             away.restore = true;
             place(*side).map(|new| *side = new).is_some()
         });
+    }
+
+    /// The carets and scroll positions to keep for next time, the current one first.
+    pub fn spots(&self) -> Vec<Spot> {
+        let spot = |view, sel: Selection, scroll: Vec2| Spot {
+            view,
+            anchor: cursor::line_col(&self.buffer, sel.anchor),
+            head: cursor::line_col(&self.buffer, sel.head),
+            // Folds don't come back, so go by lines.
+            top: self.line_at((scroll.y / LINE_H).round().max(0.0) as usize),
+            left: scroll.x.round(),
+        };
+        let away = self.away.iter().map(|(side, a)| spot(*side, a.sel, a.scroll));
+        std::iter::once(spot(self.side, self.sel, self.scroll)).chain(away).collect()
+    }
+
+    /// Go back to the places `spots` gave, in a file that was just opened.
+    pub fn restore_spots(&mut self, spots: &[Spot]) {
+        for spot in spots.iter().rev() {
+            self.enter(spot.view);
+            let at = |(line, col)| cursor::pos(&self.buffer, line, col);
+            self.sel = Selection::new(at(spot.anchor), at(spot.head));
+            let top = spot.top.min(self.buffer.len_lines().saturating_sub(1));
+            self.scroll = vec2(spot.left, top as f32 * LINE_H);
+            self.restore = true;
+        }
+        self.away.retain(|(side, _)| spots.iter().any(|s| s.view == *side));
+        self.focus = false;
     }
 
     pub fn path(&self) -> Option<&Path> {

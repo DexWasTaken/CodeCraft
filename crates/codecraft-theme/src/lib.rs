@@ -132,6 +132,30 @@ impl Palette {
             .unwrap_or_else(|| self.shell.lerp_to_gamma(self.text, 0.2))
     }
 
+    /// The 16 basic colours of a terminal: black, red, green, yellow, blue, magenta, cyan and white, and
+    /// those again but brighter. Text in them still has to be made readable on what is behind it.
+    pub fn terminal(&self) -> [Color32; 16] {
+        let dark = is_dark(self.panel);
+        let on = |r, g, b| readable(Color32::from_rgb(r, g, b), self.panel);
+        let (black, white) = if dark { (self.panel, self.text) } else { (self.text, self.panel) };
+        let bright = |c: Color32| c.lerp_to_gamma(if dark { Color32::WHITE } else { Color32::BLACK }, 0.2);
+        let colors = [
+            readable(self.error, self.panel),
+            readable(self.ok, self.panel),
+            on(0xD9, 0xB4, 0x4A),
+            readable(self.link, self.panel),
+            on(0xC5, 0x86, 0xC0),
+            on(0x4F, 0xB8, 0xC4),
+        ];
+        let [red, green, yellow, blue, magenta, cyan] = colors;
+        let [red2, green2, yellow2, blue2, magenta2, cyan2] = colors.map(bright);
+        let (grey, light) = (black.lerp_to_gamma(white, 0.45), black.lerp_to_gamma(white, 0.85));
+        let black = black.lerp_to_gamma(white, 0.12);
+        [
+            black, red, green, yellow, blue, magenta, cyan, light, grey, red2, green2, yellow2, blue2, magenta2, cyan2, white,
+        ]
+    }
+
     /// The colours apart from code, in the groups they are edited in.
     pub fn colors_mut(&mut self) -> [(&'static str, Vec<Named<'_>>); 4] {
         [

@@ -310,7 +310,7 @@ impl Store {
     /// The look from last time. `CODECRAFT_CONFIG` names another folder for the files. Developer
     /// captures without one neither read nor change the user's.
     pub fn open() -> (Store, Look) {
-        let dir = std::env::var_os("CODECRAFT_CONFIG").map(PathBuf::from);
+        let dir = std::env::var_os("CODECRAFT_CONFIG").map(|d| crate::whole(d.into()));
         let dir = dir.or_else(|| {
             if std::env::var_os("CODECRAFT_CAPTURE").is_some() {
                 None

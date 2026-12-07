@@ -6,7 +6,7 @@
 //! point X, Y; press and release play on separate steps; `altclick` holds Alt and `ctrlclick` Ctrl),
 //! `hover:X:Y` (move the pointer there; `ctrlhover` holds Ctrl), `shift` (press and let go of Shift),
 //! `wheel:X:Y:DY` (turn the wheel over X, Y), `wait:MS`, and `folder:PATH` (as if PATH was picked in the
-//! "Open folder" dialog).
+//! "Open folder" dialog). `drag:X:Y:X:Y` drags with the left button and `rightclick:X:Y` opens a menu.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -58,7 +58,42 @@ impl Script {
 }
 
 fn parse(step: &str) -> Vec<Step> {
+    if let Some(steps) = drag(step) {
+        return steps;
+    }
     one(step).map_or_else(|| click(step).unwrap_or_default(), |s| vec![s])
+}
+
+/// `drag:X:Y:X:Y` as a press, two moves and a release, and `rightclick:X:Y`.
+fn drag(step: &str) -> Option<Vec<Step>> {
+    let (verb, at) = step.split_once(':')?;
+    let n: Vec<f32> = at.split(':').filter_map(|n| n.parse().ok()).collect();
+    let button = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let (left, right) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+    match (verb, n.as_slice()) {
+        ("drag", [x1, y1, x2, y2]) => {
+            let (from, to) = (egui::pos2(*x1, *y1), egui::pos2(*x2, *y2));
+            Some(vec![
+                Step::Events(vec![Event::PointerMoved(from), button(from, left, true)]),
+                Step::Events(vec![Event::PointerMoved(from.lerp(to, 0.5))]),
+                Step::Events(vec![Event::PointerMoved(to)]),
+                Step::Events(vec![button(to, left, false)]),
+            ])
+        }
+        ("rightclick", [x, y]) => {
+            let pos = egui::pos2(*x, *y);
+            Some(vec![
+                Step::Events(vec![Event::PointerMoved(pos), button(pos, right, true)]),
+                Step::Events(vec![button(pos, right, false)]),
+            ])
+        }
+        _ => None,
+    }
 }
 
 /// `click:X:Y` as a move-and-press step and a release step.

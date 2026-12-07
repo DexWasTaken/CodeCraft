@@ -165,6 +165,7 @@ Restrained: neutral (or icon-tinted) planes, with brand green carrying only mean
 - **Small** (400, 12px): breadcrumbs, status bar, durations.
 - **Code** (400, 13.5px, 22px line): the editor.
 - **Console** (400, 12.5px, 20px line): run output.
+- **Terminal** (Cascadia Mono 400, 13px, 18px line): no ligatures, as every sign counts there.
 - **Inlay hint** (UI 11.5px on a hint chip): parameter and type hints inside code.
 
 ## Layout
@@ -198,6 +199,7 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 - **Quick-fix bulb:** in the marker column of the caret's line, 14px in the yellow for text. A breakpoint there wins.
 - **Rename field:** a small `raised` popup under the name with one field in the code font, the old name selected. A key hint below it makes room for what is wrong with the new name.
 - **Rename preview:** a 760px dialog. Files and, indented under them, the lines that change, each with a checkbox. In a line the old text is `muted` and struck through, and the new text follows on a soft `indicator` background. Only Rename is filled with `select`.
+- **Terminal:** a 32px head with 24px tabs, **+** and a menu of shells, over text on the `panel` plane. The 16 basic colours come from the theme (`Palette::terminal`): `error`, `ok` and `link` are red, green and blue. Text a program prints always clears 4.5:1 on what is behind it, unless it asks for dim text. The cursor uses `caret`, filled with the keyboard and an outline without. Lines of boxes and bars are drawn, not from the font, so they join.
 - **Tool-window stripes:** 30px icon buttons; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour.
 - **Theme menu:** "Theme" and "Corners" groups of radio items, with swatches or a corner preview on each row, then **More…**.
 - **Welcome screen:** fills the window when nothing is open, and for New project and Clone over an open project (Back or Escape returns). A 230px list on the shell with 30px rows, next to one island. Projects are 50px rows with a 30px initials badge; without any there are 56px tiles in the middle. Forms are at most 760px wide, with 80px labels, and fields and checkboxes get a `line` border.

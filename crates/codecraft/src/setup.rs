@@ -354,7 +354,7 @@ fn own_ruff(root: &Path) -> Option<PathBuf> {
     environment(root).map(|e| e.join(name)).filter(|r| r.is_file())
 }
 
-fn name_of(folder: &Path) -> String {
+pub fn name_of(folder: &Path) -> String {
     folder.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
@@ -382,6 +382,21 @@ pub fn environment(root: &Path) -> Option<PathBuf> {
         let parts = folders(root).into_iter().filter(|f| !f.ends_with("node_modules") && !f.ends_with(".git"));
         parts.take(50).find_map(|f| inside(&f))
     })
+}
+
+/// The environment for a terminal in a project: one in there, the one `python` is from, or one that Poetry or
+/// Pipenv made. This may run programs, so only for trusted folders.
+pub fn environment_to_use(root: &Path, python: Option<&Path>) -> Option<PathBuf> {
+    environment(root)
+        .or_else(|| environment_of(python?))
+        .or_else(|| environment_of(&managed(root)?.0))
+}
+
+/// The environment a Python is in, when it is in one.
+fn environment_of(python: &Path) -> Option<PathBuf> {
+    let folders = python.ancestors().skip(1).take(2);
+    let mut found = folders.filter(|f| f.join("pyvenv.cfg").is_file() || f.join("conda-meta").is_dir());
+    found.next().map(Path::to_path_buf)
 }
 
 /// The folders in a folder, by name.

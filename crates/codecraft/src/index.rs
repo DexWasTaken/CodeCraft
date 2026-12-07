@@ -57,6 +57,8 @@ pub struct Index {
     root: PathBuf,
     shared: Arc<Shared>,
     changes: mpsc::Sender<Change>,
+    /// What does the work, until it starts.
+    worker: Option<(Worker, mpsc::Receiver<Change>)>,
 }
 
 impl Drop for Index {
@@ -66,7 +68,7 @@ impl Drop for Index {
 }
 
 impl Index {
-    /// Index `root`. The result is kept in the folder `dir`, if there is one.
+    /// An index of `root`, which is made once `start` is called. The result is kept in the folder `dir`, if there is one.
     pub fn new(root: &Path, dir: Option<PathBuf>, ctx: &egui::Context) -> Index {
         let (changes, rx) = mpsc::channel();
         let shared = Arc::new(Shared::default());
@@ -78,11 +80,18 @@ impl Index {
             shared: shared.clone(),
             ctx: ctx.clone(),
         };
-        std::thread::spawn(move || worker.run(&rx));
         Index {
             root: root.to_path_buf(),
             shared,
             changes,
+            worker: Some((worker, rx)),
+        }
+    }
+
+    /// Start to work, after the window has been drawn.
+    pub fn start(&mut self) {
+        if let Some((worker, rx)) = self.worker.take() {
+            std::thread::spawn(move || worker.run(&rx));
         }
     }
 
@@ -550,7 +559,8 @@ mod tests {
         std::fs::write(root.join("a.py"), "def f(): pass\n").unwrap();
         std::fs::write(root.join("b.py"), "from a import f\nf()\n").unwrap();
         let ctx = egui::Context::default();
-        let index = Index::new(&root, Some(saved.clone()), &ctx);
+        let mut index = Index::new(&root, Some(saved.clone()), &ctx);
+        index.start();
         let first = wait(&index, |p| p.ready);
         assert_eq!(first.files.len(), 2);
 

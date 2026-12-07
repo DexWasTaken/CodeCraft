@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appearance;
+mod cells;
 mod changes;
 mod colors;
 mod commands;
@@ -32,9 +33,12 @@ mod results;
 mod script;
 mod search;
 mod servers;
+mod session;
 mod setup;
+mod shells;
 mod snippet;
 mod start;
+mod terminal;
 mod tips;
 mod tree;
 mod watch;
@@ -68,6 +72,8 @@ const NEW_WINDOW: &str = "--new";
 const GIT_EVERY: Duration = Duration::from_secs(2);
 /// How soon to look again at a file another program still has locked.
 const DISK_RETRY: Duration = Duration::from_secs(1);
+/// How often to look whether the open files and carets are still those that were kept for next time.
+const SESSION_EVERY: Duration = Duration::from_secs(5);
 /// How long a note stays in the status bar.
 const NOTE_TIME: Duration = Duration::from_secs(5);
 /// Places to go back to past this many are forgotten.
@@ -91,9 +97,23 @@ impl Start {
         if arg == NEW_WINDOW {
             return Start::Empty;
         }
-        let path = PathBuf::from(arg);
-        let path = std::path::absolute(&path).unwrap_or(path);
+        let path = whole(arg.into());
         if path.is_file() { Start::File(path) } else { Start::Folder(path) }
+    }
+}
+
+/// A path that doesn't depend on the current folder.
+fn whole(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+/// Work in the folder of the app. Windows also looks for libraries in the current folder, and that can be a
+/// project nobody trusts yet.
+fn leave_current_folder() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(folder) = exe.parent()
+    {
+        let _ = std::env::set_current_dir(folder);
     }
 }
 
@@ -208,6 +228,11 @@ struct App {
     results: results::Results,
     servers: servers::Servers,
     problems: problems::Window,
+    terminals: terminal::Terminals,
+    sessions: session::Store,
+    session_at: Instant,
+    /// The folder was only just opened. What is slow starts once the window has been drawn.
+    fresh: bool,
     /// A question about a name, with the file, revision and caret it was asked at.
     asked: Option<(mpsc::Receiver<index::Answer>, (PathBuf, u64, usize))>,
     /// The same, while the language server has it.
@@ -298,6 +323,7 @@ impl App {
         let mut app = App::new(cc, root, store, look, folders);
         if app.has_folder() {
             app.remember_folder();
+            app.restore_session();
         }
         if let Some(file) = file {
             app.open(&file);
@@ -326,6 +352,11 @@ impl App {
             results: results::Results::default(),
             servers: servers::Servers::new(&root, store.dir().map(Path::to_path_buf)),
             problems: problems::Window::default(),
+            terminals: terminal::Terminals::default(),
+            // What `CODECRAFT_OPEN` shows isn't from last time, and isn't kept.
+            sessions: session::Store::new(store.dir().filter(|_| std::env::var_os("CODECRAFT_OPEN").is_none()).map(|d| d.join("sessions"))),
+            session_at: Instant::now(),
+            fresh: true,
             asked: None,
             exact: None,
             back: Vec::new(),
@@ -403,7 +434,7 @@ impl App {
             .ok()
             .and_then(|t| Bottom::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(&t)))
         {
-            self.bottom = bottom;
+            self.show_window(bottom);
         }
         if let Ok(files) = std::env::var("CODECRAFT_OPEN") {
             for file in files.split(';').filter(|f| !f.is_empty()) {
@@ -414,12 +445,13 @@ impl App {
         self.script = script::Script::from_env();
         if let Some(path) = std::env::var_os("CODECRAFT_CAPTURE") {
             self.capture = Some(Capture {
-                path: PathBuf::from(path),
+                path: whole(path.into()),
                 started: std::time::Instant::now(),
                 delay: std::time::Duration::from_millis(std::env::var("CODECRAFT_CAPTURE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000)),
                 requested: false,
             });
         }
+        leave_current_folder();
         self
     }
 
@@ -622,6 +654,125 @@ impl App {
     fn show_window(&mut self, tool: Bottom) {
         self.bottom = tool;
         self.show_bottom = true;
+        if tool == Bottom::Terminal {
+            self.terminals.open(true);
+        }
+    }
+
+    /// Hide the bottom tool window. The editor gets the keyboard when that was in there.
+    fn hide_bottom(&mut self) {
+        self.show_bottom = false;
+        if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
+            doc.focus |= self.bottom == Bottom::Terminal;
+        }
+    }
+
+    /// Show the terminal and give it the keyboard, or hide it when it has that already.
+    fn toggle_terminal(&mut self) {
+        if self.terminals.focused {
+            self.hide_bottom();
+        } else {
+            self.show_window(Bottom::Terminal);
+        }
+    }
+
+    fn terminal_scope(&self) -> terminal::Scope<'_> {
+        terminal::Scope {
+            root: &self.root,
+            trusted: self.servers.is_trusted(),
+            python: self.servers.python().map(|p| p.path.clone()),
+            blocked: self.dialog_open(),
+        }
+    }
+
+    fn terminal_body(&mut self, ui: &mut Ui) {
+        let (p, radius) = (self.palette, self.radii().small);
+        let mut terminals = std::mem::take(&mut self.terminals);
+        let closed = terminals.show(ui, &p, radius, &self.terminal_scope());
+        self.terminals = terminals;
+        if closed {
+            self.hide_bottom();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Keep the terminals in step, also those that aren't on screen.
+    fn tick_terminals(&mut self, ctx: &egui::Context) {
+        let shown = self.show_bottom && self.bottom == Bottom::Terminal && !self.at_welcome();
+        if self.terminals.tick(ctx) && shown {
+            self.hide_bottom();
+        } else if shown {
+            return;
+        }
+        self.terminals.hide();
+    }
+
+    /// What is open now.
+    fn session(&self) -> session::Session {
+        // Every tab has a path, so places in the list stay the same.
+        let files = self.tabs.iter().map(|t| (t.path().map(Path::to_path_buf).unwrap_or_default(), t.spots()));
+        session::Session {
+            files: files.collect(),
+            layout: self.layout,
+            views: self.views.clone(),
+            side: self.side,
+            split: (self.split_at.x, self.split_at.y),
+            project: self.show_project,
+            outline: self.show_outline,
+            bottom: self.bottom.name().to_owned(),
+            show_bottom: self.show_bottom,
+        }
+    }
+
+    /// Keep what is open for the next time this folder is.
+    fn keep_session(&mut self) {
+        self.session_at = Instant::now();
+        let session = self.session();
+        if let Err(e) = self.sessions.save(&self.root, &session) {
+            self.error = Some(format!("Couldn't save which files are open: {e}"));
+        }
+    }
+
+    /// Open what was open in this folder last time. Files that are gone are left out, with their views.
+    fn restore_session(&mut self) {
+        let Some(session) = self.sessions.load(&self.root) else { return };
+        self.show_project = session.project;
+        self.show_outline = session.outline;
+        self.show_bottom = session.show_bottom;
+        if let Some(bottom) = Bottom::ALL.into_iter().find(|b| b.name() == session.bottom) {
+            self.bottom = bottom;
+        }
+        if self.servers.is_trusted() {
+            self.terminals.open(false);
+        }
+        self.split_at = vec2(session.split.0, session.split.1);
+        let mut places = Vec::new();
+        for (path, spots) in &session.files {
+            let place = self.load(path).ok();
+            let count = session.layout.count();
+            let spots: Vec<session::Spot> = spots.iter().copied().filter(|s| s.view < count).collect();
+            if let Some(tab) = place.and_then(|i| self.tabs.get_mut(i)) {
+                tab.restore_spots(&spots);
+                self.recent.push(path.clone());
+            }
+            places.push(place);
+        }
+        if self.tabs.is_empty() {
+            return;
+        }
+        let views = session.views.iter().take(session.layout.count());
+        let views: Vec<Option<usize>> = views.map(|v| places.get(*v).copied().flatten()).collect();
+        let left: Vec<usize> = (0..views.len()).filter(|v| views[*v].is_some()).collect();
+        if !left.is_empty() {
+            self.layout = session.layout;
+            self.side = session.side.min(session.layout.count() - 1);
+            self.views = views.into_iter().map(Option::unwrap_or_default).collect();
+            let (layout, kept) = self.layout.without_closed(left);
+            if layout != self.layout {
+                self.arrange(layout, &kept);
+            }
+        }
+        self.show_tab(self.views.get(self.side).copied().unwrap_or(0));
     }
 
     fn show_file(&mut self, path: &Path) {
@@ -629,19 +780,25 @@ impl App {
             self.show_tab(i);
             return;
         }
-        match Buffer::open(path) {
-            Ok(mut buffer) => {
-                let shared = self.changes.opened(path, &mut buffer);
-                let mut doc = editor::Doc::new(path, buffer);
-                doc.shared = shared;
-                doc.set_problems(self.servers.problems(path));
-                self.history.keep(&doc);
-                self.tabs.push(doc);
-                self.show_tab(self.tabs.len() - 1);
+        match self.load(path) {
+            Ok(index) => {
+                self.show_tab(index);
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("Couldn't open {}: {e}", path.display())),
         }
+    }
+
+    /// Open a file in a new tab, which isn't shown yet.
+    fn load(&mut self, path: &Path) -> Result<usize, TextError> {
+        let mut buffer = Buffer::open(path)?;
+        let shared = self.changes.opened(path, &mut buffer);
+        let mut doc = editor::Doc::new(path, buffer);
+        doc.shared = shared;
+        doc.set_problems(self.servers.problems(path));
+        self.history.keep(&doc);
+        self.tabs.push(doc);
+        Ok(self.tabs.len() - 1)
     }
 
     /// Show a tab in the view with the keyboard.
@@ -742,6 +899,11 @@ impl App {
             Command::Fixes => self.quick_fixes(ctx),
             Command::Format => self.format(ctx),
             Command::Rename => self.start_rename(ctx),
+            Command::CloseTab if self.terminals.focused => {
+                if self.terminals.close_active() {
+                    self.hide_bottom();
+                }
+            }
             Command::CloseTab => match self.active {
                 Some(i) => self.close(i),
                 None => self.close_page(),
@@ -805,7 +967,13 @@ impl App {
             Command::Outline => self.show_outline = !self.show_outline,
             Command::Results => self.show_window(Bottom::Find),
             Command::Run => self.show_window(Bottom::Run),
-            Command::Terminal => self.show_window(Bottom::Terminal),
+            Command::Terminal => self.toggle_terminal(),
+            Command::NewTerminal => {
+                self.show_window(Bottom::Terminal);
+                let mut terminals = std::mem::take(&mut self.terminals);
+                terminals.add(0, &self.terminal_scope(), ctx);
+                self.terminals = terminals;
+            }
             Command::Problems => self.show_window(Bottom::Problems),
             Command::Git => self.show_window(Bottom::Git),
             Command::History => self.show_window(Bottom::History),
@@ -1334,6 +1502,9 @@ impl App {
     fn switch_folder(&mut self, ctx: &egui::Context) {
         let Some(root) = self.next_root.take() else { return };
         self.keep_unsaved();
+        self.keep_session();
+        self.terminals = terminal::Terminals::default();
+        self.fresh = true;
         self.search = search::Search::default();
         self.index = index::Index::new(&root, self.store.dir().map(|d| d.join("index")), ctx);
         self.results = results::Results::default();
@@ -1364,6 +1535,7 @@ impl App {
         }
         self.root = root;
         self.remember_folder();
+        self.restore_session();
         self.repo = None;
         // Drops the answer of a refresh still running for the old folder.
         self.repo_rx = None;
@@ -1455,6 +1627,7 @@ impl App {
         use egui::{Event, PointerButton};
         let find_now = std::mem::take(&mut self.find_now);
         let dialog = self.dialog_open();
+        let terminal = self.terminals.focused;
         self.fixes_keys(ctx);
         let mut commands = Vec::new();
         ctx.input_mut(|i| {
@@ -1466,6 +1639,7 @@ impl App {
                     _ => None,
                 };
                 let ours = command.filter(|c| !matches!(c, Command::Edit(_)) && (!dialog || *c == Command::FindAnything));
+                let ours = ours.filter(|c| !terminal || dialog || terminal::Terminals::leaves(*c));
                 commands.extend(ours);
                 ours.is_none()
             });
@@ -1493,6 +1667,7 @@ impl App {
         // Escape closes an open menu or colour picker before the find bar.
         if self.find.open
             && !self.results.focused
+            && !terminal
             && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
             && !doc.picker_open()
             && !self.complete.is_open()
@@ -1518,6 +1693,8 @@ impl App {
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
+        } else if ctx.input(|i| i.viewport().close_requested()) {
+            self.keep_session();
         }
     }
 
@@ -1691,6 +1868,9 @@ impl eframe::App for App {
                 self.tree.refresh(None);
             }
         }
+        if (self.focused && !focused) || self.session_at.elapsed() > SESSION_EVERY {
+            self.keep_session();
+        }
         self.focused = focused;
         self.tick_disk(ui.ctx());
         self.tick_git(ui.ctx());
@@ -1699,7 +1879,14 @@ impl eframe::App for App {
             ui.ctx().request_repaint_after(wait);
         }
         self.tick_welcome(ui.ctx());
-        self.tick_servers(ui.ctx());
+        if !self.fresh {
+            self.index.start();
+            self.tick_servers(ui.ctx());
+        }
+        if std::mem::take(&mut self.fresh) {
+            ui.ctx().request_repaint();
+        }
+        self.tick_terminals(ui.ctx());
         self.shortcuts(ui.ctx());
         self.tick_answer();
 
@@ -2109,10 +2296,9 @@ impl App {
     /// Open a bottom tool window, or hide it when it is already the one showing.
     fn show_tool(&mut self, tool: Bottom) {
         if self.show_bottom && self.bottom == tool {
-            self.show_bottom = false;
+            self.hide_bottom();
         } else {
-            self.bottom = tool;
-            self.show_bottom = true;
+            self.show_window(tool);
         }
     }
 
@@ -2134,7 +2320,11 @@ impl App {
             ui.add_space((ui.available_height() - tools * 34.0 - 4.0).max(0.0));
             for tool in Bottom::ALL {
                 let on = self.show_bottom && self.bottom == tool;
-                if icons::icon_button(ui, &p, r, 30.0, tool.icon(), tool.name(), tone(on)).clicked() {
+                let tip = match tool {
+                    Bottom::Terminal => commands::tip(tool.name(), Command::Terminal),
+                    _ => tool.name().to_owned(),
+                };
+                if icons::icon_button(ui, &p, r, 30.0, tool.icon(), &tip, tone(on)).clicked() {
                     self.show_tool(tool);
                 }
             }
@@ -2309,7 +2499,7 @@ impl App {
                 };
                 let resp = icons::chip(ui, &p, &style, tool.name(), parts);
                 if resp.clicked() {
-                    self.bottom = tool;
+                    self.show_window(tool);
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2319,7 +2509,7 @@ impl App {
             });
         });
         if hide {
-            self.show_bottom = false;
+            self.hide_bottom();
         }
         // The body gets exactly the rest of the panel. The panel takes its next size from what its
         // content used, so the body must claim no more and no less than this rect, or the panel
@@ -2331,7 +2521,7 @@ impl App {
         match self.bottom {
             Bottom::Find => self.find_body(&mut child),
             Bottom::Run => self.run_body(&mut child),
-            Bottom::Terminal => empty_state(&mut child, &p, "The terminal arrives in milestone M4 (see PLAN.md), with run configurations."),
+            Bottom::Terminal => self.terminal_body(&mut child),
             Bottom::Problems => self.problems_body(&mut child),
             Bottom::Git => self.git_body(&mut child),
             Bottom::History => {
@@ -2734,6 +2924,7 @@ impl App {
             }
         }
         let matches = if main { self.find.shown() } else { &[] };
+        let wanted = tab.focus;
         let outcome = editor::show(
             ui,
             tab,
@@ -2746,6 +2937,10 @@ impl App {
             blocked,
             main,
         );
+        // After a dialog, the keyboard goes back to the terminal when it was there.
+        if blocked && self.terminals.had_focus {
+            tab.focus = wanted;
+        }
         if outcome.error.is_some() {
             self.error = outcome.error;
         }
@@ -3072,7 +3267,10 @@ fn install_fonts(ctx: &egui::Context) {
         add("segoe-ui", "segoeui.ttf", egui::FontFamily::Proportional);
         add("segoe-ui-semibold", "seguisb.ttf", egui::FontFamily::Name(icons::SEMIBOLD.into()));
         add("cascadia-code", "CascadiaCode.ttf", egui::FontFamily::Monospace);
+        add("cascadia-mono", "CascadiaMono.ttf", egui::FontFamily::Name(cells::FAMILY.into()));
     }
+    let code = fonts.families.get(&egui::FontFamily::Monospace).cloned().unwrap_or_default();
+    fonts.families.entry(egui::FontFamily::Name(cells::FAMILY.into())).or_default().extend(code);
     ctx.set_fonts(fonts);
 }
 

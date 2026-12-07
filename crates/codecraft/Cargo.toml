@@ -15,6 +15,7 @@ path = "src/main.rs"
 codecraft-lsp.workspace = true
 codecraft-model.workspace = true
 codecraft-syntax.workspace = true
+codecraft-terminal.workspace = true
 codecraft-text.workspace = true
 codecraft-theme.workspace = true
 egui.workspace = true

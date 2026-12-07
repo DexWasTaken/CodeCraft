@@ -13,6 +13,7 @@ publish = false
 codecraft-lsp = { path = "crates/codecraft-lsp" }
 codecraft-model = { path = "crates/codecraft-model" }
 codecraft-syntax = { path = "crates/codecraft-syntax" }
+codecraft-terminal = { path = "crates/codecraft-terminal" }
 codecraft-text = { path = "crates/codecraft-text" }
 codecraft-theme = { path = "crates/codecraft-theme" }
 egui = "0.37"
@@ -25,6 +26,8 @@ ropey = { version = "1.6", default-features = false, features = ["simd"] }
 
 ropey.opt-level = 3
 regex-automata.opt-level = 3
+alacritty_terminal.opt-level = 3
+vte.opt-level = 3
 codecraft-model.opt-level = 3
 codecraft-syntax.opt-level = 3
 
