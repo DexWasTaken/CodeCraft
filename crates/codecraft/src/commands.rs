@@ -43,7 +43,13 @@ pub enum Command {
     HideTools,
     ResetTools,
     Results,
+    /// The window. `Start` is what runs something.
     Run,
+    Start,
+    StartFile,
+    Rerun,
+    Stop,
+    EditSetups,
     Terminal,
     NewTerminal,
     Problems,
@@ -115,6 +121,7 @@ pub const ALL: &[Entry] = &[
     entry(Command::Fixes, "Quick fixes", &[(ALT, Key::Enter)]),
     entry(Command::Format, "Format code", &[(CTRL_ALT, Key::L)]),
     entry(Command::Rename, "Rename", &[(SHIFT, Key::F6)]),
+    entry(Command::Start, "Run what is picked in the toolbar", &[(SHIFT, Key::F10)]),
     entry(Command::Split, "Split the editor, or go back to one view", &[(CTRL, Key::Backslash)]),
     entry(Command::OpenFolder, "Open folder…", &[(CTRL_SHIFT, Key::O)]),
     entry(Command::OpenFile, "Open file…", &[(CTRL, Key::O)]),
@@ -170,7 +177,11 @@ pub const ALL: &[Entry] = &[
     entry(Command::HideTools, "Hide all tool windows, or bring them back", &[(CTRL_SHIFT, Key::F12)]),
     entry(Command::ResetTools, "Restore the default places of the tool windows", &[]),
     entry(Command::Results, "Find window", &[]),
-    entry(Command::Run, "Run window", &[]),
+    entry(Command::Run, "Run window", &[(ALT, Key::Num4)]),
+    entry(Command::StartFile, "Run the current file", &[(CTRL_SHIFT, Key::F10)]),
+    entry(Command::Rerun, "Run again", &[(CTRL, Key::F5)]),
+    entry(Command::Stop, "Stop what runs", &[(CTRL, Key::F2)]),
+    entry(Command::EditSetups, "Edit run setups…", &[]),
     entry(Command::Terminal, "Terminal window", &[(ALT, Key::F12)]),
     entry(Command::NewTerminal, "New terminal", &[]),
     entry(Command::Problems, "Problems window", &[]),
@@ -181,7 +192,7 @@ pub const ALL: &[Entry] = &[
 ];
 
 /// How many of `ALL` to suggest.
-pub const SUGGESTED: usize = 16;
+pub const SUGGESTED: usize = 17;
 
 impl Entry {
     /// Its keys as text, or nothing when it has none.

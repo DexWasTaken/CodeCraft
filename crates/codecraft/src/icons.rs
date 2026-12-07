@@ -96,6 +96,13 @@ pub fn ui_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
+/// Text on one line, cut off with … when it is wider than `width`.
+pub fn short(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), egui::TextFormat::simple(font, color));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+    ui.painter().layout_job(job)
+}
+
 /// Segoe UI Semibold where installed, otherwise the regular face.
 pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))

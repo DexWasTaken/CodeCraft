@@ -1,4 +1,4 @@
-//! A terminal: runs a shell in the background and keeps what it shows. `keys.rs` says what keys and the
+//! A terminal: runs a shell or one program in the background and keeps what it shows. `keys.rs` says what keys and the
 //! mouse send to it.
 
 mod keys;
@@ -6,12 +6,13 @@ mod keys;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::Child;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::index::{Column, Line as Row, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -26,7 +27,7 @@ const HISTORY: usize = 5000;
 /// A shell that fails this soon never worked, and its tab says so instead of closing.
 const TOO_SOON: Duration = Duration::from_secs(3);
 
-/// How to start a shell.
+/// How to start a shell, or one program.
 #[derive(Clone, Debug, Default)]
 pub struct Launch {
     pub program: PathBuf,
@@ -36,6 +37,9 @@ pub struct Launch {
     pub set: Vec<(String, OsString)>,
     /// Folders to look for programs in before all others.
     pub path: Vec<PathBuf>,
+    /// For one program instead of a shell: a line to show above its output. The console closes when the
+    /// program ends, and stopping it ends everything it started.
+    pub once: Option<String>,
 }
 
 impl Launch {
@@ -184,6 +188,14 @@ pub struct Screen {
     pub back: usize,
 }
 
+/// A line as the program wrote it, which can take up several rows. `cells` has the row and column of each
+/// character. Rows above the screen are below zero.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Line {
+    pub text: String,
+    pub cells: Vec<(i32, usize)>,
+}
+
 /// What a press with the mouse selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Select {
@@ -213,28 +225,34 @@ impl EventListener for Listener {
 }
 
 type Emulator = Arc<FairMutex<Term<Listener>>>;
+/// Gone once the terminal closes.
+type Master = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
+type Parser = ansi::Processor<ansi::StdSyncHandler>;
 
 pub struct Terminal {
     term: Emulator,
     size: Size,
     input: mpsc::Sender<Vec<u8>>,
-    /// Gone once the terminal closes.
-    master: Option<Box<dyn MasterPty + Send>>,
+    master: Master,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    /// The program, when everything it started ends with it.
+    tree: Option<u32>,
     ended: Arc<Mutex<Option<Ended>>>,
 }
 
-/// How a shell ended.
+/// How a shell or program ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ended {
     /// The user left it, or it stopped after a while.
     Done,
     /// It never got going. This is its exit code.
     Failed(u32),
+    /// One program ended with this exit code, and all it said is there.
+    Exit(u32),
 }
 
 impl Terminal {
-    /// Start a shell. This takes a moment. `wake` is called from another thread when there is something
+    /// Start a shell or program. This takes a moment. `wake` is called from another thread when there is something
     /// new to show.
     pub fn start(launch: &Launch, size: Size, wake: impl Fn() + Send + Sync + 'static) -> Result<Terminal, String> {
         let wake = Arc::new(wake);
@@ -257,24 +275,37 @@ impl Terminal {
             ..Config::default()
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, Listener(input.clone()))));
+        if let Some(heading) = &launch.once {
+            Parser::new().advance(&mut *term.lock(), format!("{heading}\r\n").as_bytes());
+        }
         // Windows asks where the cursor is before it starts anything, so this has to run by then.
         let (shown, tell) = (term.clone(), wake.clone());
-        std::thread::spawn(move || {
-            let mut parser = ansi::Processor::<ansi::StdSyncHandler>::new();
+        let output = std::thread::spawn(move || {
+            let mut parser = Parser::new();
             let mut buffer = vec![0; 1 << 16];
             while let Ok(n @ 1..) = reader.read(&mut buffer) {
                 parser.advance(&mut *shown.lock(), &buffer[..n]);
                 tell();
             }
+            // A program can end while it still holds back what it draws.
+            parser.stop_sync(&mut *shown.lock());
         });
         let mut child = pty.slave.spawn_command(launch.command()).map_err(|e| why(&e))?;
         drop(pty.slave);
         let killer = child.clone_killer();
+        let once = launch.once.is_some();
+        let tree = child.process_id().filter(|_| once);
         let ended = Arc::new(Mutex::new(None));
-        let (end, started) = (ended.clone(), Instant::now());
+        let master: Master = Arc::new(Mutex::new(Some(pty.master)));
+        let (end, started, open) = (ended.clone(), Instant::now(), master.clone());
         std::thread::spawn(move || {
             let code = child.wait().map_or(0, |s| s.exit_code());
-            let how = if code != 0 && started.elapsed() < TOO_SOON {
+            let how = if once {
+                // This also ends what the program left behind in its console.
+                drop(take(&open));
+                let _ = output.join();
+                Ended::Exit(code)
+            } else if code != 0 && started.elapsed() < TOO_SOON {
                 Ended::Failed(code)
             } else {
                 Ended::Done
@@ -288,8 +319,9 @@ impl Terminal {
             term,
             size,
             input,
-            master: Some(pty.master),
+            master,
             killer,
+            tree,
             ended,
         })
     }
@@ -305,10 +337,57 @@ impl Terminal {
         self.size = size;
         // Nothing may be shown in between, as it would be for the other size.
         let mut term = self.term.lock();
-        resize(&mut term, size);
-        if let Some(master) = &self.master {
-            let _ = master.resize(size.pty());
+        match self.master.lock().as_deref() {
+            Ok(Some(master)) => {
+                resize(&mut term, size);
+                let _ = master.resize(size.pty());
+            }
+            _ => term.resize(size),
         }
+    }
+
+    /// End the program, and everything it started when it isn't a shell. The result is for waiting until that
+    /// is done.
+    pub fn kill(&mut self) -> Option<Child> {
+        if self.ended().is_some() {
+            return None;
+        }
+        let child = self.tree.and_then(end_tree);
+        if child.is_none() {
+            let _ = self.killer.kill();
+        }
+        child
+    }
+
+    /// Write a line below all the program showed. Only for one that has ended.
+    pub fn note(&self, text: &str) {
+        let mut term = self.term.lock();
+        let mut parser = Parser::new();
+        // Programs that were stopped leave the screen the way they used it.
+        let reset = "\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?2004l\x1b[?25l\x1b[r\x1b[0m";
+        parser.advance(&mut *term, reset.as_bytes());
+        let rows = lines(&term, 0, term.screen_lines() as i32 - 1);
+        let last = rows.iter().rev().find(|l| !l.text.is_empty()).and_then(|l| l.cells.last());
+        let row = last.map_or(1, |c| c.0 + 1);
+        parser.advance(&mut *term, format!("\x1b[{row};1H\r\n\r\n{text}").as_bytes());
+    }
+
+    /// Whether `text` is anywhere in what it showed.
+    pub fn has(&self, text: &str) -> bool {
+        let term = self.term.lock();
+        let all = lines(&term, term.topmost_line().0, term.bottommost_line().0);
+        all.iter().any(|l| l.text.contains(text))
+    }
+
+    /// What is on screen, and the lines it is from.
+    pub fn screen_and_lines(&self) -> (Screen, Vec<Line>) {
+        let term = self.term.lock();
+        let back = term.grid().display_offset() as i32;
+        let mut lines = lines(&term, -back, term.screen_lines() as i32 - 1 - back);
+        for cell in lines.iter_mut().flat_map(|l| &mut l.cells) {
+            cell.0 += back;
+        }
+        (screen(&term), lines)
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -445,11 +524,78 @@ impl Terminal {
 impl Drop for Terminal {
     /// Everything that runs in the terminal ends with it.
     fn drop(&mut self) {
-        let _ = self.killer.kill();
-        // Windows may wait for the last output here.
-        let master = self.master.take();
-        std::thread::spawn(move || drop(master));
+        let child = self.kill();
+        let master = self.master.clone();
+        std::thread::spawn(move || {
+            if let Some(mut child) = child {
+                let _ = child.wait();
+            }
+            // Windows may wait for the last output here.
+            drop(take(&master));
+        });
     }
+}
+
+fn take(master: &Master) -> Option<Box<dyn MasterPty + Send>> {
+    master.lock().ok()?.take()
+}
+
+/// End a program with all the programs it started, and those they started. A browser that was opened on the
+/// way stays, as what opened it is gone by then.
+fn end_tree(program: u32) -> Option<Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+        let mut command = std::process::Command::new(system.join("System32\\taskkill.exe"));
+        command.args(["/T", "/F", "/PID", &program.to_string()]).creation_flags(CREATE_NO_WINDOW);
+        let none = std::process::Stdio::null;
+        command.stdin(none()).stdout(none()).stderr(none()).spawn().ok()
+    }
+    #[cfg(not(windows))]
+    {
+        // Closing the terminal tells all of them.
+        let _ = program;
+        None
+    }
+}
+
+/// The lines in rows `from` to `to`, with the rest of those that start before or go on after them.
+fn lines<T: EventListener>(term: &Term<T>, from: i32, to: i32) -> Vec<Line> {
+    // Enough for a path in a narrow window.
+    const MORE: i32 = 40;
+    let grid = term.grid();
+    let goes_on = |row: i32| grid[Row(row)][term.last_column()].flags.contains(Flags::WRAPLINE);
+    let mut first = from;
+    while first > term.topmost_line().0 && from - first < MORE && goes_on(first - 1) {
+        first -= 1;
+    }
+    let mut all = Vec::new();
+    let mut line = Line::default();
+    for row in first..=term.bottommost_line().0.min(to + MORE) {
+        for column in 0..term.columns() {
+            let cell = &grid[Row(row)][Column(column)];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            line.text.push(if cell.c.is_control() { ' ' } else { cell.c });
+            line.cells.push((row, column));
+        }
+        if goes_on(row) {
+            continue;
+        }
+        line.text.truncate(line.text.trim_end().len());
+        line.cells.truncate(line.text.chars().count());
+        all.push(std::mem::take(&mut line));
+        if row >= to {
+            break;
+        }
+    }
+    if !line.text.is_empty() {
+        all.push(line);
+    }
+    all
 }
 
 fn place(term: &Term<Listener>, at: Spot) -> (Point, Side) {
@@ -468,9 +614,9 @@ fn resize<T: EventListener>(term: &mut Term<T>, size: Size) {
     let pulled = more.min(history);
     if cfg!(windows) && pulled > 0 && !full {
         let grid = term.grid_mut();
-        grid.scroll_up(&(Line(0)..Line(size.rows as i32)), pulled);
+        grid.scroll_up(&(Row(0)..Row(size.rows as i32)), pulled);
         for cursor in [&mut grid.cursor, &mut grid.saved_cursor] {
-            cursor.point.line = (cursor.point.line - pulled as i32).max(Line(0));
+            cursor.point.line = (cursor.point.line - pulled as i32).max(Row(0));
         }
     }
 }
@@ -613,5 +759,88 @@ mod tests {
         assert!(terminal.selected().unwrap().contains("\nhello again\n"));
         terminal.text("exit\r");
         wait(&|| terminal.ended() == Some(Ended::Done));
+    }
+
+    #[test]
+    fn lines_over_several_rows_are_one_again() {
+        let term = shown(Size { columns: 4, rows: 3 }, "abcdefghij\r\n\r\n日x");
+        let all = lines(&term, 0, 2);
+        let texts: Vec<_> = all.iter().map(|l| l.text.as_str()).collect();
+        // The first two rows are out of sight.
+        assert_eq!(texts, ["abcdefghij", "", "日x"]);
+        assert_eq!((all[0].cells[0], all[0].cells[9]), ((-2, 0), (0, 1)));
+        assert_eq!(all[2].cells, [(2, 0), (2, 2)]);
+    }
+
+    #[cfg(windows)]
+    fn once(args: &[&str], size: Size) -> Terminal {
+        let launch = Launch {
+            program: std::env::var_os("ComSpec").unwrap().into(),
+            args: args.iter().map(Into::into).collect(),
+            folder: std::env::temp_dir(),
+            once: Some("what runs".to_owned()),
+            ..Launch::default()
+        };
+        Terminal::start(&launch, size, || ()).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn end(terminal: &Terminal) -> Ended {
+        let start = Instant::now();
+        loop {
+            match terminal.ended() {
+                Some(how) => return how,
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "waited too long");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn one_program_shows_everything_until_it_ends() {
+        let size = Size { columns: 30, rows: 5 };
+        let terminal = once(
+            &[
+                "/d",
+                "/c",
+                "(for /L %i in (1,1,300) do @echo line %i of a text that is too wide for it) & exit 3",
+            ],
+            size,
+        );
+        assert_eq!(end(&terminal), Ended::Exit(3));
+        terminal.note("the end");
+        let term = terminal.term.lock();
+        let all = lines(&term, term.topmost_line().0, term.bottommost_line().0);
+        let texts: Vec<_> = all.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts[..2], ["what runs", "line 1 of a text that is too wide for it"]);
+        assert_eq!(texts[texts.len() - 3..], ["line 300 of a text that is too wide for it", "", "the end"]);
+        assert_eq!(texts.len(), 303);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn stopping_a_program_ends_what_it_started() {
+        // The inner one would go on for a minute.
+        let mut terminal = once(&["/d", "/c", "cmd /d /c ping -n 60 127.0.0.1"], Size { columns: 80, rows: 10 });
+        let start = Instant::now();
+        while !terminal.has("127.0.0.1:") {
+            assert!(start.elapsed() < Duration::from_secs(20), "waited too long");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = terminal.tree.unwrap();
+        let inner = |parent: u32| {
+            let query = format!("(Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}').ProcessId");
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &query])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse::<u32>().ok()).next()
+        };
+        let cmd = inner(pid).unwrap();
+        assert!(inner(cmd).is_some());
+        terminal.kill().unwrap().wait().unwrap();
+        assert!(matches!(end(&terminal), Ended::Exit(_)));
+        assert_eq!((inner(pid), inner(cmd)), (None, None));
     }
 }

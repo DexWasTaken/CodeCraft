@@ -66,9 +66,9 @@ typography:
     fontSize: "13.5px"
     lineHeight: "22px"
   console:
-    fontFamily: "Cascadia Code, Cascadia Mono, Consolas, monospace"
-    fontSize: "12.5px"
-    lineHeight: "20px"
+    fontFamily: "Cascadia Mono, Consolas, monospace"
+    fontSize: "13px"
+    lineHeight: "18px"
 rounded:
   square-control: "0px"
   square-popup: "0px"
@@ -164,8 +164,7 @@ Restrained: neutral (or icon-tinted) planes, with brand green carrying only mean
 - **Body/UI** (400, 13px, 1.4): rows, tabs, menu items, buttons.
 - **Small** (400, 12px): breadcrumbs, status bar, durations.
 - **Code** (400, 13.5px, 22px line): the editor.
-- **Console** (400, 12.5px, 20px line): run output.
-- **Terminal** (Cascadia Mono 400, 13px, 18px line): no ligatures, as every sign counts there.
+- **Terminal** (Cascadia Mono 400, 13px, 18px line): terminals and run output. No ligatures, as every sign counts there.
 - **Inlay hint** (UI 11.5px on a hint chip): parameter and type hints inside code.
 
 ## Layout
@@ -200,9 +199,12 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 - **Rename field:** a small `raised` popup under the name with one field in the code font, the old name selected. A key hint below it makes room for what is wrong with the new name.
 - **Rename preview:** a 760px dialog. Files and, indented under them, the lines that change, each with a checkbox. In a line the old text is `muted` and struck through, and the new text follows on a soft `indicator` background. Only Rename is filled with `select`.
 - **Terminal:** a 32px head with 24px tabs, **+** and a menu of shells, over text on the `panel` plane. The 16 basic colours come from the theme (`Palette::terminal`): `error`, `ok` and `link` are red, green and blue. Text a program prints always clears 4.5:1 on what is behind it, unless it asks for dim text. The cursor uses `caret`, filled with the keyboard and an outline without. Lines of boxes and bars are drawn, not from the font, so they join.
+- **Run window:** looks like the terminal, with Run again (`ok`) and Stop (`error`) before the tabs. A tab has a green dot while it runs and an error icon after a failure. The last line says how it ended: green for finished, red for failed, plain for stopped. Links are underlined in `link`, always, not only under the pointer.
+- **Run list:** a 300px menu under the toolbar chip: Current File, then your run setups and each `package.json` under a small heading. The picked row uses `select`, and every row has a play button at the right. While the picked thing runs, the Run button shows Run again. With several running, Stop lists them.
+- **Run setups dialog:** the list with **+** and **−** at the left, the fields at the right. Empty fields say what happens without them. Only Save is filled with `select`.
 - **Tool-window heads:** 34px. The windows that share a place are tabs; without room for those, the name is a menu. **…** and Hide are at the right.
 - **Moving a tool window:** its name follows the pointer on a small plate, and the place it would go to gets a 2px `indicator` outline over a light fill of it.
-- **Tool-window stripes:** 30px icon buttons, with a short line between the windows for the top and the lower half of a side, and those for the bottom side at the end; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour.
+- **Tool-window stripes:** 30px icon buttons, with a short line between the windows for the top and the lower half of a side, and those for the bottom side at the end; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour. The Run icon has a small green dot while something runs.
 - **Theme menu:** "Theme" and "Corners" groups of radio items, with swatches or a corner preview on each row, then **More…**.
 - **Welcome screen:** fills the window when nothing is open, and for New project and Clone over an open project (Back or Escape returns). A 230px list on the shell with 30px rows, next to one island. Projects are 50px rows with a 30px initials badge; without any there are 56px tiles in the middle. Forms are at most 760px wide, with 80px labels, and fields and checkboxes get a `line` border.
 - **Start screen:** shown in a project without an open file. The mark as a faint `line_soft` shape, then rows with an icon, a name and its keys in boxes. The mark goes when there is little room.

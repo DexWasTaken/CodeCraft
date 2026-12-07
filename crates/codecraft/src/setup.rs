@@ -359,7 +359,7 @@ pub fn name_of(folder: &Path) -> String {
 }
 
 /// The Python in an environment. Conda puts it somewhere else.
-fn python_in(environment: &Path) -> PathBuf {
+pub fn python_in(environment: &Path) -> PathBuf {
     let places = if cfg!(windows) {
         ["Scripts/python.exe", "python.exe"]
     } else {
@@ -371,13 +371,20 @@ fn python_in(environment: &Path) -> PathBuf {
     found.components().collect()
 }
 
+/// The environment right in a folder.
+fn inside(folder: &Path) -> Option<PathBuf> {
+    let is = |folder: &PathBuf| (folder.join("pyvenv.cfg").is_file() || folder.join("conda-meta").is_dir()) && python_in(folder).is_file();
+    let usual = [".venv", "venv", ".conda"].map(|n| folder.join(n)).into_iter().find(is);
+    usual.or_else(|| folders(folder).into_iter().find(is))
+}
+
+/// The environment closest to a file, from its folder up to `root`. A project can have several.
+pub fn environment_near(file: &Path, root: &Path) -> Option<PathBuf> {
+    file.ancestors().skip(1).take_while(|f| f.starts_with(root)).find_map(inside)
+}
+
 /// The environment in a project: in its folder, or in one of the folders in there.
 pub fn environment(root: &Path) -> Option<PathBuf> {
-    let is = |folder: &PathBuf| (folder.join("pyvenv.cfg").is_file() || folder.join("conda-meta").is_dir()) && python_in(folder).is_file();
-    let inside = |folder: &Path| {
-        let usual = [".venv", "venv", ".conda"].map(|n| folder.join(n)).into_iter().find(is);
-        usual.or_else(|| folders(folder).into_iter().find(is))
-    };
     inside(root).or_else(|| {
         let parts = folders(root).into_iter().filter(|f| !f.ends_with("node_modules") && !f.ends_with(".git"));
         parts.take(50).find_map(|f| inside(&f))
@@ -400,7 +407,7 @@ fn environment_of(python: &Path) -> Option<PathBuf> {
 }
 
 /// The folders in a folder, by name.
-fn folders(folder: &Path) -> Vec<PathBuf> {
+pub fn folders(folder: &Path) -> Vec<PathBuf> {
     let all = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let mut all: Vec<PathBuf> = all.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
     all.sort();
@@ -450,7 +457,7 @@ pub fn quiet(program: &Path) -> Command {
 }
 
 /// The first line a command prints, when it works. It runs outside the project, which may not be trusted.
-fn output(program: &Path, args: &[&str]) -> Option<String> {
+pub fn output(program: &Path, args: &[&str]) -> Option<String> {
     let out = quiet(program).args(args).current_dir(std::env::temp_dir()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_owned();
     (out.status.success() && !text.is_empty()).then_some(text)

@@ -21,14 +21,14 @@ pub struct Dock {
 
 impl App {
     /// Change the tool windows. The editor gets the keyboard when the terminal goes and nothing takes its
-    /// place.
+    /// place, or when the Run window goes that had it.
     pub fn change_tools(&mut self, change: impl FnOnce(&mut Tools)) {
         let slot = self.tools.slot(Tool::Terminal);
         let had = self.tools.is_open(Tool::Terminal);
         change(&mut self.tools);
-        if had
-            && self.tools.shown(slot).is_none()
-            && !self.tools.is_open(Tool::Terminal)
+        let terminal = had && self.tools.shown(slot).is_none() && !self.tools.is_open(Tool::Terminal);
+        let run = self.runs.console.had_focus && !self.tools.is_open(Tool::Run);
+        if (terminal || run)
             && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
         {
             doc.focus = true;
@@ -296,6 +296,7 @@ impl App {
             let tip = match tool {
                 Tool::Terminal => commands::tip(tool.name(), Command::Terminal),
                 Tool::Outline => commands::tip(tool.name(), Command::Outline),
+                Tool::Run => commands::tip(tool.name(), Command::Run),
                 _ => tool.name().to_owned(),
             };
             // Its own id, so the rest of a drag isn't lost when the icons change places.
@@ -303,6 +304,9 @@ impl App {
                 icons::icon_button(ui, &self.palette, self.pill(), 30.0, tool.icon(), &tip, tone)
             });
             let button = button.inner.interact(Sense::click_and_drag());
+            if tool == Tool::Run && !self.runs.running().is_empty() {
+                ui.painter().circle_filled(button.rect.right_top() + vec2(-6.0, 6.0), 3.5, self.palette.ok);
+            }
             self.dock.icons.push((tool, button.rect));
             if button.clicked() {
                 self.toggle_window(tool);

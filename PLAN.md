@@ -15,7 +15,7 @@ CodeCraft (working title) is a native IDE in Rust + egui, built for one develope
 | Corners | Square (flat, joined panels), Standard (floating panels, 8px, default), Rounded (16px panels, pill selections), or exact sizes with sliders |
 | Change colours | Yellow = modified, green = added, grey = removed, everywhere (gutter, tree, tabs, toolbar) |
 | Names | No JetBrains trademarks: "Find anything", "Quick fixes", etc. |
-| Plugins | Not in v1. Everything goes through the internal command registry and extension points, so a plugin API can come later without a rewrite |
+| Plugins | No plugin API and no VS Code extensions. Instead, language servers, formatters, debug adapters, snippets and themes can be added in the settings (M11). Everything goes through one command registry, so an API can still come later |
 
 ## What we take from JetBrains IDEs
 
@@ -30,7 +30,43 @@ Their strength is that they understand code rather than edit text. Each strength
 | **Integrated workflow.** Debugger, tests, database, VCS with a good diff and merge, run configurations, all on the same code model | Run configurations and a test runner (pytest, Vitest/Jest) with run icons in the gutter and results linked to code. Git with side-by-side diff and a three-way merge view. A debugger. A database tool (SQLite, PostgreSQL) whose SQL completion uses the schema. All of them use `model` for symbols and locations | M4, M5, M7, M8 |
 | **Consistency and polish.** Same keymap everywhere, search everywhere, local history, structural search, years-long stability | One command registry drives menus, keymap and "Find anything" (double Shift). Local history: every file's versions kept outside Git, browsable and restorable. Structural search and replace using tree-sitter patterns. Stability: no panics in app code (lint-enforced already), crash-safe saves (already), session restore, long-run soak tests | M1, M2, M4, M8, M9 |
 
-Profilers are not planned for v1.
+## The best of both worlds
+
+The goal by the end of the plan: how JetBrains IDEs understand code and bring every tool together, with how light, open and easy to extend VS Code is. This is for TypeScript, JavaScript and Python on Windows, not for every language and system.
+
+Work is counted in parts. One part is about as much as the terminal, or Run. The numbers are guesses, and the hard ones are the least certain. The rows are in the order they get built.
+
+| Goal | Best in | Milestone | Difficulty | Parts | What to expect |
+|---|---|---|---|---|---|
+| Git for every day: changes, diff, commit, push, pull, branches | both | M5 part 1 | Medium | 2–3 | As good as both for daily use |
+| Speed and stability: measure the budgets, long runs, a release build with an installer | VS Code | M9 part 1 | Medium | 1–2 | Lighter than both, if the measurements agree |
+| Tests: pytest, Vitest, Jest | JetBrains | M4 part 4 | Medium | 2–3 | Close to JetBrains for these three |
+| Debugger: breakpoints, stepping, variables, watches, also for tests | both | M7 | Hard | 4–6 | The everyday parts. Source maps and child processes are the hard bit |
+| Type hints and our own checks | JetBrains | M3 part 6 | Medium | 2–3 | Hints as good as both; far fewer checks than JetBrains |
+| The rest of Git: three-way merge, parts of a file, log, blame | JetBrains | M5 part 2 | Hard | 3–4 | The merge view close to JetBrains, the log simpler |
+| Refactoring TypeScript and JavaScript: extract, inline, move | JetBrains | M6 part 1 | Medium | 2–3 | As good as VS Code, with a preview and one undo step on top |
+| Refactoring Python: extract, inline, move, change signature | JetBrains | M6 part 2 | Very hard | 4–6 | The common cases. JetBrains stays ahead |
+| AI: an agent in a tool window, with its changes as a diff to accept | VS Code | M10 part 1 | Medium | 2–3 | Good, as the agent itself is made by others |
+| AI: suggestions while typing | VS Code | M10 part 2 | Hard | 2–3 | Depends on which model service can be used, and costs money |
+| Your own languages and tools: add a language server, formatter, debug adapter, snippet or theme without changing CodeCraft | VS Code | M11 | Medium | 3–4 | Covers most of what extensions are used for, not the extensions themselves |
+| React, Next.js, Django and FastAPI | JetBrains | M8 part 1 | Very hard | 4–6 | Routes, components and models. Never finished, as frameworks keep changing |
+| Database tool: SQLite and PostgreSQL | JetBrains | M8 part 2 | Hard | 3–4 | Browse, query and edit rows; much smaller than theirs |
+| Structural search and a Markdown preview | both | M8 part 3 | Medium | 2 | Good |
+| Polish: keymap editor with a VS Code keymap, floating windows, layouts, terminal search and links | both | M9 part 2 | Medium | 2–4 | Good |
+
+Together that is 38–56 parts. There are three points to stop and look:
+
+1. **No other IDE needed on a normal day:** after the debugger, 9–14 parts from now. Realistic.
+2. **Better than VS Code for this work:** after refactoring TypeScript and the AI agent. Realistic, apart from extensions and remote work.
+3. **As good as JetBrains at understanding code:** not realistic in full. They have over 20 years of work in it. The aim is the part used every day.
+
+From the Git window on, CodeCraft is used for real work every day, and what annoys there goes before the next row. A row that isn't missed in daily use can be dropped.
+
+Not planned, as the work is far bigger than the gain for one developer:
+
+- **Running VS Code extensions.** They need VS Code's own extension host and a browser engine. M11 covers the languages and tools most of them bring.
+- **Remote work (SSH, containers).** It splits the app in two halves that talk over a network, which touches everything. WSL comes first if it is ever needed; 6 parts or more.
+- **Notebooks, profilers, live sharing** and languages beyond the ones here, apart from what M11 allows.
 
 ## What we avoid from JetBrains IDEs
 
@@ -72,8 +108,8 @@ Measured on a reference project of about 100k lines of TS and Python on a mid-ra
 | `codecraft-lsp` | Language-server client (JSON-RPC over stdio); lazy start and idle stop are in the app | `serde_json`; `vtsls`, `basedpyright`, `rust-analyzer`, `ruff server`, our own for HTML/CSS/JSON and for ESLint and Prettier | type hints still to come in M3 |
 | `inspect` | Our own inspections and quick fixes on the syntax tree, merged with server diagnostics | own | M3 |
 | `refactor` | Refactor engine: plan edits, preview, apply as one undo step across files | own + language-server code actions, in the app for now (`rename.rs`, `changes.rs`) | M3 (rename) done, M6 |
-| `codecraft-terminal` | Built-in terminal: runs a shell and keeps what it shows; the window is in the app (`terminal.rs`) | `alacritty_terminal`, `portable-pty` | done |
-| `run` | Run configurations, output console, test runner | own | M4 |
+| `codecraft-terminal` | Runs a shell or a program and keeps what it shows; the Terminal and Run windows are in the app (`terminal.rs`, `runs.rs`) | `alacritty_terminal`, `portable-pty` | done |
+| `run` | Run configurations, output console, test runner | own, in the app for now (`runs.rs`, `launch.rs`, `setups.rs`, `links.rs`) | running done, tests still to come in M4 |
 | `vcs` | Changes, diff, three-way merge, commit, blame, log | `gix` (read), `git` CLI (write) | M5 |
 | `debug` | Debugger client (DAP) | `js-debug`, `debugpy` | M7 |
 | `db` | Database tool: connections, schema tree, query console | `sqlx` | M8 |
@@ -82,32 +118,29 @@ The editor is a custom widget, not `egui::TextEdit`: it lays out only visible li
 
 ## Milestones
 
-The order follows what is missed most in daily work: first what helps while writing code, then running it, then committing it. Bigger refactors and the debugger come after that, as other tools can fill in for them.
+The order follows what is missed most in daily work: first what helps while writing code, then running it, committing it, testing it and debugging it. Bigger refactors come after that.
 
-Next, in this order:
-
-1. Run (M4 part 3): run the current file and `package.json` scripts, with output and clickable stack traces.
-2. Tests (M4 part 4): pytest, Vitest and Jest, with run icons in the gutter.
-3. Git for every day (M5 part 1): changes, diff, commit, push, pull and branches.
-4. Type hints and our own checks (M3 part 6).
-5. The rest of Git, then refactoring and the debugger.
+The order is in the table under "The best of both worlds". Next is Git for every day (M5 part 1), as committing happens many times a day and tests already run from the terminal. The milestone numbers say what belongs together, not what comes first.
 
 1. **M0 Skeleton:** window with the full layout, the three themes and corner styles, project tree, tabs, a basic editor (typing, selection, undo, scrolling) and save. *Done: layout, themes, tree with Git colours that follows the disk, a tab bar that scrolls to the active tab, editing (caret, selection, clipboard, bracket pairs, auto-indent, grouped undo/redo, line commands), save with unsaved-change prompts, reloading files changed on disk (asking first over unsaved changes), opening a folder from inside the app, live change bars, colour boxes with a picker, CSS highlighting.*
 2. **M1 Editor quality:** tree-sitter highlighting, folding and outline, multiple cursors, find/replace, split views, bracket matching, large-file speed, local history. *Done. Tree-sitter highlighting, folding and outline for TS, TSX, JS, Python and Rust (other languages keep the line lexer and fold by indentation), find in file, bracket matching, large-file speed (slow parses, change bars and folds run in the background and very long lines draw only the part on screen; at 50k lines a file opens in about 35 ms and a keypress takes under 5 ms), replace (Ctrl+R), multiple cursors, split views (two, three or four, one shared tab bar) and local history.*
 3. **M2 Code model and search:** the `model` index (symbols, references, imports across the project, persisted, incremental, in the background), the command registry, double-Shift "Find anything" over files, symbols, actions and settings, recent files, find in files, go to definition and find usages from the index. *Done. The index holds definitions, uses and imports for TS, TSX, JS, Python and Rust, goes by names, scopes and imports (types come with M3), and is saved, incremental and built in the background. On it: go to definition (Ctrl+B, Ctrl+click), find usages (Alt+F7), back and forward. Also a Find window for usages and find in files, one command list for shortcuts, menus and search, and double Shift.*
-4. **M3 Language smarts:** language servers (types, completion, hover, signature help, inlay hints), inspections from servers, linters and our own checks, Alt+Enter quick fixes, formatting, the Problems tool window, interpreter and package detection. *Part 1 done: errors as you type for TS, JS, Python, Rust, HTML, CSS and JSON, the Problems window, a bar that installs a missing server and asks whether the folder is trusted, and the Languages page to install and remove them. HTML, CSS and JSON also got real parsing, outlines, definitions and usages. Part 2 done: code completion from the servers, with imports, documentation and places to fill in, and from the file and the index when there is no server. Part 3 done: types and documentation on hover and with Ctrl+Q, parameter hints, exact definitions and usages (also into packages), and the Python environment of the project. Part 4 done: Alt+Enter quick fixes from every source in one list, with a bulb in the gutter, and formatting by key and on save, with the project's own Prettier, ESLint and Ruff where it uses them. Part 5 done: rename across files through the language servers, with a preview and one undo step. Part 6, after everyday Git: type hints in the code and our own checks.*
-5. **M4 Terminal, Run and Tests:** in four parts. 1: the pty terminal, and the last session (open files, splits, carets) back at launch. 2: tool windows that can be moved, before more of them are added. 3: run configurations, `package.json` scripts, and an output console with clickable stack traces. 4: a test runner for pytest and Vitest/Jest with gutter run icons and results linked to code. *Part 1 done: terminals in tabs with PowerShell and other shells, theme colours, selection, scrolling back, mouse support for programs and the Python environment of the project; files, views, carets and tool windows come back per folder, and indexing and language servers start after the first frame. Still open for the terminal: asking before closing one where something runs, searching in it, and links. Part 2 done: every tool window can go to one of six places by dragging its icon or from a menu, with two on a side; icons can be hidden, Ctrl+Shift+F12 hides every window, and the arrangement is kept. Floating windows for a second screen and named layouts come with M9.*
-6. **M5 Git:** in two parts. 1, for every day: the changes tool window, side-by-side diff, commit, push, pull and branches. 2: three-way merge, blame and log.
-7. **M6 Refactoring:** rename also offers comments, strings and config, separately. Extract variable, function and method, inline, change signature, move file or symbol with import updates. Every refactor with a preview and one undo step across files.
-8. **M7 Debugger:** breakpoints that run (the gutter already sets them), debug tool window (call stack, variables, watches), stepping.
-9. **M8 Frameworks and tools:** React and Next.js, Django and FastAPI support, structural search and replace, database tool.
-10. **M9 Polish:** keymap editor, tool windows that float or go on another screen, named layouts, the rest of the settings, long-run soak tests. *Started early: the Appearance and Editor pages, more themes and custom themes.*
+4. **M3 Language smarts:** language servers (types, completion, hover, signature help, inlay hints), inspections from servers, linters and our own checks, Alt+Enter quick fixes, formatting, the Problems tool window, interpreter and package detection. *Part 1 done: errors as you type for TS, JS, Python, Rust, HTML, CSS and JSON, the Problems window, a bar that installs a missing server and asks whether the folder is trusted, and the Languages page to install and remove them. HTML, CSS and JSON also got real parsing, outlines, definitions and usages. Part 2 done: code completion from the servers, with imports, documentation and places to fill in, and from the file and the index when there is no server. Part 3 done: types and documentation on hover and with Ctrl+Q, parameter hints, exact definitions and usages (also into packages), and the Python environment of the project. Part 4 done: Alt+Enter quick fixes from every source in one list, with a bulb in the gutter, and formatting by key and on save, with the project's own Prettier, ESLint and Ruff where it uses them. Part 5 done: rename across files through the language servers, with a preview and one undo step. Part 6, after the debugger: type hints in the code and our own checks.*
+5. **M4 Terminal, Run and Tests:** in four parts. 1: the pty terminal, and the last session (open files, splits, carets) back at launch. 2: tool windows that can be moved, before more of them are added. 3: run configurations, `package.json` scripts, and an output console with clickable stack traces. 4: a test runner for pytest and Vitest/Jest with gutter run icons and results linked to code. *Part 1 done: terminals in tabs with PowerShell and other shells, theme colours, selection, scrolling back, mouse support for programs and the Python environment of the project; files, views, carets and tool windows come back per folder, and indexing and language servers start after the first frame. Still open for the terminal: asking before closing one where something runs, searching in it, and links. Part 2 done: every tool window can go to one of six places by dragging its icon or from a menu, with two on a side; icons can be hidden, Ctrl+Shift+F12 hides every window, and the arrangement is kept. Floating windows for a second screen and named layouts come with M9. Part 3 done: the Run button and its list run the current file (Python, JavaScript, TypeScript), `package.json` scripts and your own run setups, kept per project; the Run window has a tab for each, takes input, links file places and web addresses, and Stop ends the whole process tree.*
+6. **M5 Git:** in two parts. 1, for every day: the changes tool window, side-by-side diff, commit, push, pull and branches. 2: three-way merge, committing parts of a file, blame and log.
+7. **M6 Refactoring:** in two parts, first TypeScript and JavaScript, then Python. Rename also offers comments, strings and config, separately. Extract variable, function and method, inline, change signature, move file or symbol with import updates. Every refactor with a preview and one undo step across files.
+8. **M7 Debugger:** breakpoints that run (the gutter already sets them), debug tool window (call stack, variables, watches), stepping, conditions on breakpoints, and debugging a test. Python first, as `debugpy` is the simpler one.
+9. **M8 Frameworks and tools:** in three parts. 1: React and Next.js, Django and FastAPI. 2: the database tool. 3: structural search and replace, and a Markdown preview.
+10. **M9 Polish:** in two parts. 1, early: measure the budgets above, long-run soak tests, a release build with an installer. 2: keymap editor with a VS Code keymap, tool windows that float or go on another screen, named layouts, search and links in the terminal, the rest of the settings. *Started early: the Appearance and Editor pages, more themes and custom themes.*
+11. **M10 AI:** 1: a tool window for a coding agent (such as Claude Code), through an open protocol if that works well enough. Its changes show as a diff to accept or refuse, and are one undo step. 2: suggestions while typing. Both are off until you set them up, and no code leaves the PC before that.
+12. **M11 Your own languages and tools:** add a language server, grammar, formatter, linter or debug adapter in the settings, own snippets, and import VS Code themes. As now, project tools only run in trusted folders.
 
 ## Risks
 
+- **Too much, too fast:** the first two days gave 34,000 lines of code, so nothing has been through weeks of real work yet. Daily use finds what tests don't, so fixing comes before new rows.
 - **Editor widget:** speed, IME input and screen-reader support (AccessKit) need care in a custom widget.
 - **Code model scope:** a tree-sitter index can't resolve types the way a compiler can. It must hand those questions to the language servers and say when it isn't sure, instead of guessing.
 - **Python refactoring:** Python is dynamic, so some references can only be guessed. Refactors must show guessed matches separately in the preview, never apply them silently.
 - **Index size and speed:** monorepos and big `node_modules` can blow the budgets. Strict ignore rules and declaration-only package indexing are the plan; the budgets above are the check.
-- **Debugger:** the biggest milestone after the editor; `js-debug` and `debugpy` each behave a bit differently.
+- **Debugger:** the hardest step before CodeCraft can stand on its own; `js-debug` and `debugpy` each behave a bit differently.
 - **Name:** "CodeCraft" is a working title. Check it against existing products before any public release.

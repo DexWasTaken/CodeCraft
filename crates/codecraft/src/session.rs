@@ -112,12 +112,7 @@ impl Store {
     }
 
     fn file(&self, root: &Path) -> Option<PathBuf> {
-        // The same folder can be written in several ways.
-        let root: PathBuf = root.components().collect();
-        let name = root.to_string_lossy();
-        let name = if cfg!(windows) { name.to_lowercase() } else { name.into_owned() };
-        let name = format!("{:016x}.txt", history::hash(&name));
-        Some(self.dir.as_ref().filter(|_| !root.as_os_str().is_empty())?.join(name))
+        file_for(self.dir.as_ref()?, root, "txt")
     }
 
     pub fn load(&mut self, root: &Path) -> Option<Session> {
@@ -127,21 +122,34 @@ impl Store {
 
     /// Keep the session of `root`, when it changed.
     pub fn save(&mut self, root: &Path, session: &Session) -> std::io::Result<()> {
-        let Some((file, dir)) = self.file(root).zip(self.dir.as_ref()) else {
-            return Ok(());
-        };
+        let Some(file) = self.file(root) else { return Ok(()) };
         let text = session.write();
         if text == self.saved {
             return Ok(());
         }
-        std::fs::create_dir_all(dir)?;
-        // A crash halfway must not lose the old one.
-        let new = file.with_extension(format!("{}.new", std::process::id()));
-        std::fs::write(&new, &text)?;
-        std::fs::rename(&new, &file)?;
+        write_whole(&file, &text)?;
         self.saved = text;
         Ok(())
     }
+}
+
+/// The file in `dir` for a project folder. There is none without a folder.
+pub fn file_for(dir: &Path, root: &Path, end: &str) -> Option<PathBuf> {
+    // The same folder can be written in several ways.
+    let root: PathBuf = root.components().collect();
+    let name = root.to_string_lossy();
+    let name = if cfg!(windows) { name.to_lowercase() } else { name.into_owned() };
+    (!name.is_empty()).then(|| dir.join(format!("{:016x}.{end}", history::hash(&name))))
+}
+
+/// Write a file, with its folder. A crash halfway must not lose the old one.
+pub fn write_whole(file: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let new = file.with_extension(format!("{}.new", std::process::id()));
+    std::fs::write(&new, text)?;
+    std::fs::rename(&new, file)
 }
 
 #[cfg(test)]

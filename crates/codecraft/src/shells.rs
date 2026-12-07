@@ -76,17 +76,8 @@ impl Shell {
             ..Launch::default()
         };
         let Some(environment) = environment else { return launch };
+        activate(&mut launch, Some(environment));
         let name = setup::name_of(environment);
-        let conda = environment.join("conda-meta").is_dir();
-        let inside: &[&str] = match (cfg!(windows), conda) {
-            (true, true) => &["", "Library\\bin", "Scripts"],
-            (true, false) => &["Scripts"],
-            _ => &["bin"],
-        };
-        // Without an empty last part, which would leave a slash at the end.
-        launch.path = inside.iter().map(|i| environment.join(i).components().collect()).collect();
-        let at = if conda { "CONDA_PREFIX" } else { "VIRTUAL_ENV" };
-        launch.set = vec![(at.to_owned(), environment.into()), ("VIRTUAL_ENV_PROMPT".to_owned(), name.clone().into())];
         match self.kind {
             Kind::PowerShell => launch.args.extend(["-NoExit", "-Command", ACTIVATE].map(Into::into)),
             Kind::Cmd => launch.set.push(("PROMPT".to_owned(), format!("({name}) $P$G").into())),
@@ -94,6 +85,22 @@ impl Shell {
         }
         launch
     }
+}
+
+/// Put the programs of an environment first, the way its own script would.
+pub fn activate(launch: &mut Launch, environment: Option<&Path>) {
+    let Some(environment) = environment else { return };
+    let conda = environment.join("conda-meta").is_dir();
+    let inside: &[&str] = match (cfg!(windows), conda) {
+        (true, true) => &["", "Library\\bin", "Scripts"],
+        (true, false) => &["Scripts"],
+        _ => &["bin"],
+    };
+    // Without an empty last part, which would leave a slash at the end.
+    launch.path = inside.iter().map(|i| environment.join(i).components().collect()).collect();
+    let at = if conda { "CONDA_PREFIX" } else { "VIRTUAL_ENV" };
+    let name = setup::name_of(environment);
+    launch.set = vec![(at.to_owned(), environment.into()), ("VIRTUAL_ENV_PROMPT".to_owned(), name.into())];
 }
 
 #[cfg(test)]

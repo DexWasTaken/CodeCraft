@@ -9,6 +9,7 @@ mod changes;
 mod colors;
 mod commands;
 mod complete;
+mod console;
 mod create;
 mod dock;
 mod docs;
@@ -24,18 +25,22 @@ mod history;
 mod icons;
 mod index;
 mod languages;
+mod launch;
 mod layout;
+mod links;
 mod look;
 mod options;
 mod problems;
 mod recent;
 mod rename;
 mod results;
+mod runs;
 mod script;
 mod search;
 mod servers;
 mod session;
 mod setup;
+mod setups;
 mod shells;
 mod snippet;
 mod start;
@@ -155,6 +160,9 @@ enum Pick {
     File,
     /// The folder that a new project goes in.
     Parent,
+    /// The file of a run setup, or its working folder.
+    RunFile,
+    RunFolder,
 }
 
 /// How long the language server may take before the index answers instead.
@@ -196,6 +204,10 @@ struct App {
     servers: servers::Servers,
     problems: problems::Window,
     terminals: terminal::Terminals,
+    runs: runs::Runs,
+    setups: setups::Setups,
+    /// The dialog to change those.
+    setup_editor: Option<setups::Editor>,
     sessions: session::Store,
     session_at: Instant,
     /// The folder was only just opened. What is slow starts once the window has been drawn.
@@ -319,6 +331,9 @@ impl App {
             servers: servers::Servers::new(&root, store.dir().map(Path::to_path_buf)),
             problems: problems::Window::default(),
             terminals: terminal::Terminals::default(),
+            runs: runs::Runs::default(),
+            setups: setups::Setups::load(store.dir(), &root),
+            setup_editor: None,
             // What `CODECRAFT_OPEN` shows isn't from last time, and isn't kept.
             sessions: session::Store::new(store.dir().filter(|_| std::env::var_os("CODECRAFT_OPEN").is_none()).map(|d| d.join("sessions"))),
             session_at: Instant::now(),
@@ -620,7 +635,7 @@ impl App {
 
     /// Show the terminal and give it the keyboard, or hide it when it has that already.
     fn toggle_terminal(&mut self) {
-        if self.terminals.focused {
+        if self.terminals.console.focused {
             self.change_tools(|t| t.hide(Tool::Terminal));
         } else {
             self.show_window(Tool::Terminal);
@@ -655,7 +670,7 @@ impl App {
         } else if shown {
             return;
         }
-        self.terminals.hide();
+        self.terminals.console.hide();
     }
 
     /// What is open now.
@@ -842,7 +857,8 @@ impl App {
             Command::Fixes => self.quick_fixes(ctx),
             Command::Format => self.format(ctx),
             Command::Rename => self.start_rename(ctx),
-            Command::CloseTab if self.terminals.focused => {
+            Command::CloseTab if self.runs.console.focused => self.runs.close_active(),
+            Command::CloseTab if self.terminals.console.focused => {
                 if self.terminals.close_active() {
                     self.change_tools(|t| t.hide(Tool::Terminal));
                 }
@@ -911,7 +927,15 @@ impl App {
             Command::HideTools => self.change_tools(tools::Tools::toggle_all),
             Command::ResetTools => self.change_tools(tools::Tools::reset),
             Command::Results => self.show_window(Tool::Find),
-            Command::Run => self.show_window(Tool::Run),
+            Command::Run => self.toggle_window(Tool::Run),
+            Command::Start => {
+                let picked = self.setups.picked.clone();
+                self.start_run(&picked, ctx);
+            }
+            Command::StartFile => self.start_run(&runs::Target::Current, ctx),
+            Command::Rerun => self.rerun(ctx),
+            Command::Stop => self.runs.stop(),
+            Command::EditSetups => self.edit_setups(),
             Command::Terminal => self.toggle_terminal(),
             Command::NewTerminal => {
                 self.show_window(Tool::Terminal);
@@ -1236,12 +1260,14 @@ impl App {
                     Pick::Folder => "Open folder",
                     Pick::File => "Open file",
                     Pick::Parent => "Where to put the project",
+                    Pick::RunFile => "File to run",
+                    Pick::RunFolder => "Working folder",
                 })
                 .set_parent(frame);
             // Next to this folder, or the last one that was open.
             let near = if self.has_folder() { Some(&self.root) } else { self.folders.list.first() };
             let from = match pick {
-                Pick::File if self.has_folder() => near.map(PathBuf::as_path),
+                Pick::File | Pick::RunFile | Pick::RunFolder if self.has_folder() => near.map(PathBuf::as_path),
                 _ => near.map(|f| f.parent().unwrap_or(f)),
             };
             if let Some(from) = from {
@@ -1251,7 +1277,11 @@ impl App {
             let ctx = ctx.clone();
             // On its own thread so the window keeps drawing; it can't be clicked until the dialog closes.
             std::thread::spawn(move || {
-                let _ = tx.send(if pick == Pick::File { dialog.pick_file() } else { dialog.pick_folder() });
+                let _ = tx.send(if matches!(pick, Pick::File | Pick::RunFile) {
+                    dialog.pick_file()
+                } else {
+                    dialog.pick_folder()
+                });
                 ctx.request_repaint();
             });
             self.picked = Some((pick, rx));
@@ -1265,6 +1295,11 @@ impl App {
                     (Pick::Folder, Some(path)) => self.open_folder(path, ctx),
                     (Pick::File, Some(path)) => self.open(&path),
                     (Pick::Parent, Some(path)) => self.welcome.set_parent(&path),
+                    (Pick::RunFile | Pick::RunFolder, Some(path)) => {
+                        if let Some(editor) = &mut self.setup_editor {
+                            editor.browsed(&path, &self.root, pick == Pick::RunFile);
+                        }
+                    }
                     (_, None) => {}
                 }
             }
@@ -1449,6 +1484,9 @@ impl App {
         self.keep_unsaved();
         self.keep_session();
         self.terminals = terminal::Terminals::default();
+        self.runs = runs::Runs::default();
+        self.setups = setups::Setups::load(self.store.dir(), &root);
+        self.setup_editor = None;
         self.fresh = true;
         self.search = search::Search::default();
         self.index = index::Index::new(&root, self.store.dir().map(|d| d.join("index")), ctx);
@@ -1490,6 +1528,7 @@ impl App {
     /// A dialog is open and owns the keyboard.
     fn dialog_open(&self) -> bool {
         self.search.open
+            || self.setup_editor.is_some()
             || self.changes.is_asking()
             || self.rename.as_ref().is_some_and(rename::Rename::is_open)
             || self.pending_close.is_some()
@@ -1571,7 +1610,8 @@ impl App {
         use egui::{Event, PointerButton};
         let find_now = std::mem::take(&mut self.find_now);
         let dialog = self.dialog_open();
-        let terminal = self.terminals.focused;
+        // What is typed goes to a shell or program.
+        let terminal = self.terminals.console.focused || self.runs.typing();
         self.fixes_keys(ctx);
         let mut commands = Vec::new();
         ctx.input_mut(|i| {
@@ -1612,6 +1652,7 @@ impl App {
         if self.find.open
             && !self.results.focused
             && !terminal
+            && !self.runs.console.focused
             && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
             && !doc.picker_open()
             && !self.complete.is_open()
@@ -1783,6 +1824,10 @@ impl eframe::App for App {
         self.guard_close(ctx);
     }
 
+    fn on_exit(&mut self) {
+        self.runs.end();
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.tick_capture(ui);
         self.palette = self.look.palette();
@@ -1831,6 +1876,7 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
         self.tick_terminals(ui.ctx());
+        self.tick_runs(ui.ctx());
         self.shortcuts(ui.ctx());
         self.tick_answer();
 
@@ -1864,6 +1910,7 @@ impl eframe::App for App {
         self.show_fixes(ui.ctx());
         self.show_rename(ui.ctx());
         self.find_anything(ui.ctx());
+        self.setups_dialog(ui.ctx());
         self.changes_dialog(ui.ctx());
         self.close_dialog(ui.ctx());
         self.conflict_dialog(ui.ctx());
@@ -2004,21 +2051,7 @@ impl App {
                 egui::Popup::menu(&roller).align(egui::RectAlign::BOTTOM_END).show(|ui| self.theme_menu(ui));
                 let (sep, _) = ui.allocate_exact_size(vec2(9.0, 18.0), Sense::hover());
                 ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, p.line_soft));
-                icons::icon_button(ui, &p, r, 30.0, Icon::Stop, "Stop", Tone::Disabled);
-                icons::icon_button(ui, &p, r, 30.0, Icon::Bug, "Debug (arrives in M7)", Tone::Colored(p.indicator));
-                icons::icon_button(ui, &p, r, 30.0, Icon::Play, "Run (arrives in M4)", Tone::Colored(p.ok));
-                let mut parts = Vec::new();
-                if let Some(path) = self.active.and_then(|i| self.tabs.get(i)).and_then(|t| t.buffer.path()) {
-                    parts.push(Part::File(path.to_path_buf()));
-                }
-                parts.push(Part::Text("Current File".into(), icons::ui_font(13.0), p.text));
-                parts.push(Part::Icon(Icon::ChevD, 14.0, p.faint));
-                let style = ChipStyle {
-                    fill: Some(p.panel),
-                    stroke: Some(p.line_soft),
-                    ..self.widget_style(28.0)
-                };
-                icons::chip(ui, &p, &style, "Run configuration: Current File", parts).on_hover_text("Run configurations arrive in M4");
+                self.run_widgets(ui);
             });
         });
     }
@@ -2338,23 +2371,6 @@ impl App {
             }
             None => {}
         }
-    }
-
-    fn run_body(&mut self, ui: &mut Ui) {
-        let p = self.palette;
-        let r = self.radii().small;
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-            let tools = ui.available_rect_before_wrap();
-            ui.allocate_ui_with_layout(vec2(40.0, tools.height()), egui::Layout::top_down(egui::Align::Center), |ui| {
-                ui.add_space(6.0);
-                icons::icon_button(ui, &p, r, 28.0, Icon::Rerun, "Rerun", Tone::Disabled);
-                icons::icon_button(ui, &p, r, 28.0, Icon::Xc, "Rerun failed tests", Tone::Disabled);
-                icons::icon_button(ui, &p, r, 28.0, Icon::Stop, "Stop", Tone::Disabled);
-            });
-            ui.painter().vline(tools.left() + 40.0, tools.y_range(), Stroke::new(1.0, p.line_soft));
-            ui.vertical(|ui| empty_state(ui, &p, "Nothing has run yet. Run configurations and test results come next."));
-        });
     }
 
     fn git_body(&mut self, ui: &mut Ui) {
@@ -2691,8 +2707,8 @@ impl App {
             blocked,
             main,
         );
-        // After a dialog, the keyboard goes back to the terminal when it was there.
-        if blocked && self.terminals.had_focus {
+        // After a dialog, the keyboard goes back to the terminal or program when it was there.
+        if blocked && (self.terminals.console.had_focus || self.runs.console.had_focus) {
             tab.focus = wanted;
         }
         if outcome.error.is_some() {
