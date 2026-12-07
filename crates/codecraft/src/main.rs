@@ -246,7 +246,9 @@ struct App {
     /// Files shown before, the latest first.
     recent: Vec<PathBuf>,
     pending_close: Option<Close>,
-    /// The folder to open once unsaved changes are dealt with.
+    /// The window or folder to close once the user says so, and what still runs in it.
+    ending: Option<(Close, Vec<String>)>,
+    /// The folder to open once unsaved changes and what still runs are dealt with.
     next_root: Option<PathBuf>,
     /// Show a dialog to pick a folder or file on this frame.
     pick: Option<Pick>,
@@ -259,7 +261,7 @@ struct App {
     /// scrolled for.
     tab_scroll: f32,
     tab_shown: (Option<usize>, usize, f32),
-    /// The user chose to discard unsaved changes and quit.
+    /// The user answered what there was to ask, and quits.
     allow_close: bool,
     active: Option<usize>,
     layout: Layout,
@@ -387,6 +389,7 @@ impl App {
             search: search::Search::default(),
             recent: Vec::new(),
             pending_close: None,
+            ending: None,
             next_root: None,
             pick: None,
             picked: None,
@@ -690,6 +693,74 @@ impl App {
             self.change_tools(|t| t.hide(Tool::Terminal));
             ui.ctx().request_repaint();
         }
+    }
+
+    /// Close the window or folder, or ask first when something still runs. Unsaved changes are dealt with by now.
+    fn end_all(&mut self, close: Close, ctx: &egui::Context) {
+        let running: Vec<String> = self.runs.would_end().chain(self.terminals.would_end()).collect();
+        if running.is_empty() {
+            self.close_all(close, ctx);
+        } else {
+            self.ending = Some((close, running));
+            ctx.request_repaint();
+        }
+    }
+
+    fn close_all(&mut self, close: Close, ctx: &egui::Context) {
+        if close == Close::Folder {
+            return self.switch_folder(ctx);
+        }
+        self.keep_unsaved();
+        self.allow_close = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Ask before the window or folder closes where something still runs.
+    fn ending_dialog(&mut self, ctx: &egui::Context) {
+        let Some((close, running)) = &self.ending else { return };
+        let close = *close;
+        let what = if close == Close::Window { "window" } else { "folder" };
+        let it = if running.len() == 1 { "it" } else { "them" };
+        let body = format!("Still running: {}. Closing the {what} ends {it}.", running.join(", "));
+        let button = format!("End {it} and close");
+        let (clicked, dismissed) = self.dialog(ctx, "still-running-all", &format!("Close this {what}?"), &body, &[&button, "Cancel"]);
+        if clicked.is_none() && !dismissed {
+            return;
+        }
+        self.ending = None;
+        if clicked == Some(0) {
+            self.close_all(close, ctx);
+        } else {
+            self.next_root = None;
+        }
+        ctx.request_repaint();
+    }
+
+    /// Ask before a tab closes where something still runs.
+    fn running_dialog(&mut self, ctx: &egui::Context) {
+        if self.ending.is_some() {
+            return self.ending_dialog(ctx);
+        }
+        let terminal = self.terminals.asking().cloned();
+        let (title, body) = match (&terminal, self.runs.asking()) {
+            (Some((tab, program)), _) => (
+                format!("Close {tab}?"),
+                format!("{program} is still running in it. Closing the terminal ends it."),
+            ),
+            (_, Some(name)) => (format!("Stop and close {name}?"), "It is still running. Closing the tab ends it.".to_owned()),
+            _ => return,
+        };
+        let (clicked, dismissed) = self.dialog(ctx, "still-running", &title, &body, &["End it and close", "Cancel"]);
+        if clicked.is_none() && !dismissed {
+            return;
+        }
+        let close = clicked == Some(0);
+        if terminal.is_none() {
+            self.runs.answer(close);
+        } else if self.terminals.answer(close) {
+            self.change_tools(|t| t.hide(Tool::Terminal));
+        }
+        ctx.request_repaint();
     }
 
     /// Keep the terminals in step, also those that aren't on screen.
@@ -1506,7 +1577,7 @@ impl App {
         if self.tabs.iter().any(|t| t.buffer.is_modified()) {
             self.pending_close = Some(Close::Folder);
         } else {
-            self.switch_folder(ctx);
+            self.end_all(Close::Folder, ctx);
         }
     }
 
@@ -1568,10 +1639,13 @@ impl App {
     fn dialog_open(&self) -> bool {
         self.search.open
             || self.git.is_asking()
+            || self.terminals.asking().is_some()
+            || self.runs.asking().is_some()
             || self.setup_editor.is_some()
             || self.changes.is_asking()
             || self.rename.as_ref().is_some_and(rename::Rename::is_open)
             || self.pending_close.is_some()
+            || self.ending.is_some()
             || self.tabs.iter().any(|t| t.conflict.is_some())
     }
 
@@ -1708,20 +1782,30 @@ impl App {
         }
     }
 
-    /// Keep the window open while files have unsaved changes, and ask.
+    /// Keep the window open while files have unsaved changes or something still runs, and ask.
     fn guard_close(&mut self, ctx: &egui::Context) {
         // A developer capture closes the window itself and must not stop at the dialog.
         let capturing = self.capture.as_ref().is_some_and(|c| c.requested);
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && !capturing && self.tabs.iter().any(|t| t.buffer.is_modified()) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if !self.allow_close && !capturing {
+            self.ending = None;
+            if self.tabs.iter().any(|t| t.buffer.is_modified()) {
+                self.pending_close = Some(Close::Window);
+            } else {
+                self.end_all(Close::Window, ctx);
+            }
+        }
+        if !self.allow_close && !capturing {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending_close = Some(Close::Window);
             // Bring the question into view.
             if ctx.input(|i| i.viewport().minimized == Some(true)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
-        } else if ctx.input(|i| i.viewport().close_requested()) {
+        } else {
             self.keep_session();
         }
     }
@@ -1768,12 +1852,7 @@ impl App {
         match pending {
             _ if !go => self.next_root = None,
             Close::Tab(i) => self.close_now(i),
-            Close::Folder => self.switch_folder(ctx),
-            Close::Window => {
-                self.keep_unsaved();
-                self.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            Close::Folder | Close::Window => self.end_all(pending, ctx),
         }
     }
 
@@ -1932,6 +2011,7 @@ impl eframe::App for App {
 
         if self.at_welcome() {
             self.welcome(ui);
+            self.ending_dialog(ui.ctx());
             self.close_dialog(ui.ctx());
             self.conflict_dialog(ui.ctx());
             return;
@@ -1959,6 +2039,7 @@ impl eframe::App for App {
         self.setups_dialog(ui.ctx());
         self.changes_dialog(ui.ctx());
         self.git_dialog(ui.ctx());
+        self.running_dialog(ui.ctx());
         self.close_dialog(ui.ctx());
         self.conflict_dialog(ui.ctx());
     }

@@ -2,6 +2,7 @@
 //! `git` command line on its own thread, never asks for anything in a terminal nobody can see, and says in
 //! plain words what went wrong. Uncommitted work is never stashed or overwritten.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -373,12 +374,20 @@ impl Work {
         let counts = self.git(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])?;
         let mut counts = counts.split_whitespace().map(|n| n.parse().unwrap_or(0));
         let (ahead, behind): (usize, usize) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
+        if behind == 0 {
+            return Ok("Already up to date.".to_owned());
+        }
         let rebase = self.setting(&format!("branch.{branch}.rebase")).or_else(|| self.setting("pull.rebase"));
+        // All the ways to say no in Git's settings.
+        let rebase = rebase.filter(|r| !["false", "no", "off", "0"].contains(&r.to_lowercase().as_str()));
+        let lost = self.in_the_way(ahead > 0, rebase.is_some())?;
+        if !lost.is_empty() {
+            return Err(in_the_way(&lost));
+        }
         match rebase.as_deref() {
-            _ if behind == 0 => return Ok("Already up to date.".to_owned()),
             _ if ahead == 0 => self.git(&["merge", "--ff-only", "--no-overwrite-ignore", "@{upstream}"])?,
             Some("merges") => self.git(&["rebase", "--rebase-merges", "@{upstream}"])?,
-            Some(value) if value != "false" => self.git(&["rebase", "@{upstream}"])?,
+            Some(_) => self.git(&["rebase", "@{upstream}"])?,
             _ if self.setting("pull.ff").as_deref() == Some("only") => {
                 return Err(Trouble::new(
                     "You and the remote both have new commits, and your Git settings don't allow a merge (pull.ff is only).",
@@ -387,6 +396,59 @@ impl Work {
             _ => self.git(&["merge", "--no-edit", "--no-overwrite-ignore", "@{upstream}"])?,
         };
         Ok(format!("Pulled {}.", count(behind, "commit")))
+    }
+
+    /// The files a pull would write over that aren't Git's, such as an ignored `.env`. Git only looks after
+    /// those when there is nothing to merge or rebase. `ahead` is whether there are commits here to keep.
+    fn in_the_way(&self, ahead: bool, rebase: bool) -> Result<Vec<String>, Trouble> {
+        let mut written = String::new();
+        let differs = |to: &str| {
+            self.git(&[
+                "diff",
+                "--no-ext-diff",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=d",
+                "-z",
+                "HEAD",
+                to,
+                "--",
+            ])
+        };
+        if ahead {
+            // A merge leaves alone what only this side removed. A Git without `merge-tree` can't tell.
+            written += &differs(self.merged().as_deref().unwrap_or("@{upstream}"))?;
+        }
+        if !ahead || rebase {
+            written += &differs("@{upstream}")?;
+        }
+        if ahead && rebase {
+            // Every commit is made again, also one with a file that a later one removed.
+            written += &self.git(&[
+                "log",
+                "--no-ext-diff",
+                "--format=",
+                "--name-only",
+                "--no-renames",
+                "-m",
+                "-z",
+                "@{upstream}..HEAD",
+                "--",
+            ])?;
+        }
+        let known = Known::new(&self.git(&["ls-files", "-z"])?, self.setting("core.ignoreCase").as_deref() == Some("true"));
+        let written: BTreeSet<&str> = written.split('\0').map(|f| f.trim_start_matches('\n')).filter(|f| !f.is_empty()).collect();
+        let lost: BTreeSet<String> = written.into_iter().flat_map(|file| known.lost(&self.top, file)).collect();
+        Ok(lost.into_iter().collect())
+    }
+
+    /// What a merge with the remote makes of all files, as a tree. Nothing outside `.git` changes.
+    fn merged(&self) -> Option<String> {
+        let said = self.call(&["merge-tree", "--write-tree", "--no-messages", "HEAD", "@{upstream}"], "", &[]);
+        // With conflicts it fails, but still says which tree.
+        let said = said.unwrap_or_else(|e| e);
+        let tree = said.lines().find(|l| l.len() >= 40 && l.chars().all(|c| c.is_ascii_hexdigit()));
+        tree.map(str::to_owned)
     }
 
     fn switch(&self, name: &str, remote: bool) -> Outcome {
@@ -440,6 +502,83 @@ impl Work {
         }
         Ok(format!("Undid the changes in {}.", count(files.len(), "file")))
     }
+}
+
+/// The files that are Git's, so it looks after changes in them itself.
+struct Known {
+    files: BTreeSet<String>,
+    /// `A` and `a` are the same file here.
+    any_case: bool,
+}
+
+impl Known {
+    fn new(listed: &str, any_case: bool) -> Known {
+        let mut known = Known {
+            files: BTreeSet::new(),
+            any_case,
+        };
+        known.files = listed.split('\0').filter(|f| !f.is_empty()).map(|f| known.key(f)).collect();
+        known
+    }
+
+    fn key(&self, file: &str) -> String {
+        if self.any_case { file.to_lowercase() } else { file.to_owned() }
+    }
+
+    /// What isn't Git's and would be gone once `file` is written: the file that is there now, what is in a
+    /// folder with that name, or a file where it needs a folder.
+    fn lost(&self, top: &Path, file: &str) -> Vec<String> {
+        if self.files.contains(&self.key(file)) {
+            return Vec::new();
+        }
+        let mut at = file;
+        loop {
+            match top.join(at).symlink_metadata() {
+                Ok(found) if found.is_dir() => return if at == file { self.inside(top, at) } else { Vec::new() },
+                Ok(_) if self.files.contains(&self.key(at)) => return Vec::new(),
+                Ok(_) => return vec![at.to_owned()],
+                Err(_) => {}
+            }
+            let Some((folder, _)) = at.rsplit_once('/') else { return Vec::new() };
+            at = folder;
+        }
+    }
+
+    /// What isn't Git's in a folder. One with nothing of Git is named as a whole.
+    fn inside(&self, top: &Path, folder: &str) -> Vec<String> {
+        let start = self.key(&format!("{folder}/"));
+        let shared = self.files.range(start.clone()..).next().is_some_and(|f| f.starts_with(&start));
+        let mut lost = Vec::new();
+        for entry in std::fs::read_dir(top.join(folder)).into_iter().flatten().flatten() {
+            let name = format!("{folder}/{}", entry.file_name().to_string_lossy());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                lost.extend(self.inside(top, &name));
+            } else if !self.files.contains(&self.key(&name)) {
+                lost.push(name);
+            }
+            if !shared && !lost.is_empty() {
+                return vec![format!("{folder}/")];
+            }
+        }
+        lost
+    }
+}
+
+/// Say which files stop a pull.
+fn in_the_way(files: &[String]) -> Trouble {
+    const MOST: usize = 20;
+    let (what, it, is) = if files.len() == 1 {
+        ("this file", "it", "It isn't")
+    } else {
+        ("these files", "them", "They aren't")
+    };
+    let mut list = files.iter().take(MOST).cloned().collect::<Vec<_>>().join("\n");
+    if files.len() > MOST {
+        list += &format!("\nand {} more", files.len() - MOST);
+    }
+    Trouble::new(format!(
+        "Nothing was pulled, as that would overwrite {what} for good:\n{list}\n{is} in Git. Move {it} out of the project, pull, and put back what you need."
+    ))
 }
 
 const STOPPED: &str = "Stopped.";
@@ -733,8 +872,125 @@ mod tests {
         one.git(&["checkout", "b.txt"]).unwrap();
         one.write(".git/info/exclude", "secret\n");
         one.write("secret", "mine\n");
-        assert!(one.pull().unwrap_err().text.contains("secret"));
+        assert!(one.pull().unwrap_err().text.contains("\nsecret\n"));
         assert_eq!(one.read("secret"), "mine\n");
+    }
+
+    /// Both sides have a new commit, and the remote's has these files. Here they are ignored.
+    fn apart(name: &str, files: &[&str]) -> Place {
+        let place = Place::started(name);
+        let (one, two) = (place.work("one"), place.work("two"));
+        for file in files {
+            std::fs::create_dir_all(two.top.join(file).parent().unwrap()).unwrap();
+            two.write(file, "two\n");
+        }
+        two.all("two").unwrap();
+        two.push(None).unwrap();
+        one.write(".git/info/exclude", ".env\nbuild\nold\n");
+        one.write("a.txt", "one\n");
+        one.all("one").unwrap();
+        place
+    }
+
+    /// What `pull` says is in the way. Nothing may have changed.
+    fn stopped(one: &Work) -> Vec<String> {
+        let state = || (one.git(&["rev-parse", "HEAD"]).unwrap(), one.status(), Repo::load(&one.top).unwrap().doing);
+        let before = state();
+        let why = one.pull().unwrap_err().text;
+        assert!(why.starts_with("Nothing was pulled"), "{why}");
+        assert_eq!(state(), before);
+        let lines: Vec<String> = why.lines().map(str::to_owned).collect();
+        lines[1..lines.len() - 1].to_vec()
+    }
+
+    #[test]
+    fn a_pull_never_overwrites_ignored_files() {
+        let place = apart("ignored", &[".env", "build/out/a.js", "old"]);
+        let one = place.work("one");
+        one.write(".env", "mine\n");
+        // A file where a folder has to come, and a folder where a file has to.
+        one.write("build", "mine\n");
+        std::fs::create_dir_all(one.top.join("old/deep")).unwrap();
+        one.write("old/deep/x", "mine\n");
+        for rebase in ["false", "true", "merges"] {
+            one.git(&["config", "pull.rebase", rebase]).unwrap();
+            assert_eq!(stopped(&one), [".env", "build", "old/"], "{rebase}");
+            let mine = [".env", "build", "old/deep/x"].map(|f| one.read(f));
+            assert_eq!(mine, ["mine\n", "mine\n", "mine\n"]);
+        }
+        // Once they are away, it works.
+        for file in [".env", "build", "old/deep/x"] {
+            std::fs::remove_file(one.top.join(file)).unwrap();
+        }
+        assert_eq!(one.pull().unwrap(), "Pulled 1 commit.");
+        assert_eq!(one.read("build/out/a.js"), "two\n");
+    }
+
+    #[test]
+    fn a_rebase_keeps_files_that_a_commit_here_took_out_of_git() {
+        let place = apart("untracked", &["c.txt"]);
+        let one = place.work("one");
+        // In one commit and out with the next, so only making them again would touch it.
+        one.write(".env", "old\n");
+        one.git(&["add", "--force", ".env"]).unwrap();
+        one.git(&["commit", "--quiet", "-m", "in"]).unwrap();
+        one.git(&["rm", "--cached", "--quiet", ".env"]).unwrap();
+        one.git(&["commit", "--quiet", "-m", "out"]).unwrap();
+        one.write(".env", "mine\n");
+        one.git(&["config", "pull.rebase", "true"]).unwrap();
+        assert_eq!(stopped(&one), [".env"]);
+        // A merge doesn't touch it. This is another way to say no to a rebase.
+        one.git(&["config", "pull.rebase", "no"]).unwrap();
+        assert_eq!(one.pull().unwrap(), "Pulled 1 commit.");
+        assert_eq!((one.read(".env").as_str(), one.read("c.txt").as_str()), ("mine\n", "two\n"));
+        assert!(one.git(&["log", "-1", "--format=%s"]).unwrap().starts_with("Merge "));
+    }
+
+    #[test]
+    fn a_merge_is_also_stopped_for_a_folder_with_a_new_name() {
+        let place = Place::started("moved");
+        let (one, two) = (place.work("one"), place.work("two"));
+        std::fs::create_dir(one.top.join("config")).unwrap();
+        one.write("config/a", "a long enough text\n");
+        one.write("config/b", "another long enough text\n");
+        one.all("config").unwrap();
+        one.push(None).unwrap();
+        two.pull().unwrap();
+        two.write("config/.env", "two\n");
+        two.all("two").unwrap();
+        two.push(None).unwrap();
+        one.git(&["mv", "config", "settings"]).unwrap();
+        one.git(&["commit", "--quiet", "-m", "moved"]).unwrap();
+        one.write(".git/info/exclude", ".env\n");
+        one.write("settings/.env", "mine\n");
+        assert_eq!(stopped(&one), ["settings/.env"]);
+    }
+
+    #[test]
+    fn a_rebasing_pull_puts_your_commits_on_top() {
+        let place = apart("rebase", &["c.txt"]);
+        let one = place.work("one");
+        one.write(".env", "mine\n");
+        one.git(&["config", "pull.rebase", "true"]).unwrap();
+        one.write("b.txt", "not committed\n");
+        let why = one.pull().unwrap_err().text;
+        assert!(why.starts_with("Commit or undo your changes first."), "{why}");
+        assert_eq!(one.read("b.txt"), "not committed\n");
+        one.git(&["checkout", "--quiet", "b.txt"]).unwrap();
+        assert_eq!(one.pull().unwrap(), "Pulled 1 commit.");
+        assert_eq!(one.git(&["log", "--format=%s"]).unwrap(), "one\ntwo\nfirst\n");
+        assert_eq!((one.read(".env").as_str(), one.read("c.txt").as_str()), ("mine\n", "two\n"));
+        assert_eq!(one.push(None).unwrap(), "Pushed 1 commit.");
+    }
+
+    #[test]
+    fn another_case_is_the_same_file_where_windows_says_so() {
+        let place = Place::new("case");
+        place.work("").write("readme.md", "x");
+        let top = &place.0;
+        assert!(Known::new("readme.md\0", true).lost(top, "README.md").is_empty());
+        assert_eq!(Known::new("", true).lost(top, "readme.md"), ["readme.md"]);
+        assert!(Known::new("", true).lost(top, "docs/readme.md").is_empty());
     }
 
     #[test]

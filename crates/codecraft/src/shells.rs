@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use codecraft_terminal::Launch;
+use codecraft_terminal::{Launch, READY};
 
 use crate::setup::{self, on_path};
 
@@ -35,6 +35,14 @@ const ACTIVATE: &str = "$global:CodeCraftPrompt = $function:prompt; \
         $env:PATH = ($env:PATH -split ';' | Where-Object { !$_.StartsWith($at) }) -join ';'; \
         Remove-Item Env:VIRTUAL_ENV, Env:CONDA_PREFIX, Env:VIRTUAL_ENV_PROMPT -ErrorAction Ignore; \
         Remove-Item Function:deactivate \
+    }";
+
+/// Tells with every prompt that PowerShell waits for a command. The user's own prompt comes first, as it may
+/// show how the last command ended. `Write-Host` also works where a company has locked PowerShell down.
+const TELL: &str = "$global:CodeCraftTold = $function:prompt; \
+    function global:prompt { \
+        & $global:CodeCraftTold; \
+        Write-Host -NoNewline ([string][char]27 + 'READY' + [char]7) \
     }";
 
 /// The shells on this computer. The first one is the default.
@@ -75,13 +83,24 @@ impl Shell {
             folder: folder.to_path_buf(),
             ..Launch::default()
         };
-        let Some(environment) = environment else { return launch };
-        activate(&mut launch, Some(environment));
-        let name = setup::name_of(environment);
+        activate(&mut launch, environment);
+        let ready = READY.trim_start_matches('\x1b');
         match self.kind {
-            Kind::PowerShell => launch.args.extend(["-NoExit", "-Command", ACTIVATE].map(Into::into)),
-            Kind::Cmd => launch.set.push(("PROMPT".to_owned(), format!("({name}) $P$G").into())),
-            Kind::Other => {}
+            Kind::PowerShell => {
+                let tell = TELL.replace("READY", ready);
+                let command = if environment.is_some() { format!("{ACTIVATE}; {tell}") } else { tell };
+                launch.args.extend(["-NoExit".into(), "-Command".into(), command.into()]);
+            }
+            Kind::Cmd => {
+                let own = std::env::var("PROMPT").unwrap_or_else(|_| "$P$G".to_owned());
+                let shown = environment.map_or(own, |e| format!("({}) $P$G", setup::name_of(e)));
+                launch.set.push(("PROMPT".to_owned(), format!("$E{ready}$E\\{shown}").into()));
+            }
+            // For Bash. Others leave it alone.
+            Kind::Other => {
+                let tell = format!("printf '\\033{ready}\\007'");
+                launch.set.push(("PROMPT_COMMAND".to_owned(), tell.into()));
+            }
         }
         launch
     }
@@ -112,13 +131,56 @@ mod tests {
         let shell = all().remove(0);
         let root = std::env::temp_dir();
         let plain = shell.launch(&root, None);
-        assert!(plain.path.is_empty() && plain.set.is_empty());
+        assert!(plain.path.is_empty() && plain.set.iter().all(|s| s.0.starts_with("PROMPT")));
         let env = root.join(".venv");
         let launch = shell.launch(&root, Some(&env));
         assert_eq!(launch.path, [env.join(if cfg!(windows) { "Scripts" } else { "bin" })]);
         assert_eq!(launch.set[0], ("VIRTUAL_ENV".to_owned(), env.into()));
         assert_eq!(launch.set[1].1, ".venv");
         // Quotes of this kind would need care on the command line.
-        assert!(!ACTIVATE.contains('"'));
+        assert!(!ACTIVATE.contains('"') && !TELL.contains('"'));
+    }
+
+    /// Every shell here: idle at first, busy with a command of its own and with a program, then idle again.
+    #[test]
+    #[cfg(windows)]
+    fn a_shell_tells_whether_something_runs_in_it() {
+        use codecraft_terminal::{Size, Terminal};
+        use std::time::{Duration, Instant};
+        let check = |shell: Shell| {
+            let (own, program) = match shell.kind {
+                Kind::PowerShell => ("Start-Sleep 3", "ping -n 4 127.0.0.1"),
+                Kind::Cmd => ("pause", "ping -n 4 127.0.0.1"),
+                Kind::Other => ("sleep 3", "ping -n 4 127.0.0.1"),
+            };
+            let launch = shell.launch(&std::env::temp_dir(), None);
+            let terminal = Terminal::start(&launch, Size { columns: 100, rows: 20 }, || ()).unwrap();
+            let wait = |what: &str, done: &dyn Fn(Option<String>) -> bool| {
+                let start = Instant::now();
+                while !done(terminal.running()) {
+                    assert!(start.elapsed() < Duration::from_secs(30), "{}: {what}, {:?}", shell.name, terminal.running());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            };
+            terminal.text("echo rea''dy\r");
+            // Until its first prompt, nothing is known.
+            std::thread::sleep(Duration::from_secs(4));
+            wait("idle at first", &|r| r.is_none());
+            terminal.text(&format!("{own}\r"));
+            std::thread::sleep(Duration::from_secs(1));
+            wait("its own command", &|r| r.is_some());
+            if shell.kind == Kind::Cmd {
+                terminal.text(" ");
+            }
+            wait("idle again", &|r| r.is_none());
+            terminal.text(&format!("{program}\r"));
+            wait("a program", &|r| r.is_some_and(|r| r.eq_ignore_ascii_case("ping")));
+            wait("idle at last", &|r| r.is_none());
+        };
+        std::thread::scope(|s| {
+            for shell in all() {
+                s.spawn(move || check(shell));
+            }
+        });
     }
 }

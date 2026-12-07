@@ -45,6 +45,8 @@ pub struct Terminals {
     shells: Vec<Shell>,
     /// The user asked for the window, so a shell may start in it.
     wanted: bool,
+    /// The tab to close once the user says so, and what runs in it.
+    asking: Option<(String, String)>,
     pub console: Console,
 }
 
@@ -106,7 +108,45 @@ impl Terminals {
         while let Some(i) = self.tabs.iter().position(ended) {
             closed = self.close(i);
         }
+        // Its shell may have ended in the meantime.
+        self.asking.take_if(|a| !self.tabs.iter().any(|t| t.name == a.0));
         closed
+    }
+
+    /// Close a tab, or ask first when something runs in it. Returns true when the last one closed.
+    fn ask_close(&mut self, index: usize) -> bool {
+        if let Some(Tab {
+            name,
+            state: State::Running(terminal),
+        }) = self.tabs.get(index)
+            && let Some(program) = terminal.running()
+        {
+            self.asking = Some((name.clone(), program));
+            self.active = index;
+            return false;
+        }
+        self.close(index)
+    }
+
+    /// What would end when everything closes.
+    pub fn would_end(&self) -> impl Iterator<Item = String> {
+        self.tabs.iter().filter_map(|t| match &t.state {
+            State::Running(terminal) => Some(format!("{} in {}", terminal.running()?, t.name)),
+            _ => None,
+        })
+    }
+
+    /// The tab that is asked about, and what runs in it.
+    pub fn asking(&self) -> Option<&(String, String)> {
+        self.asking.as_ref()
+    }
+
+    /// The answer to that. Returns true when the last tab closed.
+    pub fn answer(&mut self, close: bool) -> bool {
+        let Some((name, _)) = self.asking.take() else { return false };
+        self.console.focus = true;
+        let at = self.tabs.iter().position(|t| t.name == name);
+        at.filter(|_| close).is_some_and(|i| self.close(i))
     }
 
     /// Close a tab and end what runs in it. Returns true when it was the last one.
@@ -124,7 +164,7 @@ impl Terminals {
     }
 
     pub fn close_active(&mut self) -> bool {
-        self.close(self.active)
+        self.ask_close(self.active)
     }
 
     pub fn add(&mut self, which: usize, scope: &Scope, ctx: &egui::Context) {
@@ -244,7 +284,7 @@ impl Terminals {
         }
         if let Some(Clicked::Close(i)) = clicked {
             self.console.focus = true;
-            return self.close(i);
+            return self.ask_close(i);
         }
         false
     }
@@ -299,5 +339,41 @@ mod tests {
             assert!(!Terminals::leaves(command), "{command:?}");
         }
         assert!(Terminals::leaves(Command::Terminal) && Terminals::leaves(Command::Stop));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn only_a_busy_terminal_asks_before_it_closes() {
+        use std::time::{Duration, Instant};
+        let cmd = shells::all().into_iter().find(|s| s.name == "Command Prompt").unwrap();
+        let launch = cmd.launch(&std::env::temp_dir(), None);
+        let tab = |name: &str| Tab {
+            name: name.to_owned(),
+            state: State::Running(Terminal::start(&launch, Size { columns: 80, rows: 10 }, || ()).unwrap()),
+        };
+        let mut all = Terminals {
+            tabs: vec![tab("busy"), tab("idle")],
+            active: 0,
+            ..Terminals::default()
+        };
+        let busy = all.running().unwrap();
+        busy.text("ping -n 60 127.0.0.1\r");
+        let start = Instant::now();
+        while !busy.has("127.0.0.1:") {
+            assert!(start.elapsed() < Duration::from_secs(20), "waited too long");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The idle one isn't in the list for closing the window.
+        let ends: Vec<String> = all.would_end().collect();
+        assert!(ends.len() == 1 && ends[0].ends_with(" in busy"), "{ends:?}");
+        all.active = 1;
+        assert!(!all.close_active() && all.asking().is_none());
+        assert_eq!(all.tabs.len(), 1);
+        assert!(!all.close_active());
+        assert_eq!(all.asking().unwrap().0, "busy");
+        assert!(!all.answer(false) && all.asking().is_none());
+        assert_eq!(all.tabs.len(), 1);
+        all.close_active();
+        assert!(all.answer(true) && all.tabs.is_empty());
     }
 }

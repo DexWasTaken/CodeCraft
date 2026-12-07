@@ -1,7 +1,8 @@
 //! A terminal: runs a shell or one program in the background and keeps what it shows. `keys.rs` says what keys and the
-//! mouse send to it.
+//! mouse send to it, and `programs.rs` what runs in it.
 
 mod keys;
+mod programs;
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -22,6 +23,7 @@ use codecraft_text::background;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 pub use keys::{Action, Button, Key, Mods};
+pub use programs::READY;
 
 /// Lines kept after they scroll out of sight.
 const HISTORY: usize = 5000;
@@ -238,6 +240,9 @@ pub struct Terminal {
     killer: Box<dyn ChildKiller + Send + Sync>,
     /// The program, when everything it started ends with it.
     tree: Option<u32>,
+    /// The program, when it is a shell.
+    shell: Option<u32>,
+    prompt: Arc<programs::Prompt>,
     ended: Arc<Mutex<Option<Ended>>>,
 }
 
@@ -281,14 +286,20 @@ impl Terminal {
         }
         // Windows asks where the cursor is before it starts anything, so this has to run by then.
         let (shown, tell) = (term.clone(), wake.clone());
+        let prompt = Arc::new(programs::Prompt::default());
+        let at_prompt = prompt.clone();
         let (output, all_shown) = mpsc::channel::<()>();
         background::run(move || {
             // Dropped with the rest at the end.
             let _output = output;
             let mut parser = Parser::new();
+            let mut finder = programs::Finder::default();
             let mut buffer = vec![0; 1 << 16];
             while let Ok(n @ 1..) = reader.read(&mut buffer) {
                 parser.advance(&mut *shown.lock(), &buffer[..n]);
+                if finder.finds(&buffer[..n]) {
+                    at_prompt.shown();
+                }
                 tell();
             }
             // A program can end while it still holds back what it draws.
@@ -298,7 +309,7 @@ impl Terminal {
         drop(pty.slave);
         let killer = child.clone_killer();
         let once = launch.once.is_some();
-        let tree = child.process_id().filter(|_| once);
+        let (tree, shell) = (child.process_id().filter(|_| once), child.process_id().filter(|_| !once));
         let ended = Arc::new(Mutex::new(None));
         let master: Master = Arc::new(Mutex::new(Some(pty.master)));
         let (end, started, open) = (ended.clone(), Instant::now(), master.clone());
@@ -326,12 +337,22 @@ impl Terminal {
             master,
             killer,
             tree,
+            shell,
+            prompt,
             ended,
         })
     }
 
     pub fn ended(&self) -> Option<Ended> {
         self.ended.lock().map_or(Some(Ended::Done), |e| *e)
+    }
+
+    /// What still runs in a shell and would end with it, or `None` when it waits for a command. This takes a few
+    /// milliseconds.
+    pub fn running(&self) -> Option<String> {
+        let shell = self.shell.filter(|_| self.ended().is_none())?;
+        let busy = self.prompt.is_busy() || self.full_screen();
+        programs::in_shell(shell).or_else(|| busy.then(|| "A command".to_owned()))
     }
 
     pub fn resize(&mut self, size: Size) {
@@ -409,6 +430,7 @@ impl Terminal {
         term.selection = None;
         term.scroll_display(Scroll::Bottom);
         drop(term);
+        self.prompt.typed(&bytes);
         self.send(bytes);
     }
 

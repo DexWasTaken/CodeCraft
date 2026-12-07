@@ -65,6 +65,11 @@ impl Tab {
         self.worked.is_none()
     }
 
+    /// Something runs in it that wasn't told to stop.
+    fn would_lose(&self) -> bool {
+        self.is_running() && (self.stopping.is_none() || self.again)
+    }
+
     /// Ask the program to stop with Ctrl+C. One that doesn't is ended, also when asked twice.
     fn stop(&mut self) {
         match &mut self.state {
@@ -175,6 +180,8 @@ pub struct Runs {
     /// Scroll to the active tab.
     reveal: bool,
     links: Links,
+    /// What to close once the user says so, as it still runs.
+    asking: Option<Target>,
     pub console: Console,
     /// The scripts of the project, from when the list was last opened.
     packages: Vec<Package>,
@@ -261,8 +268,38 @@ impl Runs {
         }
     }
 
+    /// What would end when everything closes.
+    pub fn would_end(&self) -> impl Iterator<Item = String> {
+        self.tabs.iter().filter(|t| t.would_lose()).map(|t| t.setup.name.clone())
+    }
+
+    /// Close a tab, or ask first when something runs in it that wasn't told to stop.
+    fn ask_close(&mut self, index: usize) {
+        match self.tabs.get(index) {
+            Some(tab) if tab.would_lose() => {
+                self.asking = Some(tab.target.clone());
+                self.active = index;
+            }
+            _ => self.close(index),
+        }
+    }
+
     pub fn close_active(&mut self) {
-        self.close(self.active);
+        self.ask_close(self.active);
+    }
+
+    /// The name of the run that is asked about.
+    pub fn asking(&self) -> Option<&str> {
+        let target = self.asking.as_ref()?;
+        self.tabs.iter().find(|t| t.target == *target).map(|t| t.setup.name.as_str())
+    }
+
+    /// The answer to that.
+    pub fn answer(&mut self, close: bool) {
+        let target = self.asking.take();
+        if let Some(i) = self.tabs.iter().position(|t| close && Some(&t.target) == target.as_ref()) {
+            self.close(i);
+        }
     }
 
     /// Stop the run that shows, or else the one that started last.
@@ -314,6 +351,9 @@ impl Runs {
                 again.push((tab.target.clone(), tab.setup.clone()));
             }
         }
+        // It may have ended by itself. Then the tab stays, to read how.
+        self.asking
+            .take_if(|a| !self.tabs.iter().any(|t| t.target == *a && (t.is_running() || t.again)));
         again
     }
 
@@ -402,7 +442,7 @@ impl Runs {
         let reveal = std::mem::take(&mut self.reveal);
         match console::tabs(&mut bar, p, radius, room, self.active, reveal, tabs) {
             Some(Clicked::Show(i)) => self.active = i,
-            Some(Clicked::Close(i)) => self.close(i),
+            Some(Clicked::Close(i)) => self.ask_close(i),
             None => {}
         }
     }
@@ -800,6 +840,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(runs.is_running(&target));
+        assert!(runs.would_end().eq(["wait"]));
+        // Closing it asks first.
+        runs.close_active();
+        assert_eq!(runs.asking(), Some("wait"));
+        runs.answer(false);
+        assert_eq!((runs.asking(), runs.tabs.len()), (None, 1));
         // The setup was changed in the meantime.
         let short = Setup::new("wait", What::Command("cmd /c exit 4".into()));
         runs.start(target.clone(), short, scope(), &ctx);
@@ -811,6 +857,15 @@ mod tests {
         }
         assert!(finish(&mut runs).is_empty());
         assert_eq!((runs.tabs.len(), runs.tabs[0].worked), (1, Some(false)));
+        assert_eq!(runs.would_end().count(), 0);
+        // Now that it has ended, closing doesn't ask.
+        runs.close_active();
+        assert!(runs.asking().is_none() && runs.tabs.is_empty());
+        let wait = Setup::new("wait", What::Command("ping -n 60 127.0.0.1".into()));
+        runs.start(target, wait, scope(), &ctx);
+        runs.close_active();
+        runs.answer(true);
+        assert!(runs.tabs.is_empty());
     }
 
     #[test]
