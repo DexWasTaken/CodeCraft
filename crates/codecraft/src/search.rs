@@ -166,7 +166,7 @@ impl Search {
         let (tx, rx) = mpsc::channel();
         self.searching = Some(rx);
         let (files, open, ctx, now) = (scope.project.files.clone(), scope.open.clone(), ctx.clone(), self.turn.clone());
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             std::thread::sleep(PAUSE);
             let current = || now.load(Ordering::Relaxed) == turn;
             if let Some(lines) = find_lines(&files, &open, &query, current) {

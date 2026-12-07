@@ -293,7 +293,9 @@ impl App {
     pub fn git_body(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let Some(repo) = self.repo.take() else {
-            return empty_state(ui, &p, "This folder is not in a Git repository, or Git is not installed.");
+            let looking = self.repo_rx.is_some();
+            let none = "This folder is not in a Git repository, or Git is not installed.";
+            return empty_state(ui, &p, if looking { "Looking for changes…" } else { none });
         };
         if repo.message != self.git.suggested {
             self.git.suggested = repo.message.clone();

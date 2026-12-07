@@ -97,7 +97,7 @@ impl Watch {
         let (tx, batches) = mpsc::channel();
         let (root, ctx) = (root.to_path_buf(), ctx.clone());
         // Ends when the watcher, and with it the sending side of `events`, is dropped.
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             while let Ok(first) = events.recv() {
                 let mut batch = Batch::default();
                 batch.add(&root, first);

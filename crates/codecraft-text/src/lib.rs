@@ -2,6 +2,7 @@
 //! remembers the selection around each step, and loading and saving files.
 //! Positions are character (not byte) indices.
 
+pub mod background;
 pub mod cursor;
 pub mod multi;
 pub mod ops;

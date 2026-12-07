@@ -60,7 +60,7 @@ impl Branches {
         };
         let (tx, rx) = mpsc::channel();
         let (top, ctx) = (repo.top.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             let _ = tx.send(git::branches(&top));
             ctx.request_repaint();
         });

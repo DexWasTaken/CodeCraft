@@ -617,7 +617,7 @@ fn covers(root: &Path, path: &Path) -> bool {
 fn later<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
     let (tx, rx) = mpsc::channel();
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    codecraft_text::background::run(move || {
         let _ = tx.send(work());
         ctx.request_repaint();
     });

@@ -226,7 +226,7 @@ impl Runs {
         }
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             let started = launch::prepare(&setup, &scope.root, scope.python.as_deref()).and_then(|prepared| {
                 let wake = ctx.clone();
                 let terminal = Terminal::start(&prepared.launch, size, move || wake.request_repaint());

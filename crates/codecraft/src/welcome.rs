@@ -145,7 +145,7 @@ impl Welcome {
     fn start(&mut self, own: bool, folder: PathBuf, ctx: &egui::Context, work: impl FnOnce() -> Result<Option<String>, String> + Send + 'static) {
         let (tx, done) = mpsc::channel();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             let _ = tx.send(work());
             ctx.request_repaint();
         });

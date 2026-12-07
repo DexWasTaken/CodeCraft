@@ -7,7 +7,8 @@
 //! `hover:X:Y` (move the pointer there; `ctrlhover` holds Ctrl), `shift` (press and let go of Shift),
 //! `wheel:X:Y:DY` (turn the wheel over X, Y), `wait:MS`, and `folder:PATH` (as if PATH was picked in the
 //! "Open folder" dialog). `drag:X:Y:X:Y` drags with the left button (`hold` doesn't
-//! let go) and `rightclick:X:Y` opens a menu.
+//! let go) and `rightclick:X:Y` opens a menu. `open:PATH` shows a file. `repeat` as the first step plays the
+//! script over and over.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -19,10 +20,13 @@ pub enum Step {
     Select(usize, usize, usize, usize),
     Wait(Duration),
     Folder(std::path::PathBuf),
+    Open(std::path::PathBuf),
 }
 
 pub struct Script {
     steps: VecDeque<Step>,
+    /// The whole script when it starts with `repeat`, which plays it over and over.
+    again: Option<String>,
     start: Instant,
     /// Events reach the app a frame after they are queued, so every other frame is left empty
     /// to keep caret jumps from overtaking the keys before them.
@@ -32,9 +36,9 @@ pub struct Script {
 impl Script {
     pub fn from_env() -> Option<Script> {
         let text = std::env::var("CODECRAFT_SCRIPT").ok()?;
-        let steps = text.split('|').filter(|s| !s.is_empty()).flat_map(parse).collect();
         Some(Script {
-            steps,
+            steps: steps(&text),
+            again: text.starts_with("repeat|").then_some(text),
             start: Instant::now() + Duration::from_millis(600),
             rest: false,
         })
@@ -49,6 +53,9 @@ impl Script {
         if !self.rest {
             return None;
         }
+        if self.steps.is_empty() {
+            self.steps = steps(self.again.as_deref()?);
+        }
         let step = self.steps.pop_front()?;
         if let Step::Wait(time) = step {
             self.start = Instant::now() + time;
@@ -56,6 +63,10 @@ impl Script {
         }
         Some(step)
     }
+}
+
+fn steps(text: &str) -> VecDeque<Step> {
+    text.split('|').filter(|s| !s.is_empty()).flat_map(parse).collect()
 }
 
 fn parse(step: &str) -> Vec<Step> {
@@ -157,6 +168,7 @@ fn one(step: &str) -> Option<Step> {
                 },
             ]))
         }
+        "open" => Some(Step::Open(arg.into())),
         "folder" => Some(Step::Folder(arg.into())),
         "copy" => Some(Step::Events(vec![Event::Copy])),
         "cut" => Some(Step::Events(vec![Event::Cut])),

@@ -17,6 +17,14 @@ With no path it opens the folder you had open last, with the same files, views, 
 
 **More…** in that menu, or the settings cog, opens the **Settings** tab, with the pages **Appearance**, **Editor** (indent lines, and what saving does to a file) and **Languages** (error checking, see below). Appearance has corner sliders, 11 themes, text colours that go with any theme, and your own of both (**Make my own from this** copies the current one, then you can name it and change every colour). Changes show at once and are kept in `%APPDATA%\CodeCraft\appearance.toml`; your own are files in the `themes` and `text-colours` folders next to it.
 
+## Install
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\install.ps1
+```
+
+This builds a release and installs it for your Windows user, without admin rights, in `%LOCALAPPDATA%\Programs\CodeCraft`, with a Start menu entry. Run it again to update, also while CodeCraft is open: the new version starts the next time. Uninstall it from the installed apps in Windows; the settings in `%APPDATA%\CodeCraft` stay. The installed app and one from `cargo run` can be open at the same time and share those settings.
+
 ## Checks
 
 ```powershell
@@ -150,6 +158,18 @@ When tabs don't fit, the tab bar scrolls to the active one; the mouse wheel over
 
 Colour values (`#5BE0B0`, `#fff8`, `rgb(…)`, `rgba(…)`) get a small colour box in front of them: in CSS and HTML anywhere outside comments, in code only inside strings. Click the box to open a colour picker; the value is rewritten in its own format as you pick (hex keeps its case and length unless the colour needs more digits), and everything picked in one go is one undo step. Escape or a click elsewhere closes it.
 
+## Speed and long runs
+
+```powershell
+node tools\measure.mjs target\release\codecraft.exe
+```
+
+```powershell
+node tools\soak.mjs target\release\codecraft.exe 60
+```
+
+The first makes a project of 100k lines and measures the budgets in PLAN.md. The second uses that project for an hour (open, edit, save, search, run, terminal, Git, other folders and branches) and shows memory, handles, threads and what was left running. Both play in a window off the screen (`CODECRAFT_ASIDE`) and read the times the app writes to the file in `CODECRAFT_TIMINGS`.
+
 ## Screenshots without the screen
 
 The app can save its own window, which works even when the desktop is locked:
@@ -164,7 +184,7 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 
 | Path | What |
 |---|---|
-| `crates/codecraft-text` | Text buffer (rope, grouped undo/redo, load/save), caret movement (`cursor.rs`), editing commands (`ops.rs`) and several carets at once (`multi.rs`) |
+| `crates/codecraft-text` | Text buffer (rope, grouped undo/redo, load/save), caret movement (`cursor.rs`), editing commands (`ops.rs`), several carets at once (`multi.rs`), and threads for short work (`background.rs`) |
 | `crates/codecraft-syntax` | Colours, folds and the outline: tree-sitter for TS, TSX, JS, Python, Rust, HTML, CSS and JSON (`tree.rs`), a line lexer for other languages (`lexer.rs`), and the names in a file (`names.rs`) |
 | `crates/codecraft-model` | The project index: follows names to their definitions and usages across files (`resolve.rs`), finds modules (`modules.rs`, `config.rs`) and saves it all (`store.rs`) |
 | `crates/codecraft-lsp` | Talks to a language server: starts it, tells it about open files, reads what it finds, and asks it to complete names (`items.rs`) and to change code (`edits.rs`) |
@@ -173,5 +193,6 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 | `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), what you do with Git (`vcs.rs`), the Git window (`commit.rs`), the side-by-side diff (`diff.rs`), the list of branches (`branches.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), language servers (`servers.rs`), finding and installing them (`setup.rs`), the tool windows and where they go (`dock.rs` and `tools.rs`), the Terminal window (`terminal.rs`, with its shells in `shells.rs`), the Run window and the run list (`runs.rs`, with how things are started in `launch.rs`, your own setups in `setups.rs` and the links in `links.rs`), what those two windows share (`console.rs`, with the drawing in `cells.rs`), what was open last time (`session.rs`), the welcome screen (`welcome.rs`), making projects (`create.rs`, with its files in `templates`), the Problems window and install bar (`problems.rs`), code completion (`complete.rs`, with how letters fit a name in `fit.rs`, places to fill in in `snippet.rs` and names without a server in `words.rs`), the popups for names and parameters (`tips.rs`) and their documentation (`docs.rs`), quick fixes (`fixes.rs`), formatting (`format.rs`), rename (`rename.rs`), changes to several files with one undo (`changes.rs`) and the text work for them (`edits.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the start screen (`start.rs`) and recent folders (`recent.rs`), the indent lines (`guides.rs`), the Languages page (`languages.rs`), the Editor page (`options.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
 | `crates/codecraft/servers` | The npm lock files of the language servers CodeCraft installs, and our own server for HTML, CSS and JSON (`web/server.js`; raise the version in its `package.json`, the lock file and `setup.rs` with every change). `tools/server.js` runs the ESLint and Prettier of a project; it is part of the app, so it has no version |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence) |
-| `assets/icon` | App icon (tile, full-bleed, transparent) |
+| `assets/icon` | App icon (tile, full-bleed, transparent, and `icon.ico` for the exe) |
+| `tools` | The installer, and the scripts that measure speed and long runs |
 | `design/` | HTML sketch and screenshots |

@@ -48,6 +48,7 @@ mod shells;
 mod snippet;
 mod start;
 mod terminal;
+mod timings;
 mod tips;
 mod tools;
 mod tree;
@@ -130,6 +131,7 @@ fn leave_current_folder() {
 }
 
 fn main() -> eframe::Result {
+    timings::start();
     let start = Start::from_args();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("CodeCraft")
@@ -137,6 +139,10 @@ fn main() -> eframe::Result {
         .with_min_inner_size([800.0, 500.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon/icon-tile.png")) {
         viewport = viewport.with_icon(icon);
+    }
+    // For long scripts, so they don't get in the way of whoever uses the computer.
+    if std::env::var_os("CODECRAFT_ASIDE").is_some() {
+        viewport = viewport.with_position([-8000.0, 0.0]).with_active(false).with_taskbar(false);
     }
     let options = eframe::NativeOptions {
         viewport,
@@ -279,6 +285,7 @@ struct App {
     note: Option<(String, Instant)>,
     capture: Option<Capture>,
     script: Option<script::Script>,
+    frames: timings::Frames,
 }
 
 /// Developer capture: `CODECRAFT_CAPTURE=out.png` saves the window once it has settled, then quits.
@@ -294,6 +301,7 @@ struct Capture {
 
 impl App {
     fn start(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
+        timings::note("window", 0.0);
         let (store, look) = look::Store::open();
         let folders = recent::Recent::load(store.dir().map(Path::to_path_buf));
         let (root, file) = match start {
@@ -302,7 +310,9 @@ impl App {
             Start::Folder(folder) => (folder, None),
             Start::File(file) => (PathBuf::new(), Some(file)),
         };
+        timings::note("settings", 0.0);
         let mut app = App::new(cc, root, store, look, folders);
+        timings::note("app", 0.0);
         if app.has_folder() {
             app.remember_folder();
             app.restore_session();
@@ -310,6 +320,7 @@ impl App {
         if let Some(file) = file {
             app.open(&file);
         }
+        timings::note("session", 0.0);
         app
     }
 
@@ -395,9 +406,11 @@ impl App {
             error: None,
             capture: None,
             script: None,
+            frames: timings::Frames::default(),
         };
         // The first Git read happens up front so the first frame already shows the branch and colours.
-        app.repo = Repo::load(&app.root);
+        // Git takes a few hundred milliseconds, which the window doesn't wait for.
+        app.git_due = Some(Instant::now());
         app.first_windows();
         app
     }
@@ -1161,7 +1174,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let (root, ctx) = (self.root.clone(), ctx.clone());
         let files: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.path().map(Path::to_path_buf)).collect();
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             let repo = Repo::load(&root);
             let heads = files
                 .into_iter()
@@ -1599,6 +1612,7 @@ impl App {
             Ok(()) => {
                 self.history.keep(tab);
                 if let Some(path) = tab.path() {
+                    self.index.saved(path);
                     self.servers.saved(path);
                 }
                 self.error = None;
@@ -1842,11 +1856,13 @@ impl eframe::App for App {
         self.guard_close(ctx);
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.runs.end();
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let indexing = timings::on() && self.index.progress().is_some();
+        ui.input(|i| self.frames.next(frame.info().cpu_usage, i, indexing));
         self.tick_capture(ui);
         self.palette = self.look.palette();
         let now = (self.palette, self.look.corners);
@@ -1949,6 +1965,11 @@ impl App {
             }
             script::Step::Wait(_) => {}
             script::Step::Folder(path) => self.open_folder(path, ctx),
+            script::Step::Open(path) => {
+                let start = Instant::now();
+                self.open(&path);
+                timings::note("open", timings::millis(start.elapsed()));
+            }
             script::Step::Select(l1, c1, l2, c2) => {
                 if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
                     let anchor = codecraft_text::cursor::pos(&doc.buffer, l1, c1);

@@ -554,7 +554,7 @@ impl Open {
         };
         let (tx, rx) = mpsc::channel();
         let (project, ctx) = (index.project(), ctx.clone());
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             let _ = tx.send(question.answer(&project.model));
             ctx.request_repaint();
         });

@@ -18,6 +18,7 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Osc52, Term, TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{self, CursorShape, NamedColor};
+use codecraft_text::background;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 pub use keys::{Action, Button, Key, Mods};
@@ -262,7 +263,7 @@ impl Terminal {
         let mut writer = pty.master.take_writer().map_err(|e| why(&e))?;
         let (input, typed) = mpsc::channel::<Vec<u8>>();
         // A program that doesn't read what is typed must not hold up the window.
-        std::thread::spawn(move || {
+        background::run(move || {
             for bytes in typed {
                 if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
                     break;
@@ -280,7 +281,10 @@ impl Terminal {
         }
         // Windows asks where the cursor is before it starts anything, so this has to run by then.
         let (shown, tell) = (term.clone(), wake.clone());
-        let output = std::thread::spawn(move || {
+        let (output, all_shown) = mpsc::channel::<()>();
+        background::run(move || {
+            // Dropped with the rest at the end.
+            let _output = output;
             let mut parser = Parser::new();
             let mut buffer = vec![0; 1 << 16];
             while let Ok(n @ 1..) = reader.read(&mut buffer) {
@@ -298,12 +302,12 @@ impl Terminal {
         let ended = Arc::new(Mutex::new(None));
         let master: Master = Arc::new(Mutex::new(Some(pty.master)));
         let (end, started, open) = (ended.clone(), Instant::now(), master.clone());
-        std::thread::spawn(move || {
+        background::run(move || {
             let code = child.wait().map_or(0, |s| s.exit_code());
             let how = if once {
                 // This also ends what the program left behind in its console.
                 drop(take(&open));
-                let _ = output.join();
+                let _ = all_shown.recv();
                 Ended::Exit(code)
             } else if code != 0 && started.elapsed() < TOO_SOON {
                 Ended::Failed(code)
@@ -526,7 +530,7 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         let child = self.kill();
         let master = self.master.clone();
-        std::thread::spawn(move || {
+        background::run(move || {
             if let Some(mut child) = child {
                 let _ = child.wait();
             }
@@ -755,8 +759,11 @@ mod tests {
         terminal.resize(Size { columns: 60, rows: 14 });
         terminal.text("echo %GREETING% again\r");
         wait(&|| has(&terminal, "hello again"));
-        terminal.select_all();
-        assert!(terminal.selected().unwrap().contains("\nhello again\n"));
+        // The line after it may take a moment.
+        wait(&|| {
+            terminal.select_all();
+            terminal.selected().unwrap().contains("\nhello again\n")
+        });
         terminal.text("exit\r");
         wait(&|| terminal.ended() == Some(Ended::Done));
     }
@@ -829,18 +836,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let pid = terminal.tree.unwrap();
-        let inner = |parent: u32| {
-            let query = format!("(Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}').ProcessId");
+        // By name too: Windows soon uses the number of a program that ended for another one, and old programs
+        // keep the number of what started them.
+        let inner = |parent: u32, name: &str| {
+            let query = format!("(Get-CimInstance Win32_Process -Filter \"ParentProcessId={parent} and Name='{name}'\").ProcessId");
             let out = std::process::Command::new("powershell")
                 .args(["-NoProfile", "-Command", &query])
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse::<u32>().ok()).next()
         };
-        let cmd = inner(pid).unwrap();
-        assert!(inner(cmd).is_some());
+        let cmd = inner(pid, "cmd.exe").unwrap();
+        assert!(inner(cmd, "ping.exe").is_some());
         terminal.kill().unwrap().wait().unwrap();
         assert!(matches!(end(&terminal), Ended::Exit(_)));
-        assert_eq!((inner(pid), inner(cmd)), (None, None));
+        assert_eq!((inner(pid, "cmd.exe"), inner(cmd, "ping.exe")), (None, None));
     }
 }

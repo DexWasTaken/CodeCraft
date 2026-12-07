@@ -14,9 +14,10 @@ use codecraft_lsp::Location;
 use codecraft_model::{Config, Definition, File, Model, Place};
 use codecraft_syntax::Lang;
 use codecraft_text::Rope;
+use rayon::prelude::*;
 
 use crate::complete::chars_in;
-use crate::{git, history, tree, watch};
+use crate::{git, history, timings, tree, watch};
 
 const MAX_FILES: usize = 50_000;
 /// Larger files are searched for neither names nor text.
@@ -91,7 +92,7 @@ impl Index {
     /// Start to work, after the window has been drawn.
     pub fn start(&mut self) {
         if let Some((worker, rx)) = self.worker.take() {
-            std::thread::spawn(move || worker.run(&rx));
+            codecraft_text::background::run(move || worker.run(&rx));
         }
     }
 
@@ -111,6 +112,11 @@ impl Index {
         }
     }
 
+    /// Take in a file the app wrote itself, without waiting for the watcher.
+    pub fn saved(&self, path: &Path) {
+        let _ = self.changes.send(Change::Files([path.to_path_buf()].into()));
+    }
+
     pub fn rescan(&self) {
         let _ = self.changes.send(Change::Scan);
     }
@@ -125,7 +131,7 @@ impl Index {
     pub fn ask(&self, question: Question, ctx: &egui::Context) -> mpsc::Receiver<Answer> {
         let (tx, rx) = mpsc::channel();
         let (root, shared, ctx) = (self.root.clone(), self.shared.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             question.answer(&root, &shared, &tx);
             ctx.request_repaint();
         });
@@ -165,7 +171,9 @@ impl Worker {
                 ..Project::default()
             });
         }
+        let started = Instant::now();
         let mut save = self.scan().then(Instant::now);
+        timings::note("indexed", timings::millis(started.elapsed()));
         let mut last = Instant::now();
         let mut scan: Option<Instant> = None;
         while !self.shared.stopped() {
@@ -256,11 +264,15 @@ impl Worker {
         if changed.is_empty() {
             return false;
         }
+        let written = changed.iter().filter_map(|c| c.1.as_ref()).map(|f| f.modified).max();
         self.publish(Project {
             files: now.files.clone(),
             model: Arc::new(now.model.with(changed)),
             ready: now.ready,
         });
+        if let Some(written) = written.and_then(|w| UNIX_EPOCH.checked_add(Duration::from_millis(w))) {
+            timings::note("reindexed", timings::millis(written.elapsed().unwrap_or_default()));
+        }
         true
     }
 }
@@ -309,24 +321,8 @@ pub fn absolute(root: &Path, rel: &str) -> PathBuf {
 
 /// Run `f` for every item on all processors. Results keep the order of the items.
 pub fn each<T: Sync, R: Send>(items: &[T], stopped: &(impl Fn() -> bool + Sync), f: impl Fn(&T) -> Option<R> + Sync) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mut found = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            match items.get(i) {
-                Some(item) if !stopped() => found.extend(f(item).map(|r| (i, r))),
-                _ => return found,
-            }
-        }
-    };
-    let threads = std::thread::available_parallelism().map_or(4, usize::from).min(items.len());
-    let mut all = std::thread::scope(|s| {
-        let threads: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
-        threads.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect::<Vec<_>>()
-    });
-    all.sort_by_key(|r| r.0);
-    all.into_iter().map(|r| r.1).collect()
+    let one = |item| if stopped() { None } else { f(item) };
+    items.par_iter().with_max_len(1).filter_map(one).collect()
 }
 
 /// The project's files: what Git tracks or would track, or else everything outside build folders.

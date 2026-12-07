@@ -39,7 +39,7 @@ Work is counted in parts. One part is about as much as the terminal, or Run. The
 | Goal | Best in | Milestone | Difficulty | Parts | What to expect |
 |---|---|---|---|---|---|
 | Git for every day: changes, diff, commit, push, pull, branches | both | M5 part 1, done | Medium | 2–3 | As good as both for daily use |
-| Speed and stability: measure the budgets, long runs, a release build with an installer | VS Code | M9 part 1 | Medium | 1–2 | Lighter than both, if the measurements agree |
+| Speed and stability: measure the budgets, long runs, a release build with an installer | VS Code | M9 part 1, done | Medium | 1–2 | Lighter than both, if the measurements agree |
 | Tests: pytest, Vitest, Jest | JetBrains | M4 part 4 | Medium | 2–3 | Close to JetBrains for these three |
 | Debugger: breakpoints, stepping, variables, watches, also for tests | both | M7 | Hard | 4–6 | The everyday parts. Source maps and child processes are the hard bit |
 | Type hints and our own checks | JetBrains | M3 part 6 | Medium | 2–3 | Hints as good as both; far fewer checks than JetBrains |
@@ -83,14 +83,18 @@ Their weaknesses are heavy indexing, high RAM use and slow startup, and language
 
 Measured on a reference project of about 100k lines of TS and Python on a mid-range laptop. A milestone isn't done if it breaks one of these.
 
-| Measure | Budget |
-|---|---|
-| Launch to an editable window with the last session | under 1 s |
-| Keypress to frame | under 16 ms, also while indexing |
-| First full index (cold) | under 20 s, in the background |
-| Re-index after a file save | under 100 ms |
-| App memory, language servers not counted | under 400 MB |
-| Opening a 50k-line file | under 300 ms, scrolling at 60 fps |
+| Measure | Budget | Measured on 7 December 2026 |
+|---|---|---|
+| Launch to an editable window with the last session | under 1 s | 0.27 s |
+| Keypress to frame | under 16 ms, also while indexing | 1 ms, at most 5 ms in a 50k-line file. The index was done before the first key |
+| First full index (cold) | under 20 s, in the background | 0.3 s |
+| Re-index after a file save | under 100 ms | 6 ms |
+| App memory, language servers not counted | under 400 MB | 118 MB |
+| Opening a 50k-line file | under 300 ms, scrolling at 60 fps | 38 ms, scrolling 1 ms a frame, the slowest 17 ms |
+
+The numbers are from a release build on a desktop (Ryzen 5 7600X, RTX 4060 Ti, 32 GB), so a laptop will be slower. They are the cost of a frame without waiting for the screen. `tools/measure.mjs` repeats them.
+
+The window is drawn with OpenGL (`glow`), as `wgpu` took 0.3 s longer to start and about 280 MB more. With it, every new thread costs some 27 KB that never comes back (seen with an NVIDIA driver), so short work goes through `codecraft_text::background`, which uses threads again.
 
 ## Architecture (Cargo workspace)
 
@@ -120,7 +124,7 @@ The editor is a custom widget, not `egui::TextEdit`: it lays out only visible li
 
 The order follows what is missed most in daily work: first what helps while writing code, then running it, committing it, testing it and debugging it. Bigger refactors come after that.
 
-The order is in the table under "The best of both worlds". Git for every day (M5 part 1) is done; next is the row after it. The milestone numbers say what belongs together, not what comes first.
+The order is in the table under "The best of both worlds". Git for every day (M5 part 1) and speed and stability (M9 part 1) are done; next is the row after those. The milestone numbers say what belongs together, not what comes first.
 
 1. **M0 Skeleton:** window with the full layout, the three themes and corner styles, project tree, tabs, a basic editor (typing, selection, undo, scrolling) and save. *Done: layout, themes, tree with Git colours that follows the disk, a tab bar that scrolls to the active tab, editing (caret, selection, clipboard, bracket pairs, auto-indent, grouped undo/redo, line commands), save with unsaved-change prompts, reloading files changed on disk (asking first over unsaved changes), opening a folder from inside the app, live change bars, colour boxes with a picker, CSS highlighting.*
 2. **M1 Editor quality:** tree-sitter highlighting, folding and outline, multiple cursors, find/replace, split views, bracket matching, large-file speed, local history. *Done. Tree-sitter highlighting, folding and outline for TS, TSX, JS, Python and Rust (other languages keep the line lexer and fold by indentation), find in file, bracket matching, large-file speed (slow parses, change bars and folds run in the background and very long lines draw only the part on screen; at 50k lines a file opens in about 35 ms and a keypress takes under 5 ms), replace (Ctrl+R), multiple cursors, split views (two, three or four, one shared tab bar) and local history.*
@@ -131,7 +135,7 @@ The order is in the table under "The best of both worlds". Git for every day (M5
 7. **M6 Refactoring:** in two parts, first TypeScript and JavaScript, then Python. Rename also offers comments, strings and config, separately. Extract variable, function and method, inline, change signature, move file or symbol with import updates. Every refactor with a preview and one undo step across files.
 8. **M7 Debugger:** breakpoints that run (the gutter already sets them), debug tool window (call stack, variables, watches), stepping, conditions on breakpoints, and debugging a test. Python first, as `debugpy` is the simpler one.
 9. **M8 Frameworks and tools:** in three parts. 1: React and Next.js, Django and FastAPI. 2: the database tool. 3: structural search and replace, and a Markdown preview.
-10. **M9 Polish:** in two parts. 1, early: measure the budgets above, long-run soak tests, a release build with an installer. 2: keymap editor with a VS Code keymap, tool windows that float or go on another screen, named layouts, search and links in the terminal, the rest of the settings. *Started early: the Appearance and Editor pages, more themes and custom themes.*
+10. **M9 Polish:** in two parts. 1, early: measure the budgets above, long-run soak tests, a release build with an installer. 2: keymap editor with a VS Code keymap, tool windows that float or go on another screen, named layouts, search and links in the terminal, the rest of the settings. *Started early: the Appearance and Editor pages, more themes and custom themes. Part 1 done: every budget is measured and met, `tools/soak.mjs` plays long runs, and `tools/install.ps1` installs and updates CodeCraft.*
 11. **M10 AI:** 1: a tool window for a coding agent (such as Claude Code), through an open protocol if that works well enough. Its changes show as a diff to accept or refuse, and are one undo step. 2: suggestions while typing. Both are off until you set them up, and no code leaves the PC before that.
 12. **M11 Your own languages and tools:** add a language server, grammar, formatter, linter or debug adapter in the settings, own snippets, and import VS Code themes. As now, project tools only run in trusted folders.
 

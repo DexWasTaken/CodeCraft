@@ -120,7 +120,7 @@ impl<T: Send + 'static> Later<T> {
         self.due = None;
         let (tx, rx) = mpsc::channel();
         let (work, ctx) = (prepare(), ctx.clone());
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             let _ = tx.send((revision, work()));
             ctx.request_repaint();
         });

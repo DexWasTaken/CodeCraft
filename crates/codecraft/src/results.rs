@@ -223,7 +223,7 @@ impl Results {
         };
         let (tx, rx) = mpsc::channel();
         let (files, open, now, ctx) = (scope.project.files.clone(), scope.open.to_vec(), self.turn.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             std::thread::sleep(PAUSE);
             let count = AtomicUsize::new(0);
             let current = || now.load(Ordering::Relaxed) == turn;

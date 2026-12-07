@@ -147,7 +147,7 @@ impl Parsed {
         move_along(&mut tree, &later);
         let old = self.tree.replace(tree);
         // Freeing a large tree takes milliseconds too.
-        std::thread::spawn(move || drop(old));
+        codecraft_text::background::run(move || drop(old));
         if !later.is_empty() {
             self.parse(text, EDIT_LIMIT);
         }
@@ -169,7 +169,7 @@ impl Parsed {
         self.parser.reset();
         let (language, text, old) = (self.language.clone(), text.clone(), self.tree.clone());
         let (tx, result) = mpsc::channel();
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             let mut parser = Parser::new();
             let tree = parser.set_language(&language).ok().and_then(|()| parse(&mut parser, &text, old.as_ref(), None));
             let _ = tx.send(tree);

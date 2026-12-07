@@ -136,7 +136,7 @@ impl Terminals {
         let size = self.console.size.unwrap_or(Size { columns: 100, rows: 8 });
         let (root, trusted, python, ctx) = (scope.root.to_path_buf(), scope.trusted, scope.python.clone(), ctx.clone());
         // Poetry takes a moment to say where its environment is.
-        std::thread::spawn(move || {
+        codecraft_text::background::run(move || {
             let home = || std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
             let project = !root.as_os_str().is_empty();
             let folder = if project { root } else { home().unwrap_or_default() };
