@@ -170,9 +170,9 @@ Restrained: neutral (or icon-tinted) planes, with brand green carrying only mean
 
 ## Layout
 
-A fixed IDE frame: a 40px toolbar on top, a 24px status bar at the bottom, and 40px tool-window stripes on both edges. Inside: the project tool window (264px) on the left, the editor (tabs 36px, breadcrumbs 28px, code lines 22px) in the centre, and a bottom tool window (232px, 196px below 850px of window height) across the width. A split editor shows two, three or four views with 1px dividers under one shared tab bar; tabs in the other views have a grey underline, and only the view with the keyboard has its file name in full text colour. Find anything is a 640px window, 80px from the top. Rows are 24px. Under Standard and Rounded the three work areas float as islands with 5px and 8px gaps.
+A fixed IDE frame: a 40px toolbar on top, a 24px status bar at the bottom, and 40px tool-window stripes on both edges. Inside: tool windows on the left (264px at first), on the right (240px) and across the bottom (232px), around the editor (tabs 36px, breadcrumbs 28px, code lines 22px). The user can resize them and move them between sides. Two windows on a side share one panel with a 1px divider. The editor always keeps 240 by 120px. A split editor shows two, three or four views with 1px dividers under one shared tab bar; tabs in the other views have a grey underline, and only the view with the keyboard has its file name in full text colour. Find anything is a 640px window, 80px from the top. Rows are 24px. Under Standard and Rounded the work areas float as islands with 5px and 8px gaps.
 
-The Find window (a bottom tool window) has a 36px head, a search field with its options or the name whose usages are listed, over 24px rows: a file with its folder and count, then its results with the line number and the match on a tinted ground. The picked row uses the selection colour while the window has the keyboard and the soft one otherwise. "possible" at the right edge marks usages that only match by name. With Ctrl held, the name under the pointer is underlined.
+The Find window has a 36px head, a search field with its options or the name whose usages are listed, over 24px rows: a file with its folder and count, then its results with the line number and the match on a tinted ground. The picked row uses the selection colour while the window has the keyboard and the soft one otherwise. "possible" at the right edge marks usages that only match by name. With Ctrl held, the name under the pointer is underlined.
 
 ## Elevation & Depth
 
@@ -200,7 +200,9 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 - **Rename field:** a small `raised` popup under the name with one field in the code font, the old name selected. A key hint below it makes room for what is wrong with the new name.
 - **Rename preview:** a 760px dialog. Files and, indented under them, the lines that change, each with a checkbox. In a line the old text is `muted` and struck through, and the new text follows on a soft `indicator` background. Only Rename is filled with `select`.
 - **Terminal:** a 32px head with 24px tabs, **+** and a menu of shells, over text on the `panel` plane. The 16 basic colours come from the theme (`Palette::terminal`): `error`, `ok` and `link` are red, green and blue. Text a program prints always clears 4.5:1 on what is behind it, unless it asks for dim text. The cursor uses `caret`, filled with the keyboard and an outline without. Lines of boxes and bars are drawn, not from the font, so they join.
-- **Tool-window stripes:** 30px icon buttons; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour.
+- **Tool-window heads:** 34px. The windows that share a place are tabs; without room for those, the name is a menu. **…** and Hide are at the right.
+- **Moving a tool window:** its name follows the pointer on a small plate, and the place it would go to gets a 2px `indicator` outline over a light fill of it.
+- **Tool-window stripes:** 30px icon buttons, with a short line between the windows for the top and the lower half of a side, and those for the bottom side at the end; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour.
 - **Theme menu:** "Theme" and "Corners" groups of radio items, with swatches or a corner preview on each row, then **More…**.
 - **Welcome screen:** fills the window when nothing is open, and for New project and Clone over an open project (Back or Escape returns). A 230px list on the shell with 30px rows, next to one island. Projects are 50px rows with a 30px initials badge; without any there are 56px tiles in the middle. Forms are at most 760px wide, with 80px labels, and fields and checkboxes get a `line` border.
 - **Start screen:** shown in a project without an open file. The mark as a faint `line_soft` shape, then rows with an icon, a name and its keys in boxes. The mark goes when there is little room.
@@ -211,7 +213,7 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 
 ## Do's and Don'ts
 
-- **Do** keep the JetBrains-style placement of every tool window; familiarity is the point.
+- **Do** keep the JetBrains-style placement of every tool window as the default; familiarity is the point.
 - **Do** keep all built-in themes in step: every new colour needs a value in each of them.
 - **Don't** use JetBrains product or feature names in the UI.
 - **Don't** use brand green or the change colours as decoration.

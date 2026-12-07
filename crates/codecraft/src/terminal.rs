@@ -89,6 +89,7 @@ impl Terminals {
             Command::Terminal
                 | Command::CloseTab
                 | Command::Outline
+                | Command::HideTools
                 | Command::SaveAll
                 | Command::FindInFiles
                 | Command::OpenFolder

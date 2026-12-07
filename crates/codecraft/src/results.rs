@@ -372,7 +372,7 @@ impl Results {
         let mut field = egui::TextEdit::singleline(&mut self.query.text)
             .id(id)
             .hint_text("Find in files")
-            .desired_width((ui.available_width() - 330.0).clamp(80.0, 420.0))
+            .desired_width((ui.available_width() - if ui.available_width() < 410.0 { 122.0 } else { 330.0 }).clamp(80.0, 420.0))
             .show(ui);
         if std::mem::take(&mut self.focus) {
             field.response.request_focus();
@@ -393,7 +393,7 @@ impl Results {
             () => (self.summary(0, "match", "matches"), p.muted),
         };
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(text).size(12.0).color(color));
+        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate());
     }
 
     fn usages_head(&mut self, ui: &mut Ui, p: &Palette, radius: u8, scope: &Scope) {

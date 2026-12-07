@@ -28,20 +28,17 @@ pub struct Session {
     pub side: usize,
     /// Where the dividers are.
     pub split: (f32, f32),
-    pub project: bool,
-    pub outline: bool,
-    /// The bottom tool window, and whether it shows.
-    pub bottom: String,
-    pub show_bottom: bool,
+    /// The tool windows that show.
+    pub tools: Vec<String>,
 }
 
 impl Session {
     pub fn write(&self) -> String {
         let layout = Layout::ALL.iter().position(|l| l.0 == self.layout).unwrap_or_default();
-        let mut out = format!(
-            "layout {layout} {} {} {}\ntools {} {} {} {}\n",
-            self.side, self.split.0, self.split.1, self.project, self.outline, self.show_bottom, self.bottom
-        );
+        let mut out = format!("layout {layout} {} {} {}\n", self.side, self.split.0, self.split.1);
+        for tool in &self.tools {
+            out += &format!("tool {tool}\n");
+        }
         for view in &self.views {
             out += &format!("view {view}\n");
         }
@@ -73,11 +70,13 @@ impl Session {
                     };
                     found = true;
                 }
+                ("tool", _) => session.tools.push(value.to_owned()),
+                // From before windows could be moved: project, outline, and one at the bottom.
                 ("tools", _) => {
-                    let mut parts = value.splitn(4, ' ');
-                    let mut on = || parts.next() == Some("true");
-                    (session.project, session.outline, session.show_bottom) = (on(), on(), on());
-                    session.bottom = parts.next().unwrap_or_default().to_owned();
+                    let parts: Vec<&str> = value.splitn(4, ' ').collect();
+                    let names = ["Project", "Outline", parts.get(3).copied().unwrap_or_default()];
+                    let shown = names.iter().zip(&parts).filter(|(_, on)| **on == "true");
+                    session.tools.extend(shown.map(|(name, _)| (*name).to_owned()));
                 }
                 ("view", [view]) => session.views.push(*view),
                 ("file", _) => session.files.push((PathBuf::from(value), Vec::new())),
@@ -163,10 +162,7 @@ mod tests {
             views: vec![1, 0],
             side: 1,
             split: (0.25, 0.5),
-            project: true,
-            outline: false,
-            bottom: "Local history".to_owned(),
-            show_bottom: true,
+            tools: vec!["Project".to_owned(), "Local history".to_owned()],
         }
     }
 
@@ -176,6 +172,13 @@ mod tests {
         assert_eq!(Session::read(""), None);
         assert_eq!(Session::read("layout 9 0 0.5 0.5"), None);
         assert_eq!(Session::read("layout 0 0 NaN 7\nspot 1 2").map(|s| s.split), Some((0.5, 0.5)));
+    }
+
+    #[test]
+    fn tool_windows_come_back_from_older_files() {
+        let tools = |text: &str| Session::read(text).map(|s| s.tools).unwrap_or_default();
+        assert_eq!(tools("layout 0 0 0.5 0.5\ntools true false true Local history"), ["Project", "Local history"]);
+        assert_eq!(tools("layout 0 0 0.5 0.5\ntools false true false Run"), ["Outline"]);
     }
 
     #[test]

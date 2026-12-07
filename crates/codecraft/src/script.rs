@@ -6,7 +6,8 @@
 //! point X, Y; press and release play on separate steps; `altclick` holds Alt and `ctrlclick` Ctrl),
 //! `hover:X:Y` (move the pointer there; `ctrlhover` holds Ctrl), `shift` (press and let go of Shift),
 //! `wheel:X:Y:DY` (turn the wheel over X, Y), `wait:MS`, and `folder:PATH` (as if PATH was picked in the
-//! "Open folder" dialog). `drag:X:Y:X:Y` drags with the left button and `rightclick:X:Y` opens a menu.
+//! "Open folder" dialog). `drag:X:Y:X:Y` drags with the left button (`hold` doesn't
+//! let go) and `rightclick:X:Y` opens a menu.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -76,14 +77,16 @@ fn drag(step: &str) -> Option<Vec<Step>> {
     };
     let (left, right) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
     match (verb, n.as_slice()) {
-        ("drag", [x1, y1, x2, y2]) => {
+        ("drag" | "hold", [x1, y1, x2, y2]) => {
             let (from, to) = (egui::pos2(*x1, *y1), egui::pos2(*x2, *y2));
-            Some(vec![
+            let mut steps = vec![
                 Step::Events(vec![Event::PointerMoved(from), button(from, left, true)]),
                 Step::Events(vec![Event::PointerMoved(from.lerp(to, 0.5))]),
                 Step::Events(vec![Event::PointerMoved(to)]),
                 Step::Events(vec![button(to, left, false)]),
-            ])
+            ];
+            steps.truncate(if verb == "hold" { 3 } else { 4 });
+            Some(steps)
         }
         ("rightclick", [x, y]) => {
             let pos = egui::pos2(*x, *y);

@@ -158,9 +158,16 @@ impl History {
         let mut picked = picked.unwrap_or_else(|| list[0].file.clone());
 
         let area = ui.available_rect_before_wrap();
-        let split = area.left() + 190.0;
-        let mut left = ui.new_child(egui::UiBuilder::new().id_salt("versions").max_rect(area.with_max_x(split)));
-        left.set_clip_rect(area.with_max_x(split).intersect(ui.clip_rect()));
+        // Under each other when there is no room side by side.
+        let split = area.left_top() + vec2(190.0, (area.height() * 0.4).round());
+        let narrow = area.width() < 440.0;
+        let (first, second) = if narrow {
+            (area.with_max_y(split.y), area.with_min_y(split.y + 1.0))
+        } else {
+            (area.with_max_x(split.x), area.with_min_x(split.x + 1.0))
+        };
+        let mut left = ui.new_child(egui::UiBuilder::new().id_salt("versions").max_rect(first));
+        left.set_clip_rect(first.intersect(ui.clip_rect()));
         left.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical()
             .id_salt(&path)
@@ -186,7 +193,12 @@ impl History {
                     }
                 }
             });
-        ui.painter().vline(split, area.y_range(), Stroke::new(1.0, p.line_soft));
+        let line = Stroke::new(1.0, p.line_soft);
+        if narrow {
+            ui.painter().hline(area.x_range(), split.y, line);
+        } else {
+            ui.painter().vline(split.x, area.y_range(), line);
+        }
 
         self.picked = Some(picked.clone());
         let key = (picked, path, doc.buffer.revision());
@@ -196,8 +208,8 @@ impl History {
             self.compared = Some(Compared { key, text, lines });
         }
         let compared = self.compared.as_ref()?;
-        let mut right = ui.new_child(egui::UiBuilder::new().id_salt("changes").max_rect(area.with_min_x(split + 1.0)));
-        right.set_clip_rect(area.with_min_x(split + 1.0).intersect(ui.clip_rect()));
+        let mut right = ui.new_child(egui::UiBuilder::new().id_salt("changes").max_rect(second));
+        right.set_clip_rect(second.intersect(ui.clip_rect()));
         if compared.lines.is_empty() {
             note(&mut right, "The same as the file now.");
             return None;
@@ -209,7 +221,9 @@ impl History {
             let button = egui::Button::new(egui::RichText::new("Restore this version").color(p.text)).fill(p.select);
             restore = ui.add(button).clicked();
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("Changes since then").color(p.muted));
+            if ui.available_width() > 120.0 {
+                ui.label(egui::RichText::new("Changes since then").color(p.muted));
+            }
         });
         right.spacing_mut().item_spacing.y = 0.0;
         let mono = egui::FontId::monospace(12.5);

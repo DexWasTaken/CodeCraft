@@ -10,6 +10,7 @@ mod colors;
 mod commands;
 mod complete;
 mod create;
+mod dock;
 mod docs;
 mod editor;
 mod edits;
@@ -40,6 +41,7 @@ mod snippet;
 mod start;
 mod terminal;
 mod tips;
+mod tools;
 mod tree;
 mod watch;
 mod welcome;
@@ -59,6 +61,7 @@ use commands::Command;
 use git::{Change, Repo};
 use icons::{ChipStyle, Icon, Part, Tone};
 use layout::Layout;
+use tools::Tool;
 
 const TOOLBAR_H: f32 = 40.0;
 const STATUS_H: f32 = 24.0;
@@ -144,42 +147,6 @@ enum Close {
 
 /// What a background Git refresh found: the repository and each open file's committed lines.
 type GitFacts = (Option<Repo>, Vec<(PathBuf, Option<Vec<String>>)>);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Bottom {
-    Find,
-    Run,
-    Terminal,
-    Problems,
-    Git,
-    History,
-}
-
-impl Bottom {
-    const ALL: [Bottom; 6] = [Bottom::Find, Bottom::Run, Bottom::Terminal, Bottom::Problems, Bottom::Git, Bottom::History];
-
-    fn name(self) -> &'static str {
-        match self {
-            Bottom::Find => "Find",
-            Bottom::Run => "Run",
-            Bottom::Terminal => "Terminal",
-            Bottom::Problems => "Problems",
-            Bottom::Git => "Git",
-            Bottom::History => "Local history",
-        }
-    }
-
-    fn icon(self) -> Icon {
-        match self {
-            Bottom::Find => Icon::Search,
-            Bottom::Run => Icon::Play,
-            Bottom::Terminal => Icon::Term,
-            Bottom::Problems => Icon::Alert,
-            Bottom::Git => Icon::Git,
-            Bottom::History => Icon::History,
-        }
-    }
-}
 
 /// What the system's dialog is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -280,10 +247,8 @@ struct App {
     page: Option<appearance::Page>,
     /// Which of its pages shows.
     page_at: welcome::Section,
-    show_project: bool,
-    show_outline: bool,
-    show_bottom: bool,
-    bottom: Bottom,
+    tools: tools::Tools,
+    dock: dock::Dock,
     repo: Option<Repo>,
     /// A Git refresh running in the background.
     repo_rx: Option<mpsc::Receiver<GitFacts>>,
@@ -301,7 +266,7 @@ struct App {
 
 /// Developer capture: `CODECRAFT_CAPTURE=out.png` saves the window once it has settled, then quits.
 /// `CODECRAFT_THEME`, `CODECRAFT_CORNERS`, `CODECRAFT_OPEN` (files, `;`-separated, the last is active)
-/// and `CODECRAFT_BOTTOM` (a bottom tab name) set up the scene.
+/// and `CODECRAFT_BOTTOM` (the name of a tool window) set up the scene.
 struct Capture {
     path: PathBuf,
     started: std::time::Instant,
@@ -345,7 +310,8 @@ impl App {
             .load_texture("mark", egui::ColorImage::from_rgba_unmultiplied([2, 2], &pixels), egui::TextureOptions::LINEAR);
         let watch = watch::Watch::new(&root, &cc.egui_ctx);
         let mut app = App {
-            show_bottom: !root.as_os_str().is_empty(),
+            tools: tools::Tools::load(store.dir().map(Path::to_path_buf)),
+            dock: dock::Dock::default(),
             folders,
             welcome: welcome::Welcome::default(),
             index: index::Index::new(&root, store.dir().map(|d| d.join("index")), &cc.egui_ctx),
@@ -399,9 +365,6 @@ impl App {
             page_at: welcome::Section::Appearance,
             applied: None,
             gap: 0,
-            show_project: true,
-            show_outline: false,
-            bottom: Bottom::Run,
             repo: None,
             repo_rx: None,
             git_due: None,
@@ -414,6 +377,7 @@ impl App {
         };
         // The first Git read happens up front so the first frame already shows the branch and colours.
         app.repo = Repo::load(&app.root);
+        app.first_windows();
         app
     }
 
@@ -430,10 +394,7 @@ impl App {
         {
             self.look.corners = corners.1;
         }
-        if let Some(bottom) = std::env::var("CODECRAFT_BOTTOM")
-            .ok()
-            .and_then(|t| Bottom::ALL.into_iter().find(|x| x.name().eq_ignore_ascii_case(&t)))
-        {
+        if let Some(bottom) = std::env::var("CODECRAFT_BOTTOM").ok().and_then(|t| Tool::named(&t)) {
             self.show_window(bottom);
         }
         if let Ok(files) = std::env::var("CODECRAFT_OPEN") {
@@ -559,7 +520,7 @@ impl App {
         self.asked = Some((self.index.ask(question, ctx), place));
         if usages && !self.index.project().ready {
             self.results.wait();
-            self.show_window(Bottom::Find);
+            self.show_window(Tool::Find);
         }
     }
 
@@ -622,7 +583,7 @@ impl App {
             index::Answer::Usages(name, _) if name.is_empty() => self.say("There is no name at the caret."),
             index::Answer::Usages(name, spots) => {
                 self.results.show_usages(name, spots);
-                self.show_window(Bottom::Find);
+                self.show_window(Tool::Find);
             }
             // Never pull someone away who went on with something else.
             index::Answer::Definition { .. } if moved || self.dialog_open() => {}
@@ -651,28 +612,18 @@ impl App {
         }
     }
 
-    fn show_window(&mut self, tool: Bottom) {
-        self.bottom = tool;
-        self.show_bottom = true;
-        if tool == Bottom::Terminal {
-            self.terminals.open(true);
-        }
-    }
-
-    /// Hide the bottom tool window. The editor gets the keyboard when that was in there.
-    fn hide_bottom(&mut self) {
-        self.show_bottom = false;
-        if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
-            doc.focus |= self.bottom == Bottom::Terminal;
-        }
+    /// The tool windows of a folder that wasn't open before. There is nothing to run without one.
+    fn first_windows(&mut self) {
+        let run = self.has_folder().then_some(Tool::Run);
+        self.tools.set_open([Tool::Project].into_iter().chain(run));
     }
 
     /// Show the terminal and give it the keyboard, or hide it when it has that already.
     fn toggle_terminal(&mut self) {
         if self.terminals.focused {
-            self.hide_bottom();
+            self.change_tools(|t| t.hide(Tool::Terminal));
         } else {
-            self.show_window(Bottom::Terminal);
+            self.show_window(Tool::Terminal);
         }
     }
 
@@ -691,16 +642,16 @@ impl App {
         let closed = terminals.show(ui, &p, radius, &self.terminal_scope());
         self.terminals = terminals;
         if closed {
-            self.hide_bottom();
+            self.change_tools(|t| t.hide(Tool::Terminal));
             ui.ctx().request_repaint();
         }
     }
 
     /// Keep the terminals in step, also those that aren't on screen.
     fn tick_terminals(&mut self, ctx: &egui::Context) {
-        let shown = self.show_bottom && self.bottom == Bottom::Terminal && !self.at_welcome();
+        let shown = self.tools.is_open(Tool::Terminal) && !self.at_welcome();
         if self.terminals.tick(ctx) && shown {
-            self.hide_bottom();
+            self.change_tools(|t| t.hide(Tool::Terminal));
         } else if shown {
             return;
         }
@@ -717,10 +668,7 @@ impl App {
             views: self.views.clone(),
             side: self.side,
             split: (self.split_at.x, self.split_at.y),
-            project: self.show_project,
-            outline: self.show_outline,
-            bottom: self.bottom.name().to_owned(),
-            show_bottom: self.show_bottom,
+            tools: self.tools.open().iter().map(|t| t.name().to_owned()).collect(),
         }
     }
 
@@ -736,12 +684,7 @@ impl App {
     /// Open what was open in this folder last time. Files that are gone are left out, with their views.
     fn restore_session(&mut self) {
         let Some(session) = self.sessions.load(&self.root) else { return };
-        self.show_project = session.project;
-        self.show_outline = session.outline;
-        self.show_bottom = session.show_bottom;
-        if let Some(bottom) = Bottom::ALL.into_iter().find(|b| b.name() == session.bottom) {
-            self.bottom = bottom;
-        }
+        self.tools.set_open(session.tools.iter().filter_map(|t| Tool::named(t)));
         if self.servers.is_trusted() {
             self.terminals.open(false);
         }
@@ -901,7 +844,7 @@ impl App {
             Command::Rename => self.start_rename(ctx),
             Command::CloseTab if self.terminals.focused => {
                 if self.terminals.close_active() {
-                    self.hide_bottom();
+                    self.change_tools(|t| t.hide(Tool::Terminal));
                 }
             }
             Command::CloseTab => match self.active {
@@ -944,7 +887,7 @@ impl App {
                     asking: false,
                 };
                 self.results.find(self.active.and_then(|i| self.tabs.get(i)), &scope, ctx);
-                self.show_window(Bottom::Find);
+                self.show_window(Tool::Find);
             }
             Command::Definition => self.ask(false, ctx),
             Command::Usages => self.ask(true, ctx),
@@ -963,20 +906,22 @@ impl App {
             Command::Split => self.toggle_split(),
             Command::Layout(layout) => self.set_layout(layout),
             Command::SwitchSide => self.next_view(),
-            Command::Project => self.show_project = !self.show_project,
-            Command::Outline => self.show_outline = !self.show_outline,
-            Command::Results => self.show_window(Bottom::Find),
-            Command::Run => self.show_window(Bottom::Run),
+            Command::Project => self.toggle_window(Tool::Project),
+            Command::Outline => self.toggle_window(Tool::Outline),
+            Command::HideTools => self.change_tools(tools::Tools::toggle_all),
+            Command::ResetTools => self.change_tools(tools::Tools::reset),
+            Command::Results => self.show_window(Tool::Find),
+            Command::Run => self.show_window(Tool::Run),
             Command::Terminal => self.toggle_terminal(),
             Command::NewTerminal => {
-                self.show_window(Bottom::Terminal);
+                self.show_window(Tool::Terminal);
                 let mut terminals = std::mem::take(&mut self.terminals);
                 terminals.add(0, &self.terminal_scope(), ctx);
                 self.terminals = terminals;
             }
-            Command::Problems => self.show_window(Bottom::Problems),
-            Command::Git => self.show_window(Bottom::Git),
-            Command::History => self.show_window(Bottom::History),
+            Command::Problems => self.show_window(Tool::Problems),
+            Command::Git => self.show_window(Tool::Git),
+            Command::History => self.show_window(Tool::History),
             Command::Appearance => self.open_page(welcome::Section::Appearance),
             Command::EditorPage => self.open_page(welcome::Section::Editor),
             Command::Languages => self.open_page(welcome::Section::Languages),
@@ -1528,12 +1473,11 @@ impl App {
         self.disk_due = None;
         self.tree = tree::Node::root(&root);
         self.watch = watch::Watch::new(&root, ctx);
-        // There is nothing to run or search without a folder.
-        let folder = !root.as_os_str().is_empty();
-        if self.has_folder() != folder {
-            self.show_bottom = folder;
-        }
+        let had_folder = self.has_folder();
         self.root = root;
+        if self.has_folder() != had_folder {
+            self.first_windows();
+        }
         self.remember_folder();
         self.restore_session();
         self.repo = None;
@@ -1774,7 +1718,7 @@ impl App {
 
     /// Draw a panel's content, then cut its corners round again: egui only clips to rectangles, so
     /// rows and line backgrounds reach into them.
-    fn in_island(&mut self, ui: &mut Ui, content: fn(&mut App, &mut Ui)) {
+    fn in_island(&mut self, ui: &mut Ui, content: impl FnOnce(&mut App, &mut Ui)) {
         // The frame's 1-point border sits just outside the content.
         let rect = ui.max_rect().expand(1.0);
         content(self, ui);
@@ -1915,48 +1859,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(p.shell).inner_margin(Margin::symmetric(8, 0)))
             .show_separator_line(square)
             .show(ui, |ui| self.status(ui));
-        egui::Panel::left("stripe-left")
-            .exact_size(STRIPE_W)
-            .frame(Frame::new().fill(p.shell))
-            .resizable(false)
-            .show_separator_line(square)
-            .show(ui, |ui| self.stripe_left(ui));
-        egui::Panel::right("stripe-right")
-            .exact_size(STRIPE_W)
-            .frame(Frame::new().fill(p.shell))
-            .resizable(false)
-            .show_separator_line(square)
-            .show(ui, |ui| self.stripe_right(ui));
-        if self.show_bottom {
-            egui::Panel::bottom("bottom")
-                .default_size(232.0)
-                .size_range(120.0..=600.0)
-                .resizable(true)
-                .frame(self.island(p.panel))
-                .show_separator_line(square)
-                .show(ui, |ui| self.in_island(ui, Self::bottom_window));
-        }
-        if self.show_project {
-            egui::Panel::left("project")
-                .default_size(264.0)
-                .size_range(160.0..=600.0)
-                .resizable(true)
-                .frame(self.island(p.panel))
-                .show_separator_line(square)
-                .show(ui, |ui| self.in_island(ui, Self::project));
-        }
-        if self.show_outline {
-            egui::Panel::right("outline")
-                .default_size(240.0)
-                .size_range(160.0..=600.0)
-                .resizable(true)
-                .frame(self.island(p.panel))
-                .show_separator_line(square)
-                .show(ui, |ui| self.in_island(ui, Self::outline));
-        }
-        egui::CentralPanel::default()
-            .frame(self.island(p.editor))
-            .show(ui, |ui| self.in_island(ui, Self::editor));
+        self.dock(ui);
         self.tick_changes(ui.ctx());
         self.show_fixes(ui.ctx());
         self.show_rename(ui.ctx());
@@ -2083,7 +1986,7 @@ impl App {
                     };
                     let label = format!("Local changes: {m} modified, {a} added, {d} removed. Open Git");
                     if icons::chip(ui, &p, &style, &label, parts).on_hover_text(&label).clicked() {
-                        self.show_tool(Bottom::Git);
+                        self.toggle_window(Tool::Git);
                     }
                 }
             }
@@ -2141,12 +2044,7 @@ impl App {
                 ui.close();
             }
         }
-        let heading = |ui: &mut Ui, text: &str| {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-            let g = ui.painter().layout_no_wrap(text.to_owned(), icons::semibold(12.0), p.muted);
-            ui.painter().galley(pos2(rect.left() + 8.0, rect.bottom() - 6.0 - g.size().y), g, p.muted);
-        };
-        heading(ui, "Theme");
+        self.menu_heading(ui, "Theme");
         let themes = self.look.themes().enumerate().filter(|(n, t)| *n < 3 || t.0 == self.look.theme.name);
         let themes: Vec<(usize, String, Palette)> = themes.map(|(n, t)| (n, t.0.to_owned(), *t.1)).collect();
         for (n, name, tp) in themes {
@@ -2163,15 +2061,8 @@ impl App {
                 ui.close();
             }
         }
-        let divider = |ui: &mut Ui| {
-            ui.add_space(4.0);
-            let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-            ui.painter()
-                .hline(sep.shrink2(vec2(2.0, 0.0)).x_range(), sep.center().y, Stroke::new(1.0, p.line_soft));
-            ui.add_space(4.0);
-        };
-        divider(ui);
-        heading(ui, "Corners");
+        self.menu_divider(ui);
+        self.menu_heading(ui, "Corners");
         for ((n, (name, corners)), radius) in (4..).zip(Corners::PRESETS).zip([0.0, 5.0, 12.0]) {
             let on = self.look.corners == corners;
             if self.menu_row(ui, Some(n), name, on, |ui, right, y| {
@@ -2182,13 +2073,28 @@ impl App {
                 ui.close();
             }
         }
-        divider(ui);
+        self.menu_divider(ui);
         if self.menu_row(ui, None, "More…", false, |ui, right, y| {
             icons::paint(ui, Icon::ChevR, pos2(right - 7.0, y), 14.0, p.muted)
         }) {
             self.open_page(welcome::Section::Appearance);
             ui.close();
         }
+    }
+
+    fn menu_heading(&self, ui: &mut Ui, text: &str) {
+        let color = self.palette.muted;
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let g = ui.painter().layout_no_wrap(text.to_owned(), icons::semibold(12.0), color);
+        ui.painter().galley(pos2(rect.left() + 8.0, rect.bottom() - 6.0 - g.size().y), g, color);
+    }
+
+    fn menu_divider(&self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        let stroke = Stroke::new(1.0, self.palette.line_soft);
+        ui.painter().hline(sep.shrink2(vec2(2.0, 0.0)).x_range(), sep.center().y, stroke);
+        ui.add_space(4.0);
     }
 
     /// The menu under the project's name.
@@ -2246,7 +2152,7 @@ impl App {
         }
     }
 
-    /// One radio row of the theme and layout menus; `extra` draws at the right edge. Returns true when picked.
+    /// One row of a menu, such as the theme and layout menus; `extra` draws at the right edge. Returns true when picked.
     fn menu_row(&self, ui: &mut Ui, num: Option<usize>, name: &str, on: bool, extra: impl FnOnce(&Ui, f32, f32)) -> bool {
         let p = self.palette;
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
@@ -2293,88 +2199,8 @@ impl App {
         }
     }
 
-    /// Open a bottom tool window, or hide it when it is already the one showing.
-    fn show_tool(&mut self, tool: Bottom) {
-        if self.show_bottom && self.bottom == tool {
-            self.hide_bottom();
-        } else {
-            self.show_window(tool);
-        }
-    }
-
-    fn stripe_left(&mut self, ui: &mut Ui) {
-        let p = self.palette;
-        let r = self.pill();
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.add_space(8.0);
-            let tone = |on: bool| if on { Tone::Active } else { Tone::Normal };
-            if icons::icon_button(ui, &p, r, 30.0, Icon::Files, "Project", tone(self.show_project)).clicked() {
-                self.show_project = !self.show_project;
-            }
-            let git_on = self.show_bottom && self.bottom == Bottom::Git;
-            if icons::icon_button(ui, &p, r, 30.0, Icon::Commit, "Commit (changes are listed in Git)", tone(git_on)).clicked() {
-                self.show_tool(Bottom::Git);
-            }
-            let tools = Bottom::ALL.len() as f32;
-            ui.add_space((ui.available_height() - tools * 34.0 - 4.0).max(0.0));
-            for tool in Bottom::ALL {
-                let on = self.show_bottom && self.bottom == tool;
-                let tip = match tool {
-                    Bottom::Terminal => commands::tip(tool.name(), Command::Terminal),
-                    _ => tool.name().to_owned(),
-                };
-                if icons::icon_button(ui, &p, r, 30.0, tool.icon(), &tip, tone(on)).clicked() {
-                    self.show_tool(tool);
-                }
-            }
-        });
-    }
-
-    fn stripe_right(&mut self, ui: &mut Ui) {
-        let p = self.palette;
-        let r = self.pill();
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.add_space(8.0);
-            let bell = icons::icon_button(ui, &p, r, 30.0, Icon::Bell, "Notifications", Tone::Normal);
-            if self.error.is_some() {
-                icons::count_badge(ui, &p, bell.rect, 1);
-            }
-            icons::icon_button(ui, &p, r, 30.0, Icon::Db, "Database (not planned for v1)", Tone::Normal);
-            let tone = if self.show_outline { Tone::Active } else { Tone::Normal };
-            let tip = commands::tip("Outline", Command::Outline);
-            if icons::icon_button(ui, &p, r, 30.0, Icon::Struct, &tip, tone).clicked() {
-                self.show_outline = !self.show_outline;
-            }
-        });
-    }
-
-    fn panel_head(&self, ui: &mut Ui, title: &str) -> bool {
-        let p = self.palette;
-        let mut hide = false;
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), HEAD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add_space(12.0);
-            let g = ui.painter().layout_no_wrap(title.to_owned(), icons::semibold(13.0), p.text);
-            let (rect, _) = ui.allocate_exact_size(vec2(g.size().x, HEAD_H), Sense::hover());
-            ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, p.text);
-            let (chev, _) = ui.allocate_exact_size(vec2(14.0, HEAD_H), Sense::hover());
-            icons::paint(ui, Icon::ChevD, chev.center(), 14.0, p.faint);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                ui.spacing_mut().item_spacing.x = 2.0;
-                icons::icon_button(ui, &p, self.radii().small, 24.0, Icon::More, "More options", Tone::Normal);
-                hide = icons::icon_button(ui, &p, self.radii().small, 24.0, Icon::Minus, "Hide", Tone::Normal).clicked();
-            });
-        });
-        hide
-    }
-
     fn project(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        if self.panel_head(ui, "Project") {
-            self.show_project = false;
-        }
         if !self.has_folder() {
             Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                 ui.add(egui::Label::new(egui::RichText::new("You haven't opened a folder yet.").color(p.muted)).wrap());
@@ -2414,9 +2240,6 @@ impl App {
     /// The active file's classes, functions and methods; a click jumps there.
     fn outline(&mut self, ui: &mut Ui) {
         let p = self.palette;
-        if self.panel_head(ui, "Outline") {
-            self.show_outline = false;
-        }
         let pill = self.look.corners.pills();
         let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) else {
             empty_state(ui, &p, "No file is open.");
@@ -2467,71 +2290,6 @@ impl App {
                 doc.go_to(line, col);
             }
         }
-    }
-
-    fn bottom_window(&mut self, ui: &mut Ui) {
-        let p = self.palette;
-        let changes = self.repo.as_ref().map_or(0, |r| r.files.len());
-        let (errors, warnings) = self.servers.count();
-        let mut hide = false;
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), HEAD_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add_space(6.0);
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for tool in Bottom::ALL {
-                let on = self.bottom == tool;
-                let color = if on { p.text } else { p.muted };
-                let mut parts = vec![
-                    Part::Icon(tool.icon(), 16.0, color),
-                    Part::Text(tool.name().into(), icons::ui_font(13.0), color),
-                ];
-                let count = match tool {
-                    Bottom::Git => changes,
-                    Bottom::Problems => errors + warnings,
-                    _ => 0,
-                };
-                if count > 0 {
-                    parts.push(Part::Text(count.to_string(), icons::ui_font(11.0), p.muted));
-                }
-                let style = ChipStyle {
-                    pad: 10.0,
-                    fill: on.then_some(p.plate()),
-                    ..self.widget_style(28.0)
-                };
-                let resp = icons::chip(ui, &p, &style, tool.name(), parts);
-                if resp.clicked() {
-                    self.show_window(tool);
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                hide = icons::icon_button(ui, &p, self.radii().small, 24.0, Icon::Minus, "Hide tool window", Tone::Normal).clicked();
-                icons::icon_button(ui, &p, self.radii().small, 24.0, Icon::More, "More options", Tone::Normal);
-            });
-        });
-        if hide {
-            self.hide_bottom();
-        }
-        // The body gets exactly the rest of the panel. The panel takes its next size from what its
-        // content used, so the body must claim no more and no less than this rect, or the panel
-        // shrinks to the content or creeps taller every frame.
-        let body = ui.available_rect_before_wrap();
-        ui.painter().hline(body.x_range(), body.top(), Stroke::new(1.0, p.line_soft));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
-        child.set_clip_rect(body.intersect(ui.clip_rect()));
-        match self.bottom {
-            Bottom::Find => self.find_body(&mut child),
-            Bottom::Run => self.run_body(&mut child),
-            Bottom::Terminal => self.terminal_body(&mut child),
-            Bottom::Problems => self.problems_body(&mut child),
-            Bottom::Git => self.git_body(&mut child),
-            Bottom::History => {
-                let doc = self.active.and_then(|i| self.tabs.get_mut(i));
-                if let Some(error) = self.history.show(&mut child, doc, &p) {
-                    self.error = Some(error);
-                }
-            }
-        }
-        ui.advance_cursor_after_rect(body);
     }
 
     fn find_body(&mut self, ui: &mut Ui) {
@@ -2595,13 +2353,7 @@ impl App {
                 icons::icon_button(ui, &p, r, 28.0, Icon::Stop, "Stop", Tone::Disabled);
             });
             ui.painter().vline(tools.left() + 40.0, tools.y_range(), Stroke::new(1.0, p.line_soft));
-            ui.vertical(|ui| {
-                empty_state(
-                    ui,
-                    &p,
-                    "Nothing has run yet. Run configurations and test results arrive in milestone M4 (see PLAN.md).",
-                )
-            });
+            ui.vertical(|ui| empty_state(ui, &p, "Nothing has run yet. Run configurations and test results come next."));
         });
     }
 
@@ -2632,9 +2384,11 @@ impl App {
                 let y = rect.center().y;
                 icons::file_badge(ui, &p, path, pos2(rect.left() + 22.0, y));
                 let rel = path.strip_prefix(&repo.top).unwrap_or(path).display().to_string();
-                let g = ui.painter().layout_no_wrap(rel.clone(), icons::ui_font(13.0), color);
-                ui.painter().galley(pos2(rect.left() + 38.0, y - g.size().y / 2.0), g, color);
                 let tag = ui.painter().layout_no_wrap(change.label().to_owned(), icons::ui_font(12.0), p.faint);
+                let mut job = egui::text::LayoutJob::single_section(rel.clone(), egui::TextFormat::simple(icons::ui_font(13.0), color));
+                job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 62.0 - tag.size().x).max(0.0));
+                let g = ui.painter().layout_job(job);
+                ui.painter().galley(pos2(rect.left() + 38.0, y - g.size().y / 2.0), g, color);
                 ui.painter()
                     .galley(pos2(rect.right() - 14.0 - tag.size().x, y - tag.size().y / 2.0), tag, p.faint);
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{rel}, {}", change.label())));
@@ -2757,7 +2511,7 @@ impl App {
             });
         });
         if show_problems {
-            self.show_window(Bottom::Problems);
+            self.show_window(Tool::Problems);
         }
         if show_languages {
             self.leave();
