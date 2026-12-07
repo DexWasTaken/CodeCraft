@@ -542,7 +542,7 @@ fn take(master: &Master) -> Option<Box<dyn MasterPty + Send>> {
 
 /// End a program with all the programs it started, and those they started. A browser that was opened on the
 /// way stays, as what opened it is gone by then.
-fn end_tree(program: u32) -> Option<Child> {
+pub fn end_tree(program: u32) -> Option<Child> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

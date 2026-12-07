@@ -4,13 +4,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appearance;
+mod branches;
 mod cells;
 mod changes;
 mod colors;
 mod commands;
+mod commit;
 mod complete;
 mod console;
 mod create;
+mod diff;
 mod dock;
 mod docs;
 mod editor;
@@ -48,6 +51,7 @@ mod terminal;
 mod tips;
 mod tools;
 mod tree;
+mod vcs;
 mod watch;
 mod welcome;
 mod words;
@@ -262,6 +266,7 @@ struct App {
     tools: tools::Tools,
     dock: dock::Dock,
     repo: Option<Repo>,
+    git: commit::Git,
     /// A Git refresh running in the background.
     repo_rx: Option<mpsc::Receiver<GitFacts>>,
     /// When to refresh Git next, and when it was last started.
@@ -381,6 +386,7 @@ impl App {
             applied: None,
             gap: 0,
             repo: None,
+            git: commit::Git::default(),
             repo_rx: None,
             git_due: None,
             git_last: Instant::now(),
@@ -944,7 +950,15 @@ impl App {
                 self.terminals = terminals;
             }
             Command::Problems => self.show_window(Tool::Problems),
-            Command::Git => self.show_window(Tool::Git),
+            Command::Git => self.toggle_window(Tool::Git),
+            Command::Commit => self.start_commit(ctx),
+            Command::Push => self.start_git(vcs::Task::Push(None), ctx),
+            Command::Pull => self.start_git(vcs::Task::Pull, ctx),
+            Command::Fetch => self.start_git(vcs::Task::Fetch, ctx),
+            Command::Branches => self.git.branches.open = self.repo.is_some() && !self.git.branches.open,
+            Command::Compare => self.toggle_diff(),
+            Command::NextChange | Command::PreviousChange => self.step_change(command == Command::PreviousChange),
+            Command::UndoChanges => self.undo_changes(),
             Command::History => self.show_window(Tool::History),
             Command::Appearance => self.open_page(welcome::Section::Appearance),
             Command::EditorPage => self.open_page(welcome::Section::Editor),
@@ -1519,6 +1533,7 @@ impl App {
         self.remember_folder();
         self.restore_session();
         self.repo = None;
+        self.git = commit::Git::default();
         // Drops the answer of a refresh still running for the old folder.
         self.repo_rx = None;
         self.refresh_git(ctx);
@@ -1528,6 +1543,7 @@ impl App {
     /// A dialog is open and owns the keyboard.
     fn dialog_open(&self) -> bool {
         self.search.open
+            || self.git.is_asking()
             || self.setup_editor.is_some()
             || self.changes.is_asking()
             || self.rename.as_ref().is_some_and(rename::Rename::is_open)
@@ -1568,7 +1584,9 @@ impl App {
 
     /// Save one tab. Returns false (and shows why) when it failed.
     fn save(&mut self, index: usize, ctx: &egui::Context) -> bool {
-        let Some(tab) = self.tabs.get_mut(index) else { return false };
+        let Some(tab) = self.tabs.get_mut(index).filter(|t| !t.is_gone()) else {
+            return false;
+        };
         // Never write over a change nobody has seen yet.
         if let Err(e) = tab.check_disk() {
             self.error = Some(format!("{} wasn't saved. It changed on disk and can't be read: {e}", tab.name));
@@ -1863,6 +1881,7 @@ impl eframe::App for App {
         self.focused = focused;
         self.tick_disk(ui.ctx());
         self.tick_git(ui.ctx());
+        self.tick_vcs(ui.ctx());
         self.tick_pick(ui.ctx(), frame);
         if let Some(wait) = self.history.tick(&self.tabs) {
             ui.ctx().request_repaint_after(wait);
@@ -1912,6 +1931,7 @@ impl eframe::App for App {
         self.find_anything(ui.ctx());
         self.setups_dialog(ui.ctx());
         self.changes_dialog(ui.ctx());
+        self.git_dialog(ui.ctx());
         self.close_dialog(ui.ctx());
         self.conflict_dialog(ui.ctx());
     }
@@ -1996,20 +2016,22 @@ impl App {
                 } else {
                     repo.branch.clone()
                 };
-                icons::chip(
+                let counts = (repo.count(Change::Modified), repo.count(Change::Added), repo.count(Change::Removed));
+                let chip = icons::chip(
                     ui,
                     &p,
                     &self.widget_style(28.0),
                     &format!("Branch: {branch}"),
                     vec![
                         Part::Icon(Icon::Branch, 16.0, p.text),
-                        Part::Text(branch.clone(), icons::ui_font(13.0), p.text),
+                        Part::Text(runs::shorten(&branch, 30), icons::ui_font(13.0), p.text),
                         Part::Icon(Icon::ChevD, 14.0, p.faint),
                     ],
                 )
-                .on_hover_text("Branches arrive with the Git tool window in M5");
+                .on_hover_text(commands::tip(&format!("Branch {branch}"), Command::Branches));
+                self.branch_list(&chip);
 
-                let (m, a, d) = (repo.count(Change::Modified), repo.count(Change::Added), repo.count(Change::Removed));
+                let (m, a, d) = counts;
                 if m + a + d > 0 {
                     ui.add_space(6.0);
                     let mut parts = Vec::new();
@@ -2259,11 +2281,12 @@ impl App {
             pill: self.look.corners.pills(),
             root_hint: &hint,
         };
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt("project").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(2.0);
             self.tree.show(ui, &look, 0, &mut open);
-            ui.add_space(8.0);
+            // Keeps the last row clear of the scroll bar.
+            ui.add_space(14.0);
         });
         if let Some(path) = open {
             self.open(&path);
@@ -2370,51 +2393,6 @@ impl App {
                 }
             }
             None => {}
-        }
-    }
-
-    fn git_body(&mut self, ui: &mut Ui) {
-        let p = self.palette;
-        let Some(repo) = &self.repo else {
-            empty_state(ui, &p, "This folder is not in a Git repository, or Git is not installed.");
-            return;
-        };
-        if repo.files.is_empty() {
-            empty_state(ui, &p, &format!("No local changes on {}.", repo.branch));
-            return;
-        }
-        let mut open = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(6.0);
-            for (path, change) in &repo.files {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(rect, 0.0, p.hover);
-                }
-                let color = match change {
-                    Change::Modified => p.modified_text,
-                    Change::Added => p.added_text,
-                    Change::Removed => p.removed,
-                };
-                let y = rect.center().y;
-                icons::file_badge(ui, &p, path, pos2(rect.left() + 22.0, y));
-                let rel = path.strip_prefix(&repo.top).unwrap_or(path).display().to_string();
-                let tag = ui.painter().layout_no_wrap(change.label().to_owned(), icons::ui_font(12.0), p.faint);
-                let mut job = egui::text::LayoutJob::single_section(rel.clone(), egui::TextFormat::simple(icons::ui_font(13.0), color));
-                job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 62.0 - tag.size().x).max(0.0));
-                let g = ui.painter().layout_job(job);
-                ui.painter().galley(pos2(rect.left() + 38.0, y - g.size().y / 2.0), g, color);
-                ui.painter()
-                    .galley(pos2(rect.right() - 14.0 - tag.size().x, y - tag.size().y / 2.0), tag, p.faint);
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{rel}, {}", change.label())));
-                if resp.clicked() && *change != Change::Removed {
-                    open = Some(path.clone());
-                }
-            }
-        });
-        if let Some(path) = open {
-            self.open(&path);
         }
     }
 
@@ -2695,8 +2673,13 @@ impl App {
         }
         let matches = if main { self.find.shown() } else { &[] };
         let wanted = tab.focus;
-        let outcome = editor::show(
-            ui,
+        let mut diff = tab.diff.take();
+        let shown = diff.as_mut().filter(|d| d.side == side).map(|d| d.before(ui, tab, &p, small, blocked));
+        let place = shown.map_or_else(|| ui.available_rect_before_wrap(), |s| s.0);
+        let mut code = ui.new_child(egui::UiBuilder::new().id_salt("code").max_rect(place));
+        code.set_clip_rect(place.intersect(ui.clip_rect()));
+        let mut outcome = editor::show(
+            &mut code,
             tab,
             &p,
             &mut self.clip,
@@ -2707,6 +2690,17 @@ impl App {
             blocked,
             main,
         );
+        let mut go = None;
+        if let Some((place, clicked)) = shown {
+            go = clicked;
+            let error = diff.as_mut().and_then(|d| d.after(ui, tab, place, &p, small));
+            outcome.error = outcome.error.or(error);
+        }
+        tab.diff = diff;
+        if go == Some(diff::Go::Close) {
+            tab.close_diff();
+            tab.focus = main;
+        }
         // After a dialog, the keyboard goes back to the terminal or program when it was there.
         if blocked && (self.terminals.console.had_focus || self.runs.console.had_focus) {
             tab.focus = wanted;
@@ -2716,6 +2710,10 @@ impl App {
         }
         if outcome.focused && !main && !moving {
             self.go_to_view(side);
+        }
+        if matches!(go, Some(diff::Go::Next | diff::Go::Previous)) {
+            self.go_to_view(side);
+            self.step_change(go == Some(diff::Go::Previous));
         }
         if outcome.definition {
             self.ask(false, ui.ctx());

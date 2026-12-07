@@ -50,7 +50,7 @@ impl Corners {
             control,
             popup: control * 4 / 3,
             panel,
-            gap: if panel == 0 { 0 } else { 2 + (panel * 3 / 8) as i8 },
+            gap: if panel == 0 { 0 } else { 1 + (panel / 8) as i8 },
         }
     }
 }
@@ -62,7 +62,7 @@ pub struct Radii {
     pub control: u8,
     pub popup: u8,
     pub panel: u8,
-    /// Space around each tool window; 0 joins panels edge to edge.
+    /// Space around each tool window, so there is twice as much between two; 0 joins panels edge to edge.
     pub gap: i8,
 }
 
@@ -294,6 +294,25 @@ pub fn style(p: &Palette, corners: Corners) -> egui::Style {
     v.window_shadow = shadow;
     v.popup_shadow = shadow;
     v.slider_trailing_fill = true;
+    // Always there when something scrolls, over the content.
+    style.spacing.scroll = egui::style::ScrollStyle {
+        bar_width: 10.0,
+        floating_width: 8.0,
+        bar_outer_margin: 2.0,
+        handle_min_length: 32.0,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.4,
+        dormant_handle_opacity: 0.4,
+        active_handle_opacity: 0.5,
+        interact_handle_opacity: 0.75,
+        // It takes text that was only just typed for scrolling past the end, and springs back.
+        kinetic: egui::style::KineticScrollStyle {
+            rubber_band: false,
+            ..Default::default()
+        },
+        ..egui::style::ScrollStyle::floating()
+    };
     v.text_cursor.stroke = Stroke::new(2.0, p.caret);
 
     let control = CornerRadius::same(r.control);

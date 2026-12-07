@@ -66,18 +66,20 @@ impl History {
         }
     }
 
-    /// Store the text of a file that isn't open.
-    pub fn keep_text(&mut self, path: &Path, text: &str) {
-        if text.len() <= MAX_BYTES && self.store(path, text).is_some() {
+    /// Store the text of a file that isn't open. Returns false when that can't be.
+    pub fn keep_text(&mut self, path: &Path, text: &str) -> bool {
+        let fits = self.dir.is_some() && text.len() <= MAX_BYTES && !secret(path);
+        if fits && self.store(path, text).is_some() {
             self.list = None;
         }
+        fits
     }
 
     /// Store unsaved changes that are due. Returns how long until the next ones are.
     pub fn tick(&mut self, docs: &[Doc]) -> Option<Duration> {
         self.dir.as_ref()?;
         let mut next = None;
-        for doc in docs {
+        for doc in docs.iter().filter(|d| !d.is_gone()) {
             let Some(path) = doc.path() else { continue };
             let wait = match self.stored.get(path) {
                 Some((revision, _)) if *revision == doc.buffer.revision() => continue,

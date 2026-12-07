@@ -90,8 +90,25 @@ impl Node {
     pub fn show(&mut self, ui: &mut Ui, look: &Look, depth: usize, open: &mut Option<PathBuf>) {
         let p = look.p;
         let is_selected = look.selected == Some(self.path.as_path());
-        let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+        let change = look.repo.and_then(|r| r.change(&self.path));
+        let color = match change {
+            Some(Change::Modified) => p.modified_text,
+            Some(Change::Added) => p.added_text,
+            Some(Change::Removed) | None => p.text,
+        };
+        let dot = matches!(change, Some(Change::Modified | Change::Added));
+        let font = if depth == 0 { icons::semibold(13.0) } else { icons::ui_font(13.0) };
+        let mut job = egui::text::LayoutJob::single_section(self.name.clone(), egui::TextFormat::simple(font, color));
+        if depth == 0 && !look.root_hint.is_empty() {
+            job.append(&format!("  {}", look.root_hint), 0.0, egui::TextFormat::simple(icons::ui_font(13.0), p.muted));
+        }
+        let galley = ui.painter().layout_job(job);
+        let start = 8.0 + depth as f32 * INDENT + if look.pill { 6.0 } else { 0.0 };
+        let text = start + 41.0 + if dot { 12.0 } else { 0.0 };
+        // As wide as its text, so the window scrolls sideways, but it lights up from edge to edge.
+        let (place, resp) = ui.allocate_exact_size(vec2(text + galley.size().x + 12.0, ROW_H), Sense::hover());
+        let rect = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), place.y_range());
+        let resp = ui.interact(rect, resp.id.with("row"), Sense::click());
         let plate = if look.pill { rect.shrink2(vec2(8.0, 0.0)) } else { rect };
         let radius = if look.pill { 255 } else { 0 };
         if is_selected {
@@ -99,7 +116,7 @@ impl Node {
         } else if resp.hovered() {
             ui.painter().rect_filled(plate, radius, p.hover);
         }
-        let mut x = rect.left() + 8.0 + depth as f32 * INDENT + if look.pill { 6.0 } else { 0.0 };
+        let mut x = place.left() + start;
         let y = rect.center().y;
         if self.dir {
             let chev = if self.open { Icon::ChevD } else { Icon::ChevR };
@@ -111,26 +128,10 @@ impl Node {
         } else {
             icons::file_badge(ui, p, &self.path, pos2(x + 8.0, y));
         }
-        x += 16.0 + 6.0;
-
-        let change = look.repo.and_then(|r| r.change(&self.path));
-        let color = match change {
-            Some(Change::Modified) => p.modified_text,
-            Some(Change::Added) => p.added_text,
-            Some(Change::Removed) | None => p.text,
-        };
-        if matches!(change, Some(Change::Modified | Change::Added)) {
-            ui.painter().circle_filled(pos2(x + 3.0, y + 0.5), 3.0, color);
-            x += 12.0;
+        if dot {
+            ui.painter().circle_filled(pos2(x + 25.0, y + 0.5), 3.0, color);
         }
-        let font = if depth == 0 { icons::semibold(13.0) } else { icons::ui_font(13.0) };
-        let mut job = egui::text::LayoutJob::single_section(self.name.clone(), egui::TextFormat::simple(font, color));
-        if depth == 0 && !look.root_hint.is_empty() {
-            job.append(&format!("  {}", look.root_hint), 0.0, egui::TextFormat::simple(icons::ui_font(13.0), p.muted));
-        }
-        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - x - 8.0).max(0.0));
-        let galley = ui.painter().layout_job(job);
-        ui.painter().galley(pos2(x, y - galley.size().y / 2.0), galley, p.text);
+        ui.painter().galley(pos2(place.left() + text, y - galley.size().y / 2.0), galley, p.text);
 
         let state = change.map(|c| format!(", {}", c.label())).unwrap_or_default();
         resp.widget_info(|| {

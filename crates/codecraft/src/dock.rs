@@ -297,6 +297,8 @@ impl App {
                 Tool::Terminal => commands::tip(tool.name(), Command::Terminal),
                 Tool::Outline => commands::tip(tool.name(), Command::Outline),
                 Tool::Run => commands::tip(tool.name(), Command::Run),
+                Tool::Project => commands::tip(tool.name(), Command::Project),
+                Tool::Git => commands::tip(tool.name(), Command::Git),
                 _ => tool.name().to_owned(),
             };
             // Its own id, so the rest of a drag isn't lost when the icons change places.

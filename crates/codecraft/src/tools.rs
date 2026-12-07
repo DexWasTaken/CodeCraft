@@ -74,7 +74,7 @@ impl Tool {
     /// Where it is until the user moves it.
     fn home(self) -> Slot {
         match self {
-            Tool::Project => Slot::LeftTop,
+            Tool::Project | Tool::Git => Slot::LeftTop,
             Tool::Outline => Slot::RightTop,
             _ => Slot::BottomLeft,
         }
@@ -492,16 +492,16 @@ mod tests {
     #[test]
     fn a_place_shows_one_window_and_a_side_two() {
         let mut tools = Tools::read("");
-        tools.set_open([Tool::Project, Tool::Run, Tool::Git]);
-        assert_eq!(tools.open(), [Tool::Project, Tool::Git]);
+        tools.set_open([Tool::Project, Tool::Run, Tool::Problems]);
+        assert_eq!(tools.open(), [Tool::Project, Tool::Problems]);
         tools.put(Tool::Terminal, (Slot::BottomRight, None));
         tools.show(Tool::Terminal);
-        assert_eq!(tools.open(), [Tool::Project, Tool::Git, Tool::Terminal]);
+        assert_eq!(tools.open(), [Tool::Project, Tool::Problems, Tool::Terminal]);
         tools.put(Tool::Terminal, (Slot::LeftTop, None));
-        assert_eq!(tools.open(), [Tool::Git, Tool::Terminal]);
-        assert_eq!(tools.icons(Slot::LeftTop), [Tool::Project, Tool::Terminal]);
+        assert_eq!(tools.open(), [Tool::Problems, Tool::Terminal]);
+        assert_eq!(tools.icons(Slot::LeftTop), [Tool::Project, Tool::Git, Tool::Terminal]);
         tools.put(Tool::Terminal, (Slot::LeftTop, Some(Tool::Project)));
-        assert_eq!(tools.icons(Slot::LeftTop), [Tool::Terminal, Tool::Project]);
+        assert_eq!(tools.icons(Slot::LeftTop), [Tool::Terminal, Tool::Project, Tool::Git]);
     }
 
     #[test]
@@ -511,15 +511,18 @@ mod tests {
         let labels = |tools: &Tools, tool| tools.choices(tool).into_iter().map(|c| c.label).collect::<Vec<_>>();
         assert_eq!(labels(&tools, Tool::Project), ["Left", "Bottom", "Right"]);
         assert_eq!(
-            labels(&tools, Tool::Git),
+            labels(&tools, Tool::Problems),
             ["Left, in place of Project", "Left, below Project", "Bottom", "Right"]
         );
-        tools.put(Tool::Git, (Slot::LeftLow, None));
-        tools.show(Tool::Git);
-        assert_eq!(labels(&tools, Tool::Project), ["Left, above Git", "Left, in place of Git", "Bottom", "Right"]);
+        tools.put(Tool::Problems, (Slot::LeftLow, None));
+        tools.show(Tool::Problems);
+        assert_eq!(
+            labels(&tools, Tool::Project),
+            ["Left, above Problems", "Left, in place of Problems", "Bottom", "Right"]
+        );
         tools.hide(Tool::Project);
         // Alone on its side, it is there whichever half it is in.
-        let left = tools.choices(Tool::Git).remove(0);
+        let left = tools.choices(Tool::Problems).remove(0);
         assert_eq!((left.slot, left.on, left.whole), (Slot::LeftLow, true, true));
     }
 

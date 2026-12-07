@@ -51,7 +51,7 @@ JetBrains-style defaults on Windows:
 | Shift+F6 | Rename what is at the caret, everywhere it is used |
 | Ctrl+Shift+F | Find in files; arrows and Enter open a result, Escape goes back to the code |
 | Ctrl+Space | Complete the name at the caret (the list also opens as you type). Up and Down pick, Enter inserts, Tab also replaces the rest of the word, Escape closes |
-| Ctrl+K, or Shift twice | Find anything: files, symbols, actions, themes, text in files, or `:12` for a line. Also the search button in the toolbar |
+| Shift twice, or Ctrl+Shift+A | Find anything: files, symbols, actions, themes, text in files, or `:12` for a line. Also the search button in the toolbar |
 | Ctrl+F | Find in the file (starts with the selected text); Enter / Shift+Enter or F3 / Shift+F3 step through matches, Escape closes |
 | Ctrl+R or Ctrl+H | Replace in the file; Enter in the second field replaces a match and goes to the next. In regex mode `$1`, `\n` and `\t` work |
 | Alt+J / Shift+Alt+J | Select the next place with the same text / let go of the last one; Ctrl+Alt+Shift+J selects them all |
@@ -60,12 +60,20 @@ JetBrains-style defaults on Windows:
 | Ctrl+- / Ctrl+= | Fold / unfold at the caret; with Shift, everything. Or click the arrow in the gutter |
 | Shift+F10 / Ctrl+Shift+F10 | Run what is picked in the toolbar / the current file |
 | Ctrl+F5 / Ctrl+F2 | Run again / stop |
+| Ctrl+K | Commit: saves your files and opens the Git window at the message. There, Ctrl+Enter commits and Ctrl+Alt+K commits and pushes |
+| Ctrl+Shift+K / Ctrl+T | Push / pull |
+| Ctrl+Shift+` | Branches |
+| F7 / Shift+F7, or Ctrl+Alt+Shift+Down / Up | Go to the next / previous change since the last commit |
+| Ctrl+Alt+Z | Undo the changes in the file since the last commit (asks first) |
+| Alt+9 or Alt+0 | Show or hide the Git window |
+| Alt+1 | Show or hide the project tree |
 | Alt+4 | Show or hide the Run window |
 | Alt+7 | Show or hide the outline |
 | Alt+F12 | Go to the terminal, or hide it when the keyboard is there |
 | Ctrl+Shift+F12 | Hide all tool windows, or bring them back |
 | Ctrl+Alt+= / Ctrl+Alt+- / Ctrl+Alt+0 | Zoom the window in, out, back to normal |
 | Ctrl+Shift+M | Jump between a bracket and its partner (both are highlighted when the caret touches one) |
+| Shift+Enter | Start a new line below, wherever the caret is in this one |
 | Ctrl+D / Ctrl+Y | Duplicate / delete line |
 | Ctrl+/ | Comment or uncomment lines |
 | Tab / Shift+Tab | Indent / outdent (whole lines when several are selected) |
@@ -103,6 +111,14 @@ The errors come from language servers. **Languages** in the settings (or a click
 
 The dots next to the branch in the toolbar count files with changes that aren't committed yet: yellow is modified, green is added, grey is removed. A click lists them.
 
+**The Git window** lists changed, new and removed files. Tick the ones to commit; new files start without a tick. Only the ticked files are committed. A double click, Enter or Ctrl+D shows what changed, F4 opens the file, Space ticks it, and a right click has a menu. Undoing the changes in a file asks first: what you had stays in local history where that keeps the file, and a file that isn't in a commit yet goes to the recycle bin.
+
+**The diff** shows the last commit at the left and the file at the right, in its own tab. The right side is the normal editor, so you can type and save there. The arrow between the sides puts the old lines back. **Compare with the last commit** in Find anything opens and closes it.
+
+**Push, pull and branches** use your own Git with its settings and hooks. A pull merges when both sides have new commits, or rebases if your Git is set up that way. A push never overwrites what is on the remote, and a branch that isn't there yet is only made after you say yes. The branch in the toolbar opens the list of branches: type to find one or to name a new one. Uncommitted changes come along when you switch; if they would be overwritten, nothing happens and you are told which files. Git never waits for a password you can't see: sign-in windows still open, and everything else fails with a message. SSH keys with a passphrase need the SSH agent.
+
+When a pull ends in a conflict, choose between the marked lines in the files and commit, or cancel the merge in the Git window. In a folder you haven't trusted, the Git status is read without the hooks, filters and other programs the repository's settings name; they only run when you press a button. Unsaved files are saved before a commit, pull, switch or undo.
+
 **Tool windows** (Project, Outline, Find, Run, Terminal, Problems, Git and Local history) open and close with the icons at both edges. Drag an icon to another edge, or onto a side of the window, to move it; the place it goes to lights up, and Escape stops the drag. Dropped onto a side it also opens; dropped among the icons only its icon moves. A right click on an icon, or **…** in a window, has a menu for it, with a choice between two halves of a side when another window is open there. The left, the right and the bottom each have room for two windows: drag the edges and the line between them to resize. Windows in the same place take turns. **…** under the icons at the left picks which icons show and restores the default places; a window without an icon still opens from Find anything. Where the windows are is the same for every folder and is kept in `%APPDATA%\CodeCraft\windows.txt`.
 
 **Run** starts what is picked in the list next to the green button: the current file, one of your own run setups, or a script from a `package.json` in the project folder or up to two folders below it. The play button on a row runs it right away. Changed files are saved first. Python files run with the project's environment, or else the newest Python it finds; JavaScript runs with Node.js. TypeScript runs with the project's own `tsx` or `ts-node`, or else with Node.js itself, from 22.6 on; that doesn't check types and can't run enums. Scripts run with npm, pnpm, yarn or bun, going by the lock file. When something is missing, the Run window says what.
@@ -122,7 +138,7 @@ With the keyboard in the terminal, almost every key goes to the shell, also Esca
 | Ctrl+Shift+T / Ctrl+F4 | New terminal / close this one |
 | Alt+Left / Alt+Right | Go to the terminal before / after this one, when there are several |
 | Shift+PageUp / Shift+PageDown | Scroll |
-| Alt+F12, Alt+4, Alt+7, Shift+F10, Ctrl+Shift+F10, Ctrl+F5, Ctrl+F2, Ctrl+Shift+F12, Shift twice, Ctrl+Shift+F, Ctrl+Shift+S, Ctrl+Shift+O, Ctrl+Shift+N, Ctrl+Alt+Left / Right, and zoom | Work as everywhere |
+| Alt+F12, Alt+1, Alt+4, Alt+7, Alt+9, Alt+0, Shift+F10, Ctrl+Shift+F10, Ctrl+F5, Ctrl+F2, Ctrl+Shift+F12, Shift twice, Ctrl+Shift+F, Ctrl+Shift+S, Ctrl+Shift+O, Ctrl+Shift+N, Ctrl+Alt+Left / Right, and zoom | Work as everywhere |
 
 Drag, double-click or triple-click to select; a right click has a menu. Programs that use the mouse themselves get it, and Shift selects anyway.
 
@@ -154,7 +170,7 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 | `crates/codecraft-lsp` | Talks to a language server: starts it, tells it about open files, reads what it finds, and asks it to complete names (`items.rs`) and to change code (`edits.rs`) |
 | `crates/codecraft-terminal` | Runs a shell or a program and keeps what it shows (`alacritty_terminal`, `portable-pty`), and what keys and the mouse send to it (`keys.rs`) |
 | `crates/codecraft-theme` | Theme and corner tokens, egui style, the built-in themes and text colours (`presets.rs`) |
-| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), language servers (`servers.rs`), finding and installing them (`setup.rs`), the tool windows and where they go (`dock.rs` and `tools.rs`), the Terminal window (`terminal.rs`, with its shells in `shells.rs`), the Run window and the run list (`runs.rs`, with how things are started in `launch.rs`, your own setups in `setups.rs` and the links in `links.rs`), what those two windows share (`console.rs`, with the drawing in `cells.rs`), what was open last time (`session.rs`), the welcome screen (`welcome.rs`), making projects (`create.rs`, with its files in `templates`), the Problems window and install bar (`problems.rs`), code completion (`complete.rs`, with how letters fit a name in `fit.rs`, places to fill in in `snippet.rs` and names without a server in `words.rs`), the popups for names and parameters (`tips.rs`) and their documentation (`docs.rs`), quick fixes (`fixes.rs`), formatting (`format.rs`), rename (`rename.rs`), changes to several files with one undo (`changes.rs`) and the text work for them (`edits.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the start screen (`start.rs`) and recent folders (`recent.rs`), the indent lines (`guides.rs`), the Languages page (`languages.rs`), the Editor page (`options.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
+| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), what you do with Git (`vcs.rs`), the Git window (`commit.rs`), the side-by-side diff (`diff.rs`), the list of branches (`branches.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), language servers (`servers.rs`), finding and installing them (`setup.rs`), the tool windows and where they go (`dock.rs` and `tools.rs`), the Terminal window (`terminal.rs`, with its shells in `shells.rs`), the Run window and the run list (`runs.rs`, with how things are started in `launch.rs`, your own setups in `setups.rs` and the links in `links.rs`), what those two windows share (`console.rs`, with the drawing in `cells.rs`), what was open last time (`session.rs`), the welcome screen (`welcome.rs`), making projects (`create.rs`, with its files in `templates`), the Problems window and install bar (`problems.rs`), code completion (`complete.rs`, with how letters fit a name in `fit.rs`, places to fill in in `snippet.rs` and names without a server in `words.rs`), the popups for names and parameters (`tips.rs`) and their documentation (`docs.rs`), quick fixes (`fixes.rs`), formatting (`format.rs`), rename (`rename.rs`), changes to several files with one undo (`changes.rs`) and the text work for them (`edits.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the start screen (`start.rs`) and recent folders (`recent.rs`), the indent lines (`guides.rs`), the Languages page (`languages.rs`), the Editor page (`options.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
 | `crates/codecraft/servers` | The npm lock files of the language servers CodeCraft installs, and our own server for HTML, CSS and JSON (`web/server.js`; raise the version in its `package.json`, the lock file and `setup.rs` with every change). `tools/server.js` runs the ESLint and Prettier of a project; it is part of the app, so it has no version |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence) |
 | `assets/icon` | App icon (tile, full-bleed, transparent) |

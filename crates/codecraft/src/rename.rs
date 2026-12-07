@@ -390,7 +390,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn focus_editor(&mut self) {
+    pub fn focus_editor(&mut self) {
         if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
             doc.focus = true;
         }

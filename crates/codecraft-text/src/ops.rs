@@ -98,14 +98,23 @@ pub fn type_text(b: &mut Buffer, sel: &mut Selection, text: &str) -> Result {
 /// Enter: a new line keeping the current indentation, one level deeper after an opener.
 /// Between a bracket pair the closer moves to its own line.
 pub fn newline(b: &mut Buffer, sel: &mut Selection, o: &Options) -> Result {
-    let start = sel.range().start;
+    newline_at(b, sel, sel.range(), o)
+}
+
+/// Shift+Enter: a new line below, which leaves the current one whole.
+pub fn newline_below(b: &mut Buffer, sel: &mut Selection, o: &Options) -> Result {
+    let end = cursor::end(b, sel.head);
+    newline_at(b, sel, end..end, o)
+}
+
+fn newline_at(b: &mut Buffer, sel: &mut Selection, range: std::ops::Range<usize>, o: &Options) -> Result {
+    let (start, end) = (range.start, range.end);
     let (line, col) = line_col(b, start);
     let text = b.line(line).unwrap_or_default();
     let before: String = text.chars().take(col).collect();
     let indent: String = before.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
     let last = before.trim_end().chars().last();
     let opens = matches!(last, Some('{' | '[' | '(')) || (o.colon_opens_block && last == Some(':'));
-    let end = sel.range().end;
     let next = b.char(end);
     let eol = b.line_ending();
     let deeper = if opens { format!("{indent}{}", o.indent) } else { indent.clone() };
@@ -117,7 +126,7 @@ pub fn newline(b: &mut Buffer, sel: &mut Selection, o: &Options) -> Result {
     };
     let caret = start + eol.chars().count() + deeper.chars().count();
     let after = Selection::caret(caret);
-    b.replace(sel.range(), &insert, EditKind::Other, *sel, after)?;
+    b.replace(range, &insert, EditKind::Other, *sel, after)?;
     *sel = after;
     Ok(())
 }
@@ -401,6 +410,45 @@ mod tests {
         // No pair before a word character, and no quote pair right after a word.
         assert_eq!(run("ab", 0, |b, s| type_text(b, s, "(").unwrap()).0, "(ab");
         assert_eq!(run("it", 2, |b, s| type_text(b, s, "'").unwrap()).0, "it'");
+    }
+
+    #[test]
+    fn a_line_below_leaves_the_current_one_whole() {
+        let o = Options::default();
+        let below = |text: &str, at| run(text, at, |b, s| newline_below(b, s, &o).unwrap());
+        assert_eq!(
+            below(
+                "  one two
+x",
+                5
+            ),
+            (
+                "  one two
+  
+x"
+                .into(),
+                12
+            )
+        );
+        assert_eq!(
+            below(
+                "if (a) {
+}",
+                3
+            ),
+            (
+                "if (a) {
+    
+}"
+                .into(),
+                13
+            )
+        );
+        // Undo puts the caret back where it was.
+        let mut b = Buffer::from_text("one");
+        let mut s = Selection::caret(1);
+        newline_below(&mut b, &mut s, &o).unwrap();
+        assert_eq!((b.undo().map(|s| s.head), b.text()), (Some(1), "one".into()));
     }
 
     #[test]

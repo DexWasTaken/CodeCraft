@@ -59,7 +59,7 @@ impl Batch {
 #[derive(Debug, PartialEq, Eq)]
 enum Place {
     Project,
-    /// The parts of `.git` that move on a commit, checkout or stage.
+    /// The parts of `.git` that move on a commit, checkout, stage, push or fetch.
     Git,
     Ignored,
 }
@@ -69,7 +69,9 @@ fn place(root: &Path, path: &Path) -> Place {
     let mut names = rel.components().map(|c| c.as_os_str());
     match names.find(|n| tree::SKIP.iter().any(|s| *n == *s)) {
         None => Place::Project,
-        Some(n) if n == ".git" && path.file_name().is_some_and(|f| f == "HEAD" || f == "index") => Place::Git,
+        Some(n) if n == ".git" && path.file_name().is_some_and(|f| f == "HEAD" || f == "index" || f == "MERGE_HEAD") => Place::Git,
+        // Branches, also those on a remote, which move on a push or fetch.
+        Some(n) if n == ".git" && names.next().is_some_and(|f| f == "refs") && path.extension().is_none_or(|e| e != "lock") => Place::Git,
         Some(_) => Place::Ignored,
     }
 }
@@ -136,6 +138,8 @@ mod tests {
         assert_eq!(at(".git/objects/ab/cd"), Place::Ignored);
         assert_eq!(at(".git/index.lock"), Place::Ignored);
         assert_eq!(at(".git/index"), Place::Git);
+        assert_eq!(at(".git/refs/remotes/origin/main"), Place::Git);
+        assert_eq!(at(".git/refs/heads/main.lock"), Place::Ignored);
         assert_eq!(at(".git/logs/HEAD"), Place::Git);
         assert_eq!(place(root, Path::new("/elsewhere")), Place::Ignored);
     }

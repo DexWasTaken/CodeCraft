@@ -91,8 +91,8 @@ spacing:
   code-line: "22px"
   project-width: "264px"
   bottom-height: "232px"
-  island-gap-standard: "5px"
-  island-gap-rounded: "8px"
+  island-gap-standard: "4px"
+  island-gap-rounded: "6px"
 components:
   tab-active:
     backgroundColor: "{colors.dark-editor}"
@@ -169,7 +169,7 @@ Restrained: neutral (or icon-tinted) planes, with brand green carrying only mean
 
 ## Layout
 
-A fixed IDE frame: a 40px toolbar on top, a 24px status bar at the bottom, and 40px tool-window stripes on both edges. Inside: tool windows on the left (264px at first), on the right (240px) and across the bottom (232px), around the editor (tabs 36px, breadcrumbs 28px, code lines 22px). The user can resize them and move them between sides. Two windows on a side share one panel with a 1px divider. The editor always keeps 240 by 120px. A split editor shows two, three or four views with 1px dividers under one shared tab bar; tabs in the other views have a grey underline, and only the view with the keyboard has its file name in full text colour. Find anything is a 640px window, 80px from the top. Rows are 24px. Under Standard and Rounded the work areas float as islands with 5px and 8px gaps.
+A fixed IDE frame: a 40px toolbar on top, a 24px status bar at the bottom, and 40px tool-window stripes on both edges. Inside: tool windows on the left (264px at first), on the right (240px) and across the bottom (232px), around the editor (tabs 36px, breadcrumbs 28px, code lines 22px). The user can resize them and move them between sides. Two windows on a side share one panel with a 1px divider. The editor always keeps 240 by 120px. A split editor shows two, three or four views with 1px dividers under one shared tab bar; tabs in the other views have a grey underline, and only the view with the keyboard has its file name in full text colour. Find anything is a 640px window, 80px from the top. Rows are 24px. Under Standard and Rounded the work areas float as islands with 4px and 6px between them, and half that along the edges.
 
 The Find window has a 36px head, a search field with its options or the name whose usages are listed, over 24px rows: a file with its folder and count, then its results with the line number and the match on a tinted ground. The picked row uses the selection colour while the window has the keyboard and the soft one otherwise. "possible" at the right edge marks usages that only match by name. With Ctrl held, the name under the pointer is underlined.
 
@@ -187,7 +187,8 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 ## Components
 
 - **Tabs:** file-type badge, name coloured by change state, close button. The active tab takes the editor background and a 2px indicator underline.
-- **Gutter:** line number, marker column (breakpoint, quick-fix bulb), fold arrow, then a 4px change bar (yellow modified, green added) or a grey wedge for removed lines.
+- **Gutter:** line number, marker column (breakpoint, quick-fix bulb), fold arrow, then a 4px change bar (yellow modified, green added) or a grey wedge for removed lines, and a 1px line in see-through `muted` before the code.
+- **Scroll bars:** 8px, see-through, in the colour of muted text, over the content. They always show when something scrolls, and get wider and clearer under the pointer. The project tree scrolls sideways too. The editor has five empty lines after the last one, and nothing springs back at the end.
 - **Problems:** a wavy underline, the line number in the problem's colour with its icon at the gutter's left edge, and a 6x3px mark on the right edge of the editor. Unused code is faded, except on the caret's line.
 - **Indent lines:** 1px `line_soft` lines from under a block's first line to above its last, none at the left edge. The one for the block around the caret uses `line_number` at 70%.
 - **Completion list:** a `raised` popup whose names line up with the code, under the caret's line or above it. At most ten 24px rows in the code font: a letter badge, the name with the typed letters in the accent colour and underlined, and where it is from at the right edge. The picked row uses `select`, and a footer names the keys. Documentation shows beside it after half a second.
@@ -202,6 +203,9 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 - **Run window:** looks like the terminal, with Run again (`ok`) and Stop (`error`) before the tabs. A tab has a green dot while it runs and an error icon after a failure. The last line says how it ended: green for finished, red for failed, plain for stopped. Links are underlined in `link`, always, not only under the pointer.
 - **Run list:** a 300px menu under the toolbar chip: Current File, then your run setups and each `package.json` under a small heading. The picked row uses `select`, and every row has a play button at the right. While the picked thing runs, the Run button shows Run again. With several running, Stop lists them.
 - **Run setups dialog:** the list with **+** and **−** at the left, the fields at the right. Empty fields say what happens without them. Only Save is filled with `select`.
+- **Git window:** at the left, in the place of the project tree. A 30px row of 24px icon buttons, then 24px rows with a 16px tick box under "Changes" and "New files", and the message below. From 560px wide, the message is next to the files; under about 230px the buttons stack and the state is one letter. Only Commit is filled with `select`. What went wrong shows above the files on `raised`, with a button when there is a next step.
+- **Diff:** both sides are editors with a 34px strip between them that links the changes. Yellow, green and grey tints follow the Three Dots Rule, with a stronger yellow on the changed words. Lines that are only on one side are a 1px line on the other.
+- **Branch list:** a 320px popup under the branch, with a field on top and 28px rows: Fetch, Pull and Push, then the branches, then those only on the remote.
 - **Tool-window heads:** 34px. The windows that share a place are tabs; without room for those, the name is a menu. **…** and Hide are at the right.
 - **Moving a tool window:** its name follows the pointer on a small plate, and the place it would go to gets a 2px `indicator` outline over a light fill of it.
 - **Tool-window stripes:** 30px icon buttons, with a short line between the windows for the top and the lower half of a side, and those for the bottom side at the end; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour. The Run icon has a small green dot while something runs.

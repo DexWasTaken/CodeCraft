@@ -135,6 +135,8 @@ impl Servers {
                 .map(str::to_owned)
                 .collect()
         };
+        let trusted: Vec<String> = all("trust ");
+        crate::git::set_trusted(&trusted);
         Servers {
             root: root.to_path_buf(),
             list: Kind::ALL.map(|kind| Server {
@@ -152,7 +154,7 @@ impl Servers {
             }),
             used: HashMap::new(),
             extra: None,
-            trusted: all("trust "),
+            trusted,
             skipped: all("skip "),
             later: Vec::new(),
             trust_later: false,
@@ -163,6 +165,7 @@ impl Servers {
     }
 
     fn save(&self) -> std::io::Result<()> {
+        crate::git::set_trusted(&self.trusted);
         let Some(dir) = &self.dir else { return Ok(()) };
         std::fs::create_dir_all(dir)?;
         let trusted = self.trusted.iter().map(|t| format!("trust {t}\n"));

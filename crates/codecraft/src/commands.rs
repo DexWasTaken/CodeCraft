@@ -54,6 +54,17 @@ pub enum Command {
     NewTerminal,
     Problems,
     Git,
+    /// The Git window, ready for a message.
+    Commit,
+    Push,
+    Pull,
+    Fetch,
+    Branches,
+    /// Show the file next to the last commit.
+    Compare,
+    NextChange,
+    PreviousChange,
+    UndoChanges,
     History,
     Appearance,
     EditorPage,
@@ -112,6 +123,7 @@ const fn entry(command: Command, title: &'static str, keys: &'static [Keys]) -> 
 pub const ALL: &[Entry] = &[
     entry(Command::Save, "Save", &[(CTRL, Key::S)]),
     entry(Command::SaveAll, "Save all", &[(CTRL_SHIFT, Key::S)]),
+    entry(Command::Commit, "Commit…", &[(CTRL, Key::K)]),
     entry(Command::Find, "Find in file", &[(CTRL, Key::F)]),
     entry(Command::Replace, "Replace in file", &[(CTRL, Key::R), (CTRL, Key::H)]),
     entry(Command::FindInFiles, "Find in files", &[(CTRL_SHIFT, Key::F)]),
@@ -127,7 +139,7 @@ pub const ALL: &[Entry] = &[
     entry(Command::OpenFile, "Open file…", &[(CTRL, Key::O)]),
     entry(Command::Appearance, "Appearance: themes, text colours and corners", &[]),
     entry(Command::Languages, "Languages: install or remove error checking", &[]),
-    entry(Command::FindAnything, "Find anything", &[(CTRL, Key::K)]),
+    entry(Command::FindAnything, "Find anything", &[(CTRL_SHIFT, Key::A)]),
     entry(Command::Explain, "Show documentation", &[(CTRL, Key::Q)]),
     entry(Command::Parameters, "Show parameters", &[(CTRL, Key::P)]),
     entry(Command::Back, "Go back", &[(CTRL_ALT, Key::ArrowLeft)]),
@@ -172,7 +184,7 @@ pub const ALL: &[Entry] = &[
     entry(Command::Layout(Layout::Top), "Split in three: left, right and top", &[]),
     entry(Command::Layout(Layout::Bottom), "Split in three: left, right and bottom", &[]),
     entry(Command::Layout(Layout::Four), "Split in four: one view in each corner", &[]),
-    entry(Command::Project, "Show or hide the project tree", &[]),
+    entry(Command::Project, "Show or hide the project tree", &[(ALT, Key::Num1)]),
     entry(Command::Outline, "Show or hide the outline", &[(ALT, Key::Num7)]),
     entry(Command::HideTools, "Hide all tool windows, or bring them back", &[(CTRL_SHIFT, Key::F12)]),
     entry(Command::ResetTools, "Restore the default places of the tool windows", &[]),
@@ -185,14 +197,26 @@ pub const ALL: &[Entry] = &[
     entry(Command::Terminal, "Terminal window", &[(ALT, Key::F12)]),
     entry(Command::NewTerminal, "New terminal", &[]),
     entry(Command::Problems, "Problems window", &[]),
-    entry(Command::Git, "Git window", &[]),
+    entry(Command::Git, "Git window", &[(ALT, Key::Num9), (ALT, Key::Num0)]),
+    entry(Command::Push, "Push", &[(CTRL_SHIFT, Key::K)]),
+    entry(Command::Pull, "Pull", &[(CTRL, Key::T)]),
+    entry(Command::Fetch, "Fetch", &[]),
+    entry(Command::Branches, "Branches…", &[(CTRL_SHIFT, Key::Backtick)]),
+    entry(Command::Compare, "Compare with the last commit, or go back to just the file", &[]),
+    entry(Command::NextChange, "Next change in file", &[(NONE, Key::F7), (CTRL_ALT_SHIFT, Key::ArrowDown)]),
+    entry(
+        Command::PreviousChange,
+        "Previous change in file",
+        &[(SHIFT, Key::F7), (CTRL_ALT_SHIFT, Key::ArrowUp)],
+    ),
+    entry(Command::UndoChanges, "Undo the changes in this file…", &[(CTRL_ALT, Key::Z)]),
     entry(Command::ZoomIn, "Zoom in", &[(CTRL_ALT, Key::Equals), (CTRL_ALT, Key::Plus)]),
     entry(Command::ZoomOut, "Zoom out", &[(CTRL_ALT, Key::Minus)]),
     entry(Command::ZoomReset, "Zoom back to normal", &[(CTRL_ALT, Key::Num0)]),
 ];
 
 /// How many of `ALL` to suggest.
-pub const SUGGESTED: usize = 17;
+pub const SUGGESTED: usize = 18;
 
 impl Entry {
     /// Its keys as text, or nothing when it has none.
@@ -204,6 +228,7 @@ impl Entry {
             Key::Minus => "-",
             Key::Equals => "=",
             Key::Slash => "/",
+            Key::Backtick => "`",
             Key::Backslash => "\\",
             Key::ArrowLeft => "Left",
             Key::ArrowRight => "Right",
@@ -306,7 +331,7 @@ mod tests {
         assert_eq!(on_key(Key::Backslash, ctrl | ALT), None);
         assert_eq!(keys(Command::Edit(Edit::UnfoldAll)), "Ctrl+Shift+=");
         assert_eq!(tip("Outline", Command::Outline), "Outline (Alt+7)");
-        assert_eq!(tip("Git", Command::Git), "Git");
+        assert_eq!(tip("Fetch", Command::Fetch), "Fetch");
     }
 
     #[test]

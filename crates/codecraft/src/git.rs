@@ -1,9 +1,24 @@
 //! Read-only Git facts for the window: branch, changed files and per-line changes.
-//! Runs the `git` command line; a folder that isn't a repository simply has no Git facts.
+//! Runs the `git` command line; a folder that isn't a repository simply has no Git facts. This happens by
+//! itself, so in a folder that isn't trusted nothing from the repository's own settings may run.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::RwLock;
+
+/// The folders the user trusts, as Git also reads files outside the project.
+static TRUSTED: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+pub fn set_trusted(folders: &[String]) {
+    if let Ok(mut trusted) = TRUSTED.write() {
+        *trusted = folders.iter().map(PathBuf::from).collect();
+    }
+}
+
+fn is_trusted(dir: &Path) -> bool {
+    TRUSTED.read().is_ok_and(|all| all.iter().any(|t| dir.starts_with(t)))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -31,12 +46,74 @@ impl Change {
     }
 }
 
+/// How much Git knows about a changed file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// It is in the last commit.
+    Known,
+    /// It was added to Git, but isn't in a commit yet.
+    Added,
+    /// Git doesn't keep it yet.
+    New,
+    /// Two versions of it have to be put together.
+    Conflict,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub path: PathBuf,
+    pub change: Change,
+    pub kind: Kind,
+    /// Something about it is ready for the next commit already.
+    pub staged: bool,
+}
+
+/// Something that takes several steps and isn't finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doing {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl Doing {
+    /// What Git calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Doing::Merge => "merge",
+            Doing::Rebase => "rebase",
+            Doing::CherryPick => "cherry-pick",
+            Doing::Revert => "revert",
+        }
+    }
+
+    fn in_folder(git: &Path) -> Option<Doing> {
+        let signs = [
+            ("rebase-merge", Doing::Rebase),
+            ("rebase-apply", Doing::Rebase),
+            ("MERGE_HEAD", Doing::Merge),
+            ("CHERRY_PICK_HEAD", Doing::CherryPick),
+            ("REVERT_HEAD", Doing::Revert),
+        ];
+        signs.into_iter().find(|s| git.join(s.0).exists()).map(|s| s.1)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Repo {
     pub top: PathBuf,
     pub branch: String,
-    /// Changed files, by absolute path, in `git status` order.
-    pub files: Vec<(PathBuf, Change)>,
+    /// The branch on a remote that this one belongs to, such as `origin/main`.
+    pub upstream: Option<String>,
+    /// How many commits are only here, and only there as far as is known.
+    pub ahead: usize,
+    pub behind: usize,
+    pub doing: Option<Doing>,
+    /// What Git suggests as the message of the commit that finishes that.
+    pub message: String,
+    /// Changed files, in `git status` order.
+    pub files: Vec<File>,
     by_path: HashMap<PathBuf, Change>,
 }
 
@@ -47,16 +124,25 @@ impl Repo {
         if dir.as_os_str().is_empty() {
             return None;
         }
-        let top = git(dir, &["rev-parse", "--show-toplevel"])?;
-        let top = native(top.trim());
-        let branch = git(&top, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .or_else(|| git(&top, &["rev-parse", "--short", "HEAD"]).map(|h| format!("{} (detached)", h.trim())))
+        let places = git(dir, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
+        let mut places = places.lines().map(native);
+        let (top, folder) = (places.next()?, places.next()?);
+        let branch = git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .or_else(|| git(dir, &["rev-parse", "--short", "HEAD"]).map(|h| format!("{} (detached)", h.trim())))
             .map(|b| b.trim().to_owned())
             .unwrap_or_default();
-        let status = git(&top, &["status", "--porcelain=v1", "-z", "-uall"]).unwrap_or_default();
-        let files = parse_status(&top, &status);
+        let mut args = vec!["status", "--porcelain=v1", "-z", "-uall", "--branch", "--ahead-behind", "--no-renames"];
+        if !is_trusted(dir) {
+            // Looking inside a submodule goes by the settings of that.
+            args.push("--ignore-submodules=dirty");
+        }
+        // For the whole repository, also from a folder in it.
+        let status = git(dir, &args).unwrap_or_default();
+        let (head, status) = status.split_once('\0').unwrap_or_default();
+        let (upstream, ahead, behind) = parse_branch(head);
+        let files = parse_status(&top, status);
         let mut by_path = HashMap::new();
-        for (path, change) in &files {
+        for File { path, change, .. } in &files {
             by_path.insert(path.clone(), *change);
             for dir in path.ancestors().skip(1) {
                 if !dir.starts_with(&top) {
@@ -66,7 +152,20 @@ impl Repo {
                 by_path.insert(dir.to_path_buf(), merged);
             }
         }
-        Some(Repo { top, branch, files, by_path })
+        let doing = Doing::in_folder(&folder);
+        let message = doing.and_then(|_| std::fs::read_to_string(folder.join("MERGE_MSG")).ok()).unwrap_or_default();
+        let message: Vec<&str> = message.lines().filter(|l| !l.starts_with('#')).collect();
+        Some(Repo {
+            top,
+            branch,
+            upstream,
+            ahead,
+            behind,
+            doing,
+            message: message.join("\n").trim().to_owned(),
+            files,
+            by_path,
+        })
     }
 
     /// The change for a file, or the strongest change inside a folder.
@@ -75,29 +174,93 @@ impl Repo {
     }
 
     pub fn count(&self, change: Change) -> usize {
-        self.files.iter().filter(|(_, c)| *c == change).count()
+        self.files.iter().filter(|f| f.change == change).count()
     }
 }
 
-/// Parse `git status --porcelain=v1 -z` output into absolute paths.
-fn parse_status(top: &Path, out: &str) -> Vec<(PathBuf, Change)> {
+/// The upstream branch, and how many commits ahead and behind, from a line such as
+/// `## main...origin/main [ahead 1, behind 2]`.
+fn parse_branch(line: &str) -> (Option<String>, usize, usize) {
+    let Some((_, upstream)) = line.split_once("...") else { return (None, 0, 0) };
+    let (upstream, rest) = upstream.split_once(" [").unwrap_or((upstream, ""));
+    if rest.starts_with("gone") {
+        return (None, 0, 0);
+    }
+    let count = |word: &str| {
+        let number = rest.split_once(word).map(|r| r.1.chars().take_while(char::is_ascii_digit).collect::<String>());
+        number.and_then(|n| n.parse().ok()).unwrap_or(0)
+    };
+    (Some(upstream.to_owned()), count("ahead "), count("behind "))
+}
+
+/// Parse the files in `git status --porcelain=v1 -z` output.
+fn parse_status(top: &Path, out: &str) -> Vec<File> {
     let mut files = Vec::new();
     let mut entries = out.split('\0').filter(|e| !e.is_empty());
     while let Some(entry) = entries.next() {
         let (code, path) = (entry.get(..2).unwrap_or(""), entry.get(3..).unwrap_or(""));
-        let change = match code {
-            "??" => Change::Added,
-            c if c.contains('A') => Change::Added,
-            c if c.contains('D') => Change::Removed,
-            _ => Change::Modified,
+        let (change, kind) = match code {
+            "??" => (Change::Added, Kind::New),
+            "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU" => (Change::Modified, Kind::Conflict),
+            c if c.contains('A') => (Change::Added, Kind::Added),
+            c if c.contains('D') => (Change::Removed, Kind::Known),
+            _ => (Change::Modified, Kind::Known),
         };
         if code.contains('R') || code.contains('C') {
             // A rename or copy is followed by its old path.
             entries.next();
         }
-        files.push((top.join(native(path)), change));
+        files.push(File {
+            path: top.join(native(path)),
+            change,
+            kind,
+            staged: !code.starts_with([' ', '?']),
+        });
     }
     files
+}
+
+/// A branch to switch to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    /// For one on a remote, with the name of that.
+    pub name: String,
+    pub remote: bool,
+    /// When its last commit was made, such as `3 days ago`.
+    pub age: String,
+}
+
+/// Every branch, those used last first and those that are only on a remote at the end.
+pub fn branches(dir: &Path) -> Vec<Branch> {
+    let format = "--format=%(refname)%00%(symref)%00%(committerdate:relative)";
+    let out = git(dir, &["for-each-ref", "--sort=-committerdate", format, "refs/heads", "refs/remotes"]);
+    parse_branches(&out.unwrap_or_default())
+}
+
+fn parse_branches(out: &str) -> Vec<Branch> {
+    let mut all = Vec::new();
+    for line in out.lines() {
+        let mut parts = line.split('\0');
+        let (Some(name), Some(link), Some(age)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        // `origin/HEAD` is only another name for one of the others.
+        if !link.is_empty() {
+            continue;
+        }
+        let local = name.strip_prefix("refs/heads/");
+        if let Some(short) = local.or(name.strip_prefix("refs/remotes/")) {
+            all.push(Branch {
+                name: short.to_owned(),
+                remote: local.is_none(),
+                age: age.to_owned(),
+            });
+        }
+    }
+    let here: Vec<String> = all.iter().filter(|b| !b.remote).map(|b| b.name.clone()).collect();
+    all.retain(|b| !b.remote || b.name.split_once('/').is_none_or(|(_, name)| !here.iter().any(|h| h == name)));
+    all.sort_by_key(|b| b.remote);
+    all
 }
 
 /// How a line differs from the last commit, for the gutter.
@@ -112,15 +275,37 @@ pub enum LineMark {
 /// The file as of the last commit, split into lines, or `None` when it isn't tracked
 /// (or there is no commit, or no repository).
 pub fn head_lines(file: &Path) -> Option<Vec<String>> {
-    let dir = file.parent()?;
-    let name = file.file_name()?.to_str()?;
-    let text = git(dir, &["show", &format!("HEAD:./{name}")])?;
+    // A removed file can have been the last one in its folder.
+    let dir = file.ancestors().skip(1).find(|d| d.is_dir())?;
+    let name = file.strip_prefix(dir).ok()?.to_str()?.replace('\\', "/");
+    let text = git(dir, &["cat-file", "blob", &format!("HEAD:./{name}")])?;
     // Split like the editor does, so a final line break leaves an empty last line in both.
     Some(text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned()).collect())
 }
 
-/// Per-line marks for `current` against the committed `head` lines. Texts with little in common are
-/// compared only roughly, as an exact answer could take minutes.
+/// The lines that differ, as a range in `old` and the one in `new` that took its place. Texts with little in
+/// common are compared only roughly, as an exact answer could take minutes.
+pub fn differences(old: &[String], new: &[String]) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let ops = similar::capture_diff_slices_deadline(similar::Algorithm::Myers, old, new, Some(deadline));
+    // Where an op starts on the other side can be off in `similar`, so only their lengths count.
+    let mut all: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+    let (mut a, mut b) = (0, 0);
+    for op in ops {
+        let (from, to) = ((a, b), (a + op.old_range().len(), b + op.new_range().len()));
+        (a, b) = to;
+        if matches!(op, similar::DiffOp::Equal { .. }) {
+            continue;
+        }
+        match all.last_mut() {
+            Some((old, new)) if (old.end, new.end) == from => (old.end, new.end) = to,
+            _ => all.push((from.0..to.0, from.1..to.1)),
+        }
+    }
+    all
+}
+
+/// Per-line marks for `current` against the committed `head` lines.
 pub fn line_marks(head: &[String], current: &[String]) -> Vec<Option<LineMark>> {
     let mut marks = vec![None; current.len()];
     let mut mark = |range: std::ops::Range<usize>, m: LineMark| {
@@ -130,13 +315,11 @@ pub fn line_marks(head: &[String], current: &[String]) -> Vec<Option<LineMark>> 
             }
         }
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    for op in similar::capture_diff_slices_deadline(similar::Algorithm::Myers, head, current, Some(deadline)) {
-        match op {
-            similar::DiffOp::Equal { .. } => {}
-            similar::DiffOp::Insert { new_index, new_len, .. } => mark(new_index..new_index + new_len, LineMark::Added),
-            similar::DiffOp::Replace { new_index, new_len, .. } => mark(new_index..new_index + new_len, LineMark::Modified),
-            similar::DiffOp::Delete { new_index, .. } => mark(new_index.saturating_sub(1)..new_index.max(1), LineMark::RemovedBelow),
+    for (old, new) in differences(head, current) {
+        match () {
+            () if new.is_empty() => mark(new.start.saturating_sub(1)..new.start.max(1), LineMark::RemovedBelow),
+            () if old.is_empty() => mark(new, LineMark::Added),
+            () => mark(new, LineMark::Modified),
         }
     }
     marks
@@ -157,18 +340,47 @@ fn native(path: &str) -> PathBuf {
     PathBuf::from(path.replace('/', std::path::MAIN_SEPARATOR_STR))
 }
 
+/// Ask Git something without changing anything.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("git");
-    // Without this, `git status` rewrites the index, which the folder watcher would see as a change.
-    cmd.env("GIT_OPTIONAL_LOCKS", "0").arg("-C").arg(dir).args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut cmd = reader(dir);
+    if !is_trusted(dir) {
+        harmless(&mut cmd, dir);
     }
+    said(cmd.args(args))
+}
+
+fn reader(dir: &Path) -> Command {
+    let mut cmd = crate::setup::quiet(Path::new("git"));
+    // Without the first, `git status` rewrites the index, which the folder watcher would see as a change.
+    cmd.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0").arg("-C").arg(dir);
+    cmd
+}
+
+fn said(cmd: &mut Command) -> Option<String> {
     let out = cmd.output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Turn off the programs that a repository's own settings can make Git run while it reads: a file monitor,
+/// hooks, filters, and whatever fetches files that aren't there yet.
+fn harmless(cmd: &mut Command, dir: &Path) {
+    let mut off = vec![("core.fsmonitor".to_owned(), "false"), ("core.hooksPath".to_owned(), "/dev/null")];
+    // Listing settings runs nothing. The user's own filters, such as those of LFS, stay.
+    let filters = said(reader(dir).args(["config", "--show-scope", "--name-only", "-z", "--get-regexp", r"^filter\."]));
+    let filters = filters.unwrap_or_default();
+    let mut parts = filters.split('\0');
+    while let (Some(scope), Some(key)) = (parts.next(), parts.next()) {
+        let Some((filter, _)) = key.rsplit_once('.').filter(|_| !matches!(scope, "system" | "global")) else {
+            continue;
+        };
+        for (setting, value) in [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")] {
+            off.push((format!("{filter}.{setting}"), value));
+        }
+    }
+    for (i, (key, value)) in off.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), key).env(format!("GIT_CONFIG_VALUE_{i}"), value);
+    }
+    cmd.env("GIT_CONFIG_COUNT", off.len().to_string()).env("GIT_NO_LAZY_FETCH", "1");
 }
 
 #[cfg(test)]
@@ -188,17 +400,73 @@ mod tests {
     #[test]
     fn status_codes() {
         let top = Path::new("/r");
-        let files = parse_status(top, " M a.rs\0?? b.rs\0D  c.rs\0R  d.rs\0old.rs\0A  e.rs\0");
-        let got: Vec<_> = files.iter().map(|(p, c)| (p.file_name().unwrap().to_str().unwrap(), *c)).collect();
+        let files = parse_status(top, " M a.rs\0?? b.rs\0D  c.rs\0R  d.rs\0old.rs\0A  e.rs\0UU f.rs\0UD g.rs\0");
+        let got: Vec<_> = files
+            .iter()
+            .map(|f| (f.path.file_name().unwrap().to_str().unwrap(), f.change, f.kind, f.staged))
+            .collect();
         assert_eq!(
             got,
             [
-                ("a.rs", Change::Modified),
-                ("b.rs", Change::Added),
-                ("c.rs", Change::Removed),
-                ("d.rs", Change::Modified),
-                ("e.rs", Change::Added)
+                ("a.rs", Change::Modified, Kind::Known, false),
+                ("b.rs", Change::Added, Kind::New, false),
+                ("c.rs", Change::Removed, Kind::Known, true),
+                ("d.rs", Change::Modified, Kind::Known, true),
+                ("e.rs", Change::Added, Kind::Added, true),
+                ("f.rs", Change::Modified, Kind::Conflict, true),
+                ("g.rs", Change::Modified, Kind::Conflict, true),
             ]
         );
+    }
+
+    #[test]
+    fn the_branch_line_says_how_far_the_remote_is() {
+        let on = Some("origin/main".to_owned());
+        assert_eq!(parse_branch("## main...origin/main [ahead 1, behind 12]"), (on.clone(), 1, 12));
+        assert_eq!(parse_branch("## main...origin/main [behind 2]"), (on.clone(), 0, 2));
+        assert_eq!(parse_branch("## main...origin/main"), (on, 0, 0));
+        assert_eq!(parse_branch("## main...origin/main [gone]"), (None, 0, 0));
+        assert_eq!(parse_branch("## No commits yet on main"), (None, 0, 0));
+    }
+
+    #[test]
+    fn remote_branches_are_listed_once_they_are_not_here() {
+        let out = "refs/remotes/origin/HEAD\0refs/remotes/origin/main\x001 day ago\nrefs/remotes/origin/main\0\x001 day ago\n\
+                   refs/remotes/origin/fix/a\0\x002 days ago\nrefs/heads/main\0\x003 days ago\n";
+        let got: Vec<_> = parse_branches(out).into_iter().map(|b| (b.name, b.remote, b.age)).collect();
+        assert_eq!(
+            got,
+            [
+                ("main".to_owned(), false, "3 days ago".to_owned()),
+                ("origin/fix/a".to_owned(), true, "2 days ago".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repository_that_is_not_trusted_runs_nothing() {
+        let dir = std::env::temp_dir().join(format!("codecraft-git-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| assert!(reader(&dir).args(args).output().unwrap().status.success(), "{args:?}");
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join(".gitattributes"), "*.txt filter=x.y\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "."]);
+        run(&["-c", "commit.gpgSign=false", "commit", "-q", "-m", "one"]);
+        run(&["config", "filter.x.y.clean", "touch ran; cat"]);
+        run(&["config", "filter.x.y.required", "true"]);
+        run(&["config", "core.fsmonitor", "touch ran; false"]);
+        // As long as before, so Git has to look inside.
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        let repo = Repo::load(&dir).unwrap();
+        assert_eq!(repo.files.len(), 1, "{:?}", repo.files);
+        assert!(files(&dir).is_some() && head_lines(&dir.join("a.txt")).is_some());
+        assert!(!dir.join("ran").exists());
+        // The check itself works.
+        let _ = reader(&dir).arg("status").output();
+        assert!(dir.join("ran").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

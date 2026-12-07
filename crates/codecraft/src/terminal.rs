@@ -61,7 +61,9 @@ impl Terminals {
             command,
             Command::Terminal
                 | Command::CloseTab
+                | Command::Project
                 | Command::Outline
+                | Command::Git
                 | Command::HideTools
                 | Command::Run
                 | Command::Start

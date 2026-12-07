@@ -18,6 +18,7 @@ use egui::{Color32, Event, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2, pos2, 
 use crate::colors;
 use crate::commands::{self, Command, Edit};
 use crate::complete::Complete;
+use crate::diff::{self, Diff, Tint};
 use crate::edits;
 use crate::git::{self, LineMark};
 use crate::guides;
@@ -36,6 +37,10 @@ const VC_W: f32 = 6.0;
 const GUTTER_W: f32 = NUM_W + MARK_W + FOLD_W + VC_W;
 const TEXT_PAD: f32 = 10.0;
 const TEXT_X: f32 = GUTTER_W + TEXT_PAD;
+/// Space kept on both sides of the caret while the view follows it sideways.
+const CARET_ROOM: f32 = 40.0;
+/// Space after the widest line. More than `CARET_ROOM`, or the view would jump back while typing at its end.
+const END_ROOM: f32 = CARET_ROOM + 20.0;
 const TAB_COLUMNS: usize = 4;
 const BLINK: Duration = Duration::from_millis(530);
 const BREAKPOINT: Color32 = Color32::from_rgb(0xE5, 0x58, 0x4A);
@@ -76,19 +81,24 @@ struct Picker {
 }
 
 /// Something worked out on another thread once it is due.
-struct Later<T> {
+pub struct Later<T> {
     due: Option<Instant>,
     rx: Option<mpsc::Receiver<(u64, T)>>,
 }
 
 impl<T: Send + 'static> Later<T> {
-    fn at(due: Option<Instant>) -> Later<T> {
+    pub fn at(due: Option<Instant>) -> Later<T> {
         Later { due, rx: None }
+    }
+
+    /// It is due or being worked on.
+    pub fn is_busy(&self) -> bool {
+        self.due.is_some() || self.rx.is_some()
     }
 
     /// Start the work `prepare` returns when it is due, and take a finished result. Results for
     /// another `revision` are dropped.
-    fn tick<W: FnOnce() -> T + Send + 'static>(&mut self, ctx: &egui::Context, revision: u64, prepare: impl FnOnce() -> W) -> Option<T> {
+    pub fn tick<W: FnOnce() -> T + Send + 'static>(&mut self, ctx: &egui::Context, revision: u64, prepare: impl FnOnce() -> W) -> Option<T> {
         if let Some(rx) = &self.rx {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return None,
@@ -162,7 +172,7 @@ pub struct Doc {
     marks: Vec<Option<LineMark>>,
     new_marks: Later<Vec<Option<LineMark>>>,
     /// The file at the last commit, for change bars.
-    head: Option<Arc<Vec<String>>>,
+    pub head: Option<Arc<Vec<String>>>,
     new_head: Later<Option<Vec<String>>>,
     breakpoints: BTreeSet<usize>,
     /// What is wrong, in order, and where that is by now.
@@ -192,10 +202,14 @@ pub struct Doc {
     /// window does (egui drops widget focus when the window loses it).
     had_focus: bool,
     blink_from: Instant,
-    scroll: Vec2,
+    pub scroll: Vec2,
     /// Go back to `scroll` on the next frame.
-    restore: bool,
-    view: Vec2,
+    pub restore: bool,
+    /// The mouse is or was just used in the text, which then stays under the pointer.
+    by_mouse: bool,
+    /// The widest line seen so far, and since which revision, so the scroll bar doesn't come and go.
+    widest: (u64, f32),
+    pub view: Vec2,
     picker: Option<Picker>,
     /// Another program changed the file while this tab had unsaved changes; the user has to choose.
     pub conflict: Option<DiskVersion>,
@@ -208,6 +222,11 @@ pub struct Doc {
     /// A place in the text that a popup is at, and where that is on screen, as high as its line.
     pub anchor: Option<usize>,
     pub anchor_at: Option<Rect>,
+    /// It shows next to how it was in the last commit, with these lines coloured.
+    pub diff: Option<Box<Diff>>,
+    pub tints: Vec<Tint>,
+    /// The text can be selected and copied, not changed.
+    pub read_only: bool,
 }
 
 /// Colours for a line, by byte range.
@@ -274,6 +293,11 @@ impl Doc {
             bulb: None,
             anchor: None,
             anchor_at: None,
+            by_mouse: false,
+            widest: (0, 0.0),
+            diff: None,
+            tints: Vec::new(),
+            read_only: false,
         };
         doc.lex(LEX_OPEN);
         doc
@@ -396,6 +420,12 @@ impl Doc {
         {
             self.enter(side);
         }
+        if let Some(diff) = &mut self.diff {
+            match place(diff.side) {
+                Some(side) => diff.side = side,
+                None => self.close_diff(),
+            }
+        }
         // In none of the views that stay: the caret is still the one to go on with.
         self.side = place(self.side).unwrap_or(0);
         self.restore = true;
@@ -444,6 +474,41 @@ impl Doc {
             self.head = head.map(Arc::new);
             self.new_marks = Later::at(Some(Instant::now()));
         }
+    }
+
+    /// Whether `head` was looked up.
+    pub fn head_known(&self) -> bool {
+        !self.new_head.is_busy()
+    }
+
+    pub fn close_diff(&mut self) {
+        self.diff = None;
+        self.tints.clear();
+    }
+
+    /// Only here to show what was in a removed file. Saving it would make an empty one.
+    pub fn is_gone(&self) -> bool {
+        self.buffer.is_missing() && !self.buffer.is_modified() && self.buffer.len_chars() == 0
+    }
+
+    /// Go to the next or previous change since the last commit. `None` when there are none, and false when
+    /// there are no more that way.
+    pub fn step_change(&mut self, back: bool) -> Option<bool> {
+        let starts = match &self.diff {
+            Some(diff) => diff.starts(),
+            None => {
+                let first = |(i, m): &(usize, &Option<LineMark>)| m.is_some() && (*i == 0 || self.marks[i - 1].is_none());
+                self.marks.iter().enumerate().filter(first).map(|m| m.0).collect()
+            }
+        };
+        let last = self.buffer.len_lines().saturating_sub(1);
+        let line = self.buffer.char_to_line(self.sel.head);
+        let mut lines = starts.iter().map(|s| *s.min(&last));
+        let next = if back { lines.rfind(|s| *s < line) } else { lines.find(|s| *s > line) };
+        if let Some(next) = next {
+            self.go_to(next, 0);
+        }
+        (!starts.is_empty()).then_some(next.is_some())
     }
 
     /// Carry on with whatever is worked out in the background or a bit per frame: the syntax tree,
@@ -626,16 +691,26 @@ impl Doc {
 
     /// Lines on show, and how lines map to the rows they are drawn on. A hidden line maps to the row
     /// of the line it is folded under.
-    fn rows(&self) -> usize {
+    pub fn rows(&self) -> usize {
         self.buffer.len_lines() - self.hidden.iter().map(Range::len).sum::<usize>()
     }
 
-    fn row_of(&self, line: usize) -> usize {
+    /// Rows with the empty ones at the end.
+    pub fn rows_and_room(&self) -> usize {
+        self.rows() + self.room_below()
+    }
+
+    /// Empty rows that keep the last line off the bottom edge: five, or fewer in a low view.
+    fn room_below(&self) -> usize {
+        ((self.view.y / LINE_H / 3.0) as usize).min(5)
+    }
+
+    pub fn row_of(&self, line: usize) -> usize {
         let above = self.hidden.iter().take_while(|h| h.start <= line);
         above.fold(line, |row, h| row - h.len().min(line + 1 - h.start))
     }
 
-    fn line_at(&self, row: usize) -> usize {
+    pub fn line_at(&self, row: usize) -> usize {
         let mut line = row;
         for h in &self.hidden {
             if line < h.start {
@@ -1203,6 +1278,9 @@ impl Doc {
 
     /// Like `edit`; with `by_line`, a line with several carets is edited once.
     fn edit_each(&mut self, by_line: bool, mut f: impl FnMut(&mut Buffer, &mut Selection, &ops::Options) -> Result<(), TextError>) -> Option<String> {
+        if self.read_only {
+            return None;
+        }
         let indent = self.indent_unit.clone();
         // A script or style in HTML has its own comments. Lines start with white space that can be outside of it.
         let rope = self.buffer.rope();
@@ -1532,10 +1610,14 @@ pub fn show(
     doc.tick(ui.ctx());
     doc.unfold_caret();
     let lines = doc.buffer.len_lines();
+    if doc.widest.0 != doc.buffer.revision() && doc.scroll.x <= 0.0 {
+        doc.widest = (doc.buffer.revision(), 0.0);
+    }
     // `show_rows` adds this to every row's height, which would put lines further and further off.
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut scroll = egui::ScrollArea::both()
         .id_salt((doc.path().map(Path::to_path_buf), doc.side))
+        .scroll_bar_rect(area.with_min_x((area.left() + GUTTER_W + TEXT_PAD).min(area.right())))
         .auto_shrink(false);
     if std::mem::take(&mut doc.restore) {
         scroll = scroll.scroll_offset(doc.scroll);
@@ -1550,7 +1632,8 @@ pub fn show(
         doc.jump = false;
     }
 
-    let output = scroll.show_rows(ui, LINE_H, doc.rows(), |ui, range| {
+    let output = scroll.show_rows(ui, LINE_H, doc.rows_and_room(), |ui, range| {
+        let range = range.start.min(doc.rows())..range.end.min(doc.rows());
         let shown_lines: Vec<usize> = range.clone().map(|row| doc.line_at(row)).collect();
         doc.color_lines(&shown_lines);
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -1605,7 +1688,7 @@ pub fn show(
                 doc.toggle_fold(line);
                 // Folding with the mouse leaves the view where it is, unless the caret had to move.
                 doc.reveal = doc.sel != caret;
-            } else if !in_gutter && resp.clicked() && swatch.is_some() {
+            } else if !in_gutter && resp.clicked() && swatch.is_some() && !doc.read_only {
                 // One undo step for everything picked until the picker closes.
                 doc.buffer.seal();
                 doc.picker = swatch;
@@ -1614,7 +1697,7 @@ pub fn show(
                 if pos.x >= gutter_x + NUM_W && bulb {
                     out.fixes = true;
                 } else if pos.x >= gutter_x + NUM_W {
-                    if !doc.breakpoints.remove(&line) {
+                    if !doc.read_only && !doc.breakpoints.remove(&line) {
                         doc.breakpoints.insert(line);
                     }
                 } else {
@@ -1648,6 +1731,7 @@ pub fn show(
                 doc.move_to(at, shift);
             }
         }
+        doc.by_mouse = resp.is_pointer_button_down_on() || resp.clicked();
         // With Ctrl held, the name under the pointer is a link to its definition.
         let mut link = None;
         let mut over = None;
@@ -1710,6 +1794,9 @@ pub fn show(
             if current {
                 painter.rect_filled(Rect::from_x_y_ranges(clip_rect.x_range(), row.y_range()), 0.0, p.caret_line);
             }
+            for tint in doc.tints.iter().filter(|t| t.lines.contains(&index)) {
+                painter.rect_filled(Rect::from_x_y_ranges(clip_rect.x_range(), row.y_range()), 0.0, diff::color(p, tint.change));
+            }
             // Selection on this line, including its line break when the selection runs past it.
             let start = doc.buffer.line_to_char(index);
             let next = if index + 1 < lines {
@@ -1724,6 +1811,10 @@ pub fn show(
                 let past_end = if range.end > start + len { 7.0 } else { 0.0 };
                 Rect::from_x_y_ranges(text_left + x(range.start)..=text_left + x(range.end) + past_end, row.y_range())
             };
+            let words = doc.tints.iter().filter(|t| t.lines.contains(&index)).flat_map(|t| &t.words);
+            for (_, word) in words.filter(|w| w.0 == index) {
+                painter.rect_filled(span(&(start + word.start..start + word.end.min(len))), 2.0, p.modified.gamma_multiply(0.25));
+            }
             let on_line = matches.partition_point(|m| m.end <= start);
             let on_line = matches[on_line..].iter().take_while(|m| m.start < next);
             let on_line = on_line.filter(|m| span(m).intersects(clip_rect));
@@ -1852,6 +1943,15 @@ pub fn show(
                     under_pointer.extend(starts.map(|q| &q.1));
                 }
             }
+            // Where lines are only on the other side.
+            for tint in doc.tints.iter().filter(|t| t.lines.is_empty()) {
+                let y = match tint.lines.start {
+                    at if at == index => row.top(),
+                    at if at == index + 1 && at == lines => row.bottom() - 1.0,
+                    _ => continue,
+                };
+                painter.hline(clip_rect.x_range(), y, Stroke::new(1.0, diff::color(p, tint.change).gamma_multiply(3.0)));
+            }
             let mark = Rect::from_min_size(pos2(gutter_x + NUM_W, row.top()), vec2(MARK_W, LINE_H));
             let mark_hover = pointer.is_some_and(|pos| row.y_range().contains(pos.y) && pos.x >= mark.left() && pos.x < mark.right());
             if doc.breakpoints.contains(&index) {
@@ -1861,7 +1961,7 @@ pub fn show(
                 let fill = if mark_hover { p.hover } else { Color32::TRANSPARENT };
                 painter.rect_filled(mark.shrink2(vec2(0.0, 2.0)), 4.0, fill);
                 icons::paint(ui, Icon::Bulb, mark.center(), 14.0, p.modified_text);
-            } else if mark_hover {
+            } else if mark_hover && !doc.read_only {
                 painter.circle_filled(mark.center(), 6.0, BREAKPOINT.gamma_multiply(0.35));
             }
             if folded || (hovering && doc.folds.contains_key(&index)) {
@@ -1885,8 +1985,12 @@ pub fn show(
                 None => {}
             }
             // Room for the widest line so horizontal scrolling reaches it.
-            ui.allocate_space(vec2(TEXT_X + view.width + 40.0, LINE_H));
+            doc.widest.1 = doc.widest.1.max(view.width);
+            ui.allocate_space(vec2(TEXT_X + doc.widest.1 + END_ROOM, LINE_H));
         }
+        // Between the numbers and the code.
+        let x = gutter_x + GUTTER_W + TEXT_PAD - 4.0;
+        painter.vline(x, clip_rect.y_range(), Stroke::new(1.0, p.muted.gamma_multiply(0.45)));
         tips.over(ui, doc, over.filter(|_| window_focused && !blocked));
         if !under_pointer.is_empty() {
             resp.on_hover_ui_at_pointer(|ui| problems::details(ui, p, &under_pointer));
@@ -1926,7 +2030,7 @@ fn wave(painter: &egui::Painter, place: Rect, y: f32, color: Color32) {
 
 /// Marks on the right edge for the problems of the whole file, errors on top.
 fn problem_strip(ui: &Ui, doc: &Doc, p: &Palette, area: Rect) {
-    let scale = (area.height() / (doc.rows() as f32 * LINE_H)).min(1.0);
+    let scale = (area.height() / (doc.rows_and_room() as f32 * LINE_H)).min(1.0);
     for severity in [Severity::Info, Severity::Warning, Severity::Error] {
         let color = problems::mark(p, severity).1;
         let mut last = None;
@@ -2003,25 +2107,32 @@ fn color_picker(ui: &Ui, doc: &mut Doc, editor: egui::Id, out: &mut Outcome) {
     }
 }
 
-/// A scroll offset that keeps the caret on screen, moving as little as possible.
+/// A scroll offset that keeps the caret on screen with a line around it, moving as little as possible.
 fn reveal_offset(ui: &Ui, doc: &Doc, p: &Palette, mono: &egui::FontId) -> Vec2 {
     let mut off = doc.scroll;
     let (line, col) = cursor::line_col(&doc.buffer, doc.sel.head);
-    let y = doc.row_of(line) as f32 * LINE_H;
+    let row = doc.row_of(line);
+    let y = row as f32 * LINE_H;
+    let around = if doc.by_mouse || doc.view.y < 4.0 * LINE_H { 0.0 } else { LINE_H };
+    let last = row + 1 == doc.rows() && !doc.by_mouse;
+    let below = if last { doc.room_below() as f32 * LINE_H } else { around };
     if doc.jump && (y < off.y || y + LINE_H > off.y + doc.view.y) {
         off.y = (y - doc.view.y / 3.0).max(0.0);
-    } else if y < off.y {
-        off.y = y;
-    } else if y + LINE_H > off.y + doc.view.y {
-        off.y = y + LINE_H - doc.view.y;
+    } else if y - around < off.y {
+        off.y = (y - around).max(0.0);
+    } else if y + LINE_H + below > off.y + doc.view.y {
+        off.y = y + LINE_H + below - doc.view.y;
     }
     let x = TEXT_X + doc.view(ui.painter(), line, &(0.0..0.0), p, mono).x(col);
-    if x < off.x + TEXT_X {
-        off.x = (x - TEXT_X - 40.0).max(0.0);
-    } else if x > off.x + doc.view.x - 12.0 {
-        off.x = x - doc.view.x + 60.0;
-    }
+    off.x = follow(x, off.x, doc.view.x, if doc.by_mouse { 2.0 } else { CARET_ROOM });
     off
+}
+
+/// How far to scroll sideways so the caret at `x` has `room` on both sides, moving as little as possible.
+fn follow(x: f32, off: f32, width: f32, room: f32) -> f32 {
+    let room = room.min((width - TEXT_X) / 3.0).max(0.0);
+    let off = off.max(x + room - width);
+    off.min(x - room - TEXT_X).max(0.0)
 }
 
 fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, list: &mut Complete, tips: &mut Tips, out: &mut Outcome) {
@@ -2146,6 +2257,7 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
                 doc.move_to(doc.sel.head, false);
             }
         }
+        Key::Enter if shift && !word => err = doc.edit(ops::newline_below),
         Key::Enter => err = doc.edit(ops::newline),
         Key::Backspace => err = doc.edit(|b, s, o| ops::backspace(b, s, o, word)),
         Key::Delete => err = doc.edit(|b, s, _| ops::delete(b, s, word)),
@@ -2281,7 +2393,7 @@ fn paint_swatch(painter: &egui::Painter, rect: Rect, rgba: [u8; 4], p: &Palette)
 }
 
 /// Every line without its line ending.
-fn all_lines(rope: &codecraft_text::Rope) -> Vec<String> {
+pub fn all_lines(rope: &codecraft_text::Rope) -> Vec<String> {
     let line = |l: codecraft_text::RopeSlice| {
         let mut text = l.to_string();
         text.truncate(text.strip_suffix('\n').map_or(text.len(), |t| t.strip_suffix('\r').unwrap_or(t).len()));
@@ -2663,5 +2775,22 @@ mod tests {
         d.color_lines(&[0, 1, 2, 3]);
         assert_eq!(d.runs.len(), 4);
         assert_eq!(runs(&d), alone);
+    }
+
+    #[test]
+    fn typing_at_the_end_of_a_long_line_scrolls_evenly() {
+        let (width, letter) = (500.0, 8.0);
+        let mut off = 0.0;
+        for n in 0..200 {
+            let x = TEXT_X + n as f32 * letter;
+            let next = follow(x, off, width, CARET_ROOM);
+            assert!(next >= off && next - off <= letter, "{off} to {next}");
+            assert!(next + width <= x + END_ROOM || next == 0.0, "past the end of the line");
+            off = next;
+        }
+        assert!(off > 0.0);
+        // Back to the start, also in a view that has hardly any room.
+        assert_eq!(follow(TEXT_X, off, width, CARET_ROOM), 0.0);
+        assert_eq!(follow(TEXT_X, off, TEXT_X, CARET_ROOM), 0.0);
     }
 }

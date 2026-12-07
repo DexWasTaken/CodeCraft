@@ -236,6 +236,15 @@ impl Buffer {
         Ok(buffer)
     }
 
+    /// For a file that isn't there. It is empty, and saving it would make one.
+    pub fn missing(path: impl Into<PathBuf>) -> Self {
+        Buffer {
+            path: Some(path.into()),
+            missing: true,
+            ..Buffer::from_text("")
+        }
+    }
+
     /// Look for changes another program made to the file. Content that can't be shown (not UTF-8, too
     /// large) is reported as an error once per change; I/O errors are worth retrying, since the other
     /// program may still be writing.

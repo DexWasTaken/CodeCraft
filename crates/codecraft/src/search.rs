@@ -1,4 +1,4 @@
-//! Find anything (Ctrl+K): files, symbols, actions, settings and text in the project, from one field.
+//! Find anything (Shift twice): files, symbols, actions, settings and text in the project, from one field.
 //! The files and symbols come from the project index. The same window is used to pick one of several
 //! definitions.
 
