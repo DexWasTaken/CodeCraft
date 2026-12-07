@@ -491,6 +491,18 @@ impl Buffer {
         }
     }
 
+    /// Make the last undo step part of the one before it, unless that one is in the saved file.
+    pub fn join(&mut self) {
+        let Some(last) = self.undo.pop() else { return };
+        match self.undo.last_mut() {
+            Some(group) if group.id != self.saved_id => {
+                group.edits.extend(last.edits);
+                group.after = last.after;
+            }
+            _ => self.undo.push(last),
+        }
+    }
+
     /// Make the next edit start a new undo step (call when the caret moves without editing).
     pub fn seal(&mut self) {
         self.sealed = true;

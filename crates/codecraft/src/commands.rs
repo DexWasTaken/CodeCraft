@@ -26,6 +26,7 @@ pub enum Command {
     FindInFiles,
     Definition,
     Usages,
+    Complete,
     NextProblem,
     PreviousProblem,
     RestartServers,
@@ -43,6 +44,7 @@ pub enum Command {
     Git,
     History,
     Appearance,
+    EditorPage,
     Languages,
     ZoomIn,
     ZoomOut,
@@ -101,6 +103,7 @@ pub const ALL: &[Entry] = &[
     entry(Command::FindInFiles, "Find in files", &[(CTRL_SHIFT, Key::F)]),
     entry(Command::Definition, "Go to definition", &[(CTRL, Key::B)]),
     entry(Command::Usages, "Find usages", &[(ALT, Key::F7)]),
+    entry(Command::Complete, "Complete code", &[(CTRL, Key::Space)]),
     entry(Command::Split, "Split the editor, or go back to one view", &[(CTRL, Key::Backslash)]),
     entry(Command::OpenFolder, "Open folder…", &[(CTRL_SHIFT, Key::O)]),
     entry(Command::OpenFile, "Open file…", &[(CTRL, Key::O)]),
@@ -114,6 +117,7 @@ pub const ALL: &[Entry] = &[
     entry(Command::NextProblem, "Next problem in file", &[(NONE, Key::F2)]),
     entry(Command::PreviousProblem, "Previous problem in file", &[(SHIFT, Key::F2)]),
     entry(Command::RestartServers, "Restart language support, and ask again what to install", &[]),
+    entry(Command::EditorPage, "Editor settings: indent lines", &[]),
     entry(Command::NewProject, "New project…", &[]),
     entry(Command::Clone, "Clone repository…", &[]),
     entry(Command::CloseFolder, "Close folder", &[]),
@@ -161,7 +165,7 @@ pub const ALL: &[Entry] = &[
 ];
 
 /// How many of `ALL` to suggest.
-pub const SUGGESTED: usize = 12;
+pub const SUGGESTED: usize = 13;
 
 impl Entry {
     /// Its keys as text, or nothing when it has none.

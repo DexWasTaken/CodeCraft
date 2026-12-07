@@ -1,22 +1,27 @@
 //! Talks to a language server: a program that is told what is in the open files and says what is wrong
 //! with them. One thread writes to it and one reads from it, so nothing here makes the caller wait.
 
+mod items;
 mod text;
 mod uri;
 
+pub use items::{Item, ItemKind, Items, Span};
 pub use uri::{from_uri, to_uri};
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use codecraft_text::Rope;
 use serde_json::{Value, json};
 
+/// What the ids of our requests start with.
+const ITEMS: &str = "items";
+const ITEM: &str = "item";
 /// Larger messages than this can only be a mistake.
 const MAX_MESSAGE: usize = 256 * 1024 * 1024;
 /// How long a server gets to stop by itself.
@@ -46,9 +51,14 @@ pub struct Problem {
     pub unused: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Ready,
+    /// What it can complete.
+    Ready(Completes),
+    /// The answer to [`Client::complete`], or `None` when it couldn't be answered.
+    Items(u64, Option<Items>),
+    /// The answer to [`Client::resolve`].
+    Item(u64, Box<Item>),
     /// Everything wrong with a file, in place of what was known before.
     Problems(PathBuf, Vec<Problem>),
     /// What the server is busy with.
@@ -57,6 +67,16 @@ pub enum Event {
     Message(String),
     /// It is gone without being asked to, and why.
     Stopped(String),
+}
+
+/// What a server can do to complete names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Completes {
+    pub names: bool,
+    /// It tells more about one when asked.
+    pub more: bool,
+    /// Characters to ask after, apart from names.
+    pub after: String,
 }
 
 type Events = Arc<dyn Fn(Event) + Send + Sync>;
@@ -80,6 +100,9 @@ enum Out {
     Save(PathBuf),
     Close(PathBuf),
     Files(BTreeSet<PathBuf>),
+    /// A request, by its id.
+    Ask(String, &'static str, Value),
+    Cancel(String),
     Stop,
 }
 
@@ -87,6 +110,7 @@ enum Out {
 pub struct Client {
     out: mpsc::Sender<Out>,
     stopping: Arc<AtomicBool>,
+    asked: AtomicU64,
 }
 
 impl Drop for Client {
@@ -132,6 +156,20 @@ impl Client {
                         "didChangeWatchedFiles": { "dynamicRegistration": true }
                     },
                     "textDocument": {
+                        "completion": {
+                            "contextSupport": true,
+                            "completionItem": {
+                                "snippetSupport": true,
+                                "insertReplaceSupport": true,
+                                "labelDetailsSupport": true,
+                                "deprecatedSupport": true,
+                                "tagSupport": { "valueSet": [1] },
+                                "documentationFormat": ["markdown", "plaintext"],
+                                "resolveSupport": { "properties": ["documentation", "detail", "additionalTextEdits"] }
+                            },
+                            "completionItemKind": { "valueSet": (1..=25).collect::<Vec<u8>>() },
+                            "completionList": { "itemDefaults": ["editRange", "insertTextFormat", "data"] }
+                        },
                         "synchronization": { "didSave": true },
                         "publishDiagnostics": { "relatedInformation": true, "versionSupport": true, "tagSupport": { "valueSet": [1, 2] } }
                     },
@@ -165,7 +203,11 @@ impl Client {
                 events(Event::Stopped(why.unwrap_or_else(|| last.trim().chars().take(300).collect())));
             }
         });
-        Ok(Client { out, stopping })
+        Ok(Client {
+            out,
+            stopping,
+            asked: AtomicU64::new(0),
+        })
     }
 
     fn send(&self, out: Out) {
@@ -188,6 +230,34 @@ impl Client {
 
     pub fn close(&self, path: &Path) {
         self.send(Out::Close(path.to_path_buf()));
+    }
+
+    fn ask(&self, what: &str, method: &'static str, params: Value) -> u64 {
+        let id = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        self.send(Out::Ask(format!("{what} {id}"), method, params));
+        id
+    }
+
+    /// Ask what can stand at a place (a line, and a column in UTF-16 units), after `typed` if that is what
+    /// the question is about. Returns the number the answer comes with.
+    pub fn complete(&self, path: &Path, (line, character): (u32, u32), typed: Option<char>) -> u64 {
+        let context = match typed {
+            Some(c) => json!({ "triggerKind": 2, "triggerCharacter": c }),
+            None => json!({ "triggerKind": 1 }),
+        };
+        let position = json!({ "line": line, "character": character });
+        let params = json!({ "textDocument": { "uri": to_uri(path) }, "position": position, "context": context });
+        self.ask(ITEMS, "textDocument/completion", params)
+    }
+
+    /// The answer to an earlier [`Client::complete`] is no longer needed.
+    pub fn forget(&self, id: u64) {
+        self.send(Out::Cancel(format!("{ITEMS} {id}")));
+    }
+
+    /// Ask for everything about an item: its documentation and the import it needs.
+    pub fn resolve(&self, item: &Item) -> u64 {
+        self.ask(ITEM, "completionItem/resolve", item.raw.clone())
     }
 
     /// Files that were made, written or deleted.
@@ -309,6 +379,8 @@ impl<W: Write> Writer<W> {
                 let changes: Vec<Value> = paths.iter().flat_map(change).collect();
                 self.notify("workspace/didChangeWatchedFiles", json!({ "changes": changes }))
             }
+            Out::Ask(id, method, params) => self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })),
+            Out::Cancel(id) => self.notify("$/cancelRequest", json!({ "id": id })),
             Out::Message(_) | Out::Ready(_) | Out::Stop => Ok(()),
         }
     }
@@ -326,7 +398,7 @@ struct Reader {
 impl Reader {
     /// Returns why, when the server can't be used.
     fn run(mut self, mut from: impl BufRead) -> Option<String> {
-        while let Some(message) = read(&mut from) {
+        while let Some(mut message) = read(&mut from) {
             let id = message.get("id").cloned();
             let params = &message["params"];
             match (message["method"].as_str(), id) {
@@ -344,10 +416,24 @@ impl Reader {
                     }
                     self.ready(&message["result"]["capabilities"]);
                 }
+                (None, Some(Value::String(id))) => self.answered(&id, &mut message),
                 (None, _) => {}
             }
         }
         None
+    }
+
+    /// Something we asked was answered.
+    fn answered(&self, id: &str, message: &mut Value) {
+        let Some((what, id)) = id.split_once(' ').and_then(|(what, id)| Some((what, id.parse().ok()?))) else {
+            return;
+        };
+        let result = message.get_mut("result").map(Value::take);
+        match (what, result) {
+            (ITEMS, result) => (self.events)(Event::Items(id, result.map(items::items))),
+            (ITEM, Some(result)) if result.is_object() => (self.events)(Event::Item(id, Box::new(items::item(result, None)))),
+            _ => {}
+        }
     }
 
     fn ready(&self, capabilities: &Value) {
@@ -359,7 +445,13 @@ impl Reader {
         let sync = &capabilities["textDocumentSync"];
         let kind = sync.as_u64().or_else(|| sync["change"].as_u64());
         let _ = self.out.send(Out::Ready(kind == Some(1)));
-        (self.events)(Event::Ready);
+        let completes = &capabilities["completionProvider"];
+        let after = completes["triggerCharacters"].as_array().into_iter().flatten();
+        (self.events)(Event::Ready(Completes {
+            names: completes.is_object(),
+            more: completes["resolveProvider"] == true,
+            after: after.filter_map(Value::as_str).collect(),
+        }));
     }
 
     /// Answer a request. `None` when it isn't a known one.
@@ -524,6 +616,28 @@ mod tests {
         ]);
         let busy = |text: &str| Event::Busy(Some(text.into()));
         assert_eq!(events, [busy("Indexing"), busy("Indexing 3/9"), Event::Busy(None)]);
+    }
+
+    #[test]
+    fn answers_come_with_their_number() {
+        let (_, events, _) = hear(&[
+            json!({ "id": 0, "result": { "capabilities": { "completionProvider": { "resolveProvider": true, "triggerCharacters": [".", "<"] } } } }),
+            json!({ "id": "items 3", "result": [{ "label": "a" }] }),
+            json!({ "id": "items 4", "error": { "code": -32800, "message": "cancelled" } }),
+            json!({ "id": "item 5", "result": { "label": "a", "detail": "b" } }),
+            json!({ "id": "stop", "result": null }),
+        ]);
+        let [
+            Event::Ready(completes),
+            Event::Items(3, Some(items)),
+            Event::Items(4, None),
+            Event::Item(5, item),
+        ] = events.as_slice()
+        else {
+            unreachable!("{events:?}")
+        };
+        assert_eq!((completes.names, completes.more, completes.after.as_str()), (true, true, ".<"));
+        assert_eq!((items.list[0].label.as_str(), item.detail.as_str()), ("a", "b"));
     }
 
     #[test]

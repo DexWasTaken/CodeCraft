@@ -200,6 +200,11 @@ pub fn symbol_badge(ui: &Ui, p: &Palette, kind: SymbolKind, center: egui::Pos2) 
         SymbolKind::Rule => ("#", p.syntax.function),
         SymbolKind::Key => ("K", p.syntax.type_name),
     };
+    letter_badge(ui, letter, color, center);
+}
+
+/// A letter in an outlined box.
+pub fn letter_badge(ui: &Ui, letter: &str, color: Color32, center: egui::Pos2) {
     let rect = Rect::from_center_size(center, Vec2::splat(16.0));
     ui.painter()
         .rect_stroke(rect, 4.0, Stroke::new(1.0, color.gamma_multiply(0.6)), egui::StrokeKind::Inside);

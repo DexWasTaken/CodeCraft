@@ -50,7 +50,7 @@ const PYTHON: Package = Package {
 
 /// Its version goes up with every change to these files.
 const WEB: Package = Package {
-    folder: "web-1.0.0",
+    folder: "web-1.1.0",
     script: "server.js",
     command: "",
     files: &[
@@ -240,7 +240,11 @@ impl Kind {
     pub fn options(self) -> Value {
         match self {
             // A folder of its own for checks, so they never block the user's builds.
-            Kind::Rust => json!({ "cargo": { "targetDir": true }, "files": { "watcher": "client" } }),
+            Kind::Rust => json!({
+                "cargo": { "targetDir": true },
+                "files": { "watcher": "client" },
+                "completion": { "callable": { "snippets": "add_parentheses" } }
+            }),
             _ => Value::Null,
         }
     }

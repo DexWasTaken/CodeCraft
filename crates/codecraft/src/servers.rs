@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use codecraft_lsp::{Client, Event, Problem, Setup, Severity};
+use codecraft_lsp::{Client, Completes, Event, Item, Problem, Setup, Severity};
+use codecraft_syntax::Lang;
 
 use crate::editor::Doc;
 use crate::setup::{Kind, Launch, Missing};
@@ -36,6 +37,8 @@ struct Server {
     open: HashMap<PathBuf, u64>,
     problems: BTreeMap<PathBuf, Vec<Problem>>,
     busy: Option<String>,
+    /// What it can complete, once it is ready.
+    completes: Option<Completes>,
     crashes: Vec<Instant>,
     /// Why it isn't used until the user says so.
     failed: Option<String>,
@@ -93,6 +96,8 @@ pub struct Servers {
     /// Not asked about again until the app starts again.
     later: Vec<Kind>,
     trust_later: bool,
+    /// Answers about completion, for `take_answers`.
+    answers: Vec<(Kind, Event)>,
     /// Look for every server, also without files for it: the Languages page is open.
     pub look: bool,
 }
@@ -115,6 +120,7 @@ impl Servers {
                 open: HashMap::new(),
                 problems: BTreeMap::new(),
                 busy: None,
+                completes: None,
                 crashes: Vec::new(),
                 failed: None,
                 unused: None,
@@ -123,6 +129,7 @@ impl Servers {
             skipped: all("skip "),
             later: Vec::new(),
             trust_later: false,
+            answers: Vec::new(),
             look: false,
             dir,
         }
@@ -262,10 +269,56 @@ impl Servers {
             let ours = ours.filter_map(|t| Some((t.path()?, t)));
             let ours: Vec<(&Path, &Doc)> = ours.filter(|t| covers(&self.root, t.0)).collect();
             server.step(&folder, &self.root, trusted && server.failed.is_none(), !ours.is_empty(), &mut changed, ctx);
-            server.hear(&self.root, &mut changed, &mut note);
+            server.hear(&self.root, &mut changed, &mut note, &mut self.answers);
             server.tell(&ours);
         }
         (changed, note)
+    }
+
+    fn running(&self, kind: Kind) -> Option<(&Server, &Client)> {
+        self.list.iter().filter(|s| s.kind == kind).find_map(|s| match &s.state {
+            State::Running(_, client, _) => Some((s, client)),
+            _ => None,
+        })
+    }
+
+    /// What the server of a file can complete at its caret, if there is one that can.
+    pub fn completes(&self, doc: &Doc) -> Option<&Completes> {
+        let (server, _) = self.running(Kind::of(doc.lang)?)?;
+        // Ours doesn't look into the scripts of a page.
+        let script = doc.lang == Lang::Html && doc.lang_at_caret() == Lang::JavaScript;
+        let known = server.open.contains_key(doc.path()?) && !script;
+        server.completes.as_ref().filter(|c| c.names && known)
+    }
+
+    /// Ask what can stand at the caret, after `typed` if that led to it. The answer has the same number.
+    pub fn complete(&self, doc: &Doc, typed: Option<char>) -> Option<(Kind, u64)> {
+        self.completes(doc)?;
+        let kind = Kind::of(doc.lang)?;
+        let (_, client) = self.running(kind)?;
+        Some((kind, client.complete(doc.path()?, doc.server_place(doc.sel.head), typed)))
+    }
+
+    /// Ask for the rest of an item, if the server has more to tell.
+    pub fn resolve(&self, kind: Kind, item: &Item) -> Option<u64> {
+        let (server, client) = self.running(kind)?;
+        server.completes.as_ref().filter(|c| c.more).map(|_| client.resolve(item))
+    }
+
+    /// An answer is no longer needed.
+    pub fn forget(&self, kind: Kind, id: u64) {
+        if let Some((_, client)) = self.running(kind) {
+            client.forget(id);
+        }
+    }
+
+    pub fn take_answers(&mut self) -> Vec<(Kind, Event)> {
+        std::mem::take(&mut self.answers)
+    }
+
+    /// Whether a server is still getting ready or checking.
+    pub fn is_busy(&self, kind: Kind) -> bool {
+        self.running(kind).is_some_and(|r| r.0.busy.is_some())
     }
 
     /// A file was written by the app.
@@ -405,6 +458,7 @@ impl Server {
             changed.extend(std::mem::take(&mut self.problems).into_keys());
             self.open.clear();
             self.busy = None;
+            self.completes = None;
         }
     }
 
@@ -430,12 +484,13 @@ impl Server {
         }
     }
 
-    fn hear(&mut self, root: &Path, changed: &mut BTreeSet<PathBuf>, note: &mut Option<String>) {
+    fn hear(&mut self, root: &Path, changed: &mut BTreeSet<PathBuf>, note: &mut Option<String>, answers: &mut Vec<(Kind, Event)>) {
         let State::Running(launch, _, events) = &self.state else { return };
         let mut stopped = None;
         for event in events.try_iter() {
             match event {
-                Event::Ready => {}
+                Event::Ready(completes) => self.completes = Some(completes),
+                Event::Items(..) | Event::Item(..) => answers.push((self.kind, event)),
                 Event::Busy(busy) => self.busy = busy,
                 Event::Message(text) => *note = Some(text.lines().next().unwrap_or_default().chars().take(200).collect()),
                 Event::Problems(path, mut list) => {
@@ -459,6 +514,7 @@ impl Server {
         self.state = State::Found(launch);
         self.open.clear();
         self.busy = None;
+        self.completes = None;
         changed.extend(std::mem::take(&mut self.problems).into_keys());
         self.crashes.retain(|c| c.elapsed() < CRASH_TIME);
         self.crashes.push(Instant::now());

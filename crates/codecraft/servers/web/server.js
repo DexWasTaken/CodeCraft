@@ -206,6 +206,36 @@ function check(document) {
   }
 }
 
+function completeStyles(document, language, position) {
+  const service = styles[language];
+  return service.doComplete(document, position, service.parseStylesheet(document));
+}
+
+function completePage(document, position) {
+  const at = document.offsetAt(position);
+  const part = embedded(document).find((one) => one.start <= at && at <= one.end);
+  if (part?.kind === 'css') {
+    return completeStyles(only(document, [part], 'css'), 'css', position);
+  }
+  return part ? null : pages.doComplete(document, position, pages.parseHTMLDocument(document));
+}
+
+/** What can stand at a place. */
+function complete(document, position) {
+  if (document.getText().length > MAX_TEXT) {
+    return null;
+  }
+  switch (document.languageId) {
+    case 'html':
+      return completePage(document, position);
+    case 'json':
+    case 'jsonc':
+      return data.doComplete(document, position, data.parseJSONDocument(document));
+    default:
+      return completeStyles(document, document.languageId, position);
+  }
+}
+
 const waiting = new Map();
 
 function checkSoon(document) {
@@ -225,7 +255,16 @@ function checkSoon(document) {
   waiting.set(document.uri, setTimeout(run, WAIT));
 }
 
-connection.onInitialize(() => ({ capabilities: { textDocumentSync: TextDocumentSyncKind.Incremental } }));
+connection.onInitialize(() => ({
+  capabilities: {
+    textDocumentSync: TextDocumentSyncKind.Incremental,
+    completionProvider: { triggerCharacters: ['<', '/', '"', '=', ':', '-', '@', '#', '.'] },
+  },
+}));
+connection.onCompletion(({ textDocument, position }) => {
+  const document = documents.get(textDocument.uri);
+  return document ? complete(document, position) : null;
+});
 // A schema in the project may have changed.
 connection.onDidChangeWatchedFiles(({ changes }) => {
   const known = changes.filter((change) => data.resetSchema(change.uri));

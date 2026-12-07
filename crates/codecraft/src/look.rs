@@ -207,6 +207,8 @@ pub struct Look {
     pub theme: Choice<Palette>,
     pub text: Choice<Syntax>,
     pub corners: Corners,
+    /// Lines in the code that show its blocks.
+    pub indent_lines: bool,
 }
 
 impl Default for Look {
@@ -215,6 +217,7 @@ impl Default for Look {
             theme: Choice::default(),
             text: Choice::default(),
             corners: Corners::STANDARD,
+            indent_lines: true,
         }
     }
 }
@@ -253,7 +256,7 @@ impl Look {
         let mut look = Look {
             theme: Choice::load(dir),
             text: Choice::load(dir),
-            corners: Corners::STANDARD,
+            ..Look::default()
         };
         let settings = std::fs::read_to_string(dir.join(SETTINGS)).unwrap_or_default();
         let values = read(&settings);
@@ -270,6 +273,7 @@ impl Look {
         if let Some(control) = number("corners_control", Corners::MAX_CONTROL) {
             look.corners.control = control;
         }
+        look.indent_lines = find(&values, "indent_lines") != Some("false");
         look
     }
 
@@ -280,6 +284,7 @@ impl Look {
         let mut text = line("theme", &self.theme.name) + &line("text_colors", &self.text.name);
         text += &line("corners_panel", &self.corners.panel.to_string());
         text += &line("corners_control", &self.corners.control.to_string());
+        text += &line("indent_lines", &self.indent_lines.to_string());
         write(&dir.join(SETTINGS), &text)
     }
 }
@@ -394,6 +399,7 @@ mod tests {
         look.text.rename("Café");
         look.text.current().unwrap().colors.keyword = Color32::from_rgb(9, 8, 7);
         look.corners = Corners { panel: 11, control: 3 };
+        look.indent_lines = false;
         store.sync(&look).unwrap();
         assert_eq!(open().1, look);
         assert_eq!(look.palette().syntax.keyword, Color32::from_rgb(9, 8, 7));

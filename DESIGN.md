@@ -189,13 +189,16 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 - **Tabs:** file-type badge, name coloured by change state, close button. The active tab takes the editor background and a 2px indicator underline.
 - **Gutter:** line number, marker column (breakpoint, quick-fix bulb), fold arrow, then a 4px change bar (yellow modified, green added) or a grey wedge for removed lines.
 - **Problems:** a wavy underline, the line number in the problem's colour with its icon at the gutter's left edge, and a 6x3px mark on the right edge of the editor. Unused code is faded, except on the caret's line.
+- **Indent lines:** 1px `line_soft` lines from under a block's first line to above its last, none at the left edge. The one for the block around the caret uses `line_number` at 70%.
+- **Completion list:** a `raised` popup whose names line up with the code, under the caret's line or above it. At most ten 24px rows in the code font: a letter badge, the name with the typed letters in the accent colour and underlined, and where it is from at the right edge. The picked row uses `select`, and a footer names the keys. Documentation shows beside it after half a second.
 - **Language bar:** a `raised` strip under the breadcrumbs that says what is missing and from where it comes, with the main answer in `select` and the others plain. It never covers code and never takes the keyboard.
 - **Quick-fix popup:** the reason on top, then options with icons; the selected option uses `select`; a key-hint footer.
 - **Tool-window stripes:** 30px icon buttons; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour.
 - **Theme menu:** "Theme" and "Corners" groups of radio items, with swatches or a corner preview on each row, then **More…**.
 - **Welcome screen:** fills the window when nothing is open, and for New project and Clone over an open project (Back or Escape returns). A 230px list on the shell with 30px rows, next to one island. Projects are 50px rows with a 30px initials badge; without any there are 56px tiles in the middle. Forms are at most 760px wide, with 80px labels, and fields and checkboxes get a `line` border.
 - **Start screen:** shown in a project without an open file. The mark as a faint `line_soft` shape, then rows with an icon, a name and its keys in boxes. The mark goes when there is little room.
-- **Settings tab:** a tab in the editor area with two pages, picked with the buttons at its top.
+- **Settings tab:** a tab in the editor area with three pages, picked with the buttons at its top.
+- **Editor page:** checkboxes with a `muted` line under each that says what it does. Switches for how the editor shows code go here.
 - **Languages page:** one `panel` card per language with what it finds, its state and one button. Only Install is filled with `select`.
 - **Appearance page:** corners, theme cards, text colour cards and a live code preview.
 

@@ -183,7 +183,7 @@ pub fn bar(ui: &mut Ui, p: &Palette, bar: &Bar, folder: &str) -> Option<Answer> 
     let (text, buttons) = match bar {
         Bar::Install(kind) => (
             format!(
-                "{} support isn't installed. It shows errors and warnings as you type. ({})",
+                "{} support isn't installed. It shows errors and completes code as you type. ({})",
                 kind.name(),
                 kind.about()
             ),

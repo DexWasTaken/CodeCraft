@@ -84,6 +84,10 @@ impl Index {
         }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn project(&self) -> Arc<Project> {
         self.shared.project()
     }

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use codecraft_lsp::{Problem, Severity};
+use codecraft_lsp::{Problem, Severity, Span};
 use codecraft_syntax::{self as syntax, Folds, Kind, Lang, Parsed, Structure, Symbol};
 use codecraft_text::{Buffer, DiskCheck, DiskVersion, EditKind, Selection, TextError, cursor, multi, ops};
 use codecraft_theme::Palette;
@@ -17,9 +17,12 @@ use egui::{Color32, Event, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2, pos2, 
 
 use crate::colors;
 use crate::commands::{self, Command, Edit};
+use crate::complete::Complete;
 use crate::git::{self, LineMark};
+use crate::guides;
 use crate::icons::{self, Icon};
 use crate::problems;
+use crate::snippet::Snippet;
 
 pub const LINE_H: f32 = 22.0;
 // Gutter columns, left to right: line number, breakpoint, fold, change bar.
@@ -167,6 +170,9 @@ pub struct Doc {
     pub sel: Selection,
     /// More carets, oldest first. `sel` is the newest.
     pub more: Vec<Selection>,
+    /// Where Tab goes next in what was completed, and all of that.
+    stops: Vec<Range<usize>>,
+    template: Range<usize>,
     /// "Select next occurrence" started from a bare caret, so it looks for whole words.
     word: bool,
     /// The columns vertical moves try to keep, for `sel` and then `more`.
@@ -235,6 +241,8 @@ impl Doc {
             away: Vec::new(),
             sel: Selection::caret(0),
             more: Vec::new(),
+            stops: Vec::new(),
+            template: 0..0,
             word: false,
             preferred: Vec::new(),
             indent_label,
@@ -427,6 +435,12 @@ impl Doc {
             return;
         }
         self.move_problems(&edits);
+        for edit in &edits {
+            self.template = edit.moved(self.template.start, false)..edit.moved(self.template.end, true);
+            for stop in &mut self.stops {
+                *stop = edit.moved(stop.start, true)..edit.moved(stop.end, true);
+            }
+        }
         for (_, away) in &mut self.away {
             for edit in &edits {
                 away.sel = edit.moved_selection(away.sel, false);
@@ -817,6 +831,156 @@ impl Doc {
         cursor::pos(&self.buffer, line as usize, chars.count())
     }
 
+    /// The other way around: where `at` is for a language server.
+    pub fn server_place(&self, at: usize) -> (u32, u32) {
+        let line = self.buffer.char_to_line(at);
+        let before = self.buffer.slice(self.buffer.line_to_char(line)..at);
+        (line as u32, before.encode_utf16().count() as u32)
+    }
+
+    /// The language at the caret: that of the script or style it is in, for HTML.
+    pub fn lang_at_caret(&self) -> Lang {
+        let rope = self.buffer.rope();
+        // Right after the text, the caret can be outside of it already.
+        let byte = rope.char_to_byte(self.sel.head.saturating_sub(1).min(rope.len_chars()));
+        self.tree.as_ref().map_or(self.lang, |t| t.lang_at(rope, byte))
+    }
+
+    /// What the character before the caret is part of.
+    pub fn colour_before_caret(&self) -> Option<Kind> {
+        let (line, col) = cursor::line_col(&self.buffer, self.sel.head);
+        if col == 0 || self.is_long(line) {
+            return None;
+        }
+        // A single space for a tab, so the runs need no shifting.
+        let text = self.buffer.line(line)?.replace('\t', " ");
+        let byte = text.char_indices().nth(col - 1)?.0;
+        let runs = self.line_runs(line, &text, &text);
+        runs.into_iter().find(|r| r.0.contains(&byte)).map(|r| r.1)
+    }
+
+    /// A server's edits as places in the text, with the file's line endings.
+    fn changes(&self, edits: &[(Span, String)]) -> Vec<(Range<usize>, String)> {
+        let ending = self.buffer.line_ending();
+        let change = |(span, text): &(Span, String)| {
+            let start = self.place(span.0);
+            (start..self.place(span.1).max(start), text.replace("\r\n", "\n").replace('\n', ending))
+        };
+        edits.iter().map(change).collect()
+    }
+
+    /// Put a completed name in place of `range`, which the caret is in, with the `extra` changes elsewhere
+    /// as part of the same undo step. Other carets after the same letters get it too. With `finish` the
+    /// caret goes to its end.
+    pub fn insert_name(&mut self, range: Range<usize>, text: &str, snippet: bool, extra: &[(Span, String)], finish: bool) -> Option<String> {
+        let line = self.buffer.char_to_line(range.start);
+        let start = self.buffer.line_to_char(line);
+        let indent = self.buffer.slice(start..start + cursor::first_non_blank(&self.buffer, line));
+        let text = text.replace("\r\n", "\n").replace('\t', &self.indent_unit);
+        let text = text.replace('\n', &format!("{}{indent}", self.buffer.line_ending()));
+        let made = if snippet {
+            Snippet::parse(&text)
+        } else {
+            Snippet { text, stops: Vec::new() }
+        };
+        let before = self.carets();
+        let head = self.sel.head;
+        let (typed, rest) = (self.buffer.slice(range.start..head), self.buffer.slice(head..range.end));
+        let place = |sel: &Selection| {
+            let (at, back, past) = (sel.head, head - range.start, range.end - head);
+            if !sel.is_empty() || at < back || self.buffer.slice(at - back..at) != typed {
+                return sel.range();
+            }
+            let same = self.buffer.slice(at..at + past) == rest;
+            at - back..if same { at + past } else { at }
+        };
+        // What to replace, with what, and the caret it is for.
+        let names = before.iter().enumerate().map(|(i, s)| (place(s), made.text.as_str(), Some(i)));
+        let mut edits: Vec<(Range<usize>, &str, Option<usize>)> = names.collect();
+        let extra = self.changes(extra);
+        edits.extend(extra.iter().map(|(at, text)| (at.clone(), text.as_str(), None)));
+        edits.sort_by_key(|e| (e.0.start, e.0.end, e.2.is_some()));
+        if edits.windows(2).any(|w| w[0].0.end > w[1].0.start) {
+            edits.retain(|e| e.2 == Some(0));
+        }
+        let inside = !self.stops.is_empty() && self.template.contains(&head);
+        self.buffer.seal();
+        self.buffer.begin(&before);
+        let mut result = Ok(());
+        for (at, text, _) in edits.iter().rev() {
+            let caret = Selection::caret(at.start);
+            result = result.and_then(|()| self.buffer.replace(at.clone(), text, EditKind::Other, caret, caret));
+        }
+        let len = made.text.chars().count();
+        let stop = made.stops.first().filter(|_| !finish).cloned().unwrap_or(len..len);
+        // Where each name ended up, by caret.
+        let mut starts = Vec::new();
+        let mut shift = 0isize;
+        for (at, text, caret) in &edits {
+            starts.extend(caret.map(|i| (i, at.start.saturating_add_signed(shift))));
+            shift += text.chars().count() as isize - at.len() as isize;
+        }
+        starts.sort_unstable();
+        let sels: Vec<Selection> = starts.iter().map(|s| Selection::new(s.1 + stop.start, s.1 + stop.end)).collect();
+        self.set_carets(&sels);
+        self.buffer.finish(&sels);
+        self.buffer.seal();
+        self.after_move(false);
+        self.sync();
+        let start = starts.first().map_or(0, |s| s.1);
+        if !inside {
+            self.stops.clear();
+            self.template = start..start + len;
+        }
+        if !finish && self.more.is_empty() {
+            let next = made.stops.iter().skip(1).map(|s| start + s.start..start + s.end);
+            self.stops.splice(0..0, next);
+        }
+        result.err().map(|e| e.to_string())
+    }
+
+    /// Add the import for a name that was just completed on `line`, as part of that undo step.
+    pub fn add_import(&mut self, edits: &[(Span, String)], line: usize) {
+        if edits.is_empty() || edits.iter().any(|e| e.0.1 > (line as u32, 0)) {
+            return;
+        }
+        let mut changes = self.changes(edits);
+        changes.sort_by_key(|c| c.0.start);
+        let mut sels = self.carets();
+        self.buffer.begin(&sels);
+        for (at, text) in changes.iter().rev() {
+            let caret = Selection::caret(at.start);
+            if self.buffer.replace(at.clone(), text, EditKind::Other, caret, caret).is_ok() {
+                let by = text.chars().count() as isize - at.len() as isize;
+                let moved = |p: usize| if p >= at.end { p.saturating_add_signed(by) } else { p };
+                sels = sels.iter().map(|s| Selection::new(moved(s.anchor), moved(s.head))).collect();
+            }
+        }
+        self.set_carets(&sels);
+        self.buffer.finish(&sels);
+        self.buffer.join();
+        self.after_move(false);
+        self.sync();
+    }
+
+    /// Go to the next place in what was completed. Not from the start of a line, where Tab indents.
+    fn next_stop(&mut self) -> bool {
+        let at = self.sel.range();
+        if self.stops.is_empty() || !self.more.is_empty() || at.start < self.template.start || at.end > self.template.end {
+            self.stops.clear();
+            return false;
+        }
+        let (line, col) = cursor::line_col(&self.buffer, at.start);
+        if at.is_empty() && col <= cursor::first_non_blank(&self.buffer, line) {
+            return false;
+        }
+        let stop = self.stops.remove(0);
+        self.sel = Selection::new(stop.start, stop.end);
+        self.buffer.seal();
+        self.after_move(false);
+        true
+    }
+
     pub fn set_problems(&mut self, list: Vec<Problem>) {
         let placed = list.into_iter().map(|q| {
             let start = self.place(q.start);
@@ -1102,6 +1266,7 @@ impl Doc {
 
     /// Undo or redo, restoring the selection from that step.
     pub fn undo(&mut self, redo: bool) {
+        self.stops.clear();
         let sel = if redo { self.buffer.redo_all() } else { self.buffer.undo_all() };
         if let Some(sels) = sel {
             self.set_carets(&sels);
@@ -1185,8 +1350,19 @@ pub struct Outcome {
 
 /// Draw `doc` in the rest of `ui` and apply this frame's input to it. With `blocked` a dialog is
 /// open and the keyboard belongs to it; `main` is the side that gets it back. `matches` are the search
-/// results to highlight, in order.
-pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matches: &[Range<usize>], blocked: bool, main: bool) -> Outcome {
+/// results to highlight, in order. `list` completes names in the main side, and `guides` shows indent lines.
+#[expect(clippy::too_many_arguments)]
+pub fn show(
+    ui: &mut Ui,
+    doc: &mut Doc,
+    p: &Palette,
+    clip: &mut LineClip,
+    list: &mut Complete,
+    matches: &[Range<usize>],
+    guides: bool,
+    blocked: bool,
+    main: bool,
+) -> Outcome {
     let mut out = Outcome::default();
     let id = egui::Id::unique("code-editor").with(doc.side);
     let window_focused = ui.input(|i| i.focused);
@@ -1222,8 +1398,13 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                 },
             )
         });
-        keyboard(ui, doc, clip, &mut out);
+        keyboard(ui, doc, clip, list, &mut out);
     }
+    if main && (blocked || !window_focused || ui.memory(|m| m.focused().is_some_and(|f| f != id))) {
+        list.close();
+    }
+    // Where the name being completed starts.
+    let mut name = None;
 
     let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
     let area = ui.available_rect_before_wrap();
@@ -1379,7 +1560,14 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
         doc.update_pair();
         let pointer = ui.input(|i| i.pointer.hover_pos());
         let mut under_pointer: Vec<&Problem> = Vec::new();
-        for (row, index) in range.clone().zip(shown_lines) {
+        let guides = if guides {
+            guides::columns(doc.buffer.rope(), &shown_lines, TAB_COLUMNS)
+        } else {
+            Vec::new()
+        };
+        let around = shown_lines.iter().position(|l| *l == caret_line);
+        let around = around.and_then(|row| guides::current(&guides, row));
+        for (at, (row, index)) in range.clone().zip(shown_lines).enumerate() {
             let row = Rect::from_min_size(pos2(rows.left(), line0_y + row as f32 * LINE_H), vec2(width, LINE_H));
             let y = row.center().y;
             let view = doc.view(&painter, index, &visible, p, &mono);
@@ -1412,6 +1600,12 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                 if !sel.is_empty() && sel.start < next && sel.end > start {
                     painter.rect_filled(span(&sel), 0.0, p.select);
                 }
+            }
+            for col in guides.get(at).into_iter().flatten() {
+                let current = around.as_ref().is_some_and(|(rows, c)| c == col && rows.contains(&at));
+                let color = if current { p.line_number.gamma_multiply(0.7) } else { p.line_soft };
+                let x = painter.round_to_pixel_center(text_left + *col as f32 * view.advance);
+                painter.vline(x, row.y_range(), Stroke::new(1.0, color));
             }
             for m in on_line {
                 let color = if *m == sel_range { p.indicator } else { p.indicator.gamma_multiply(0.45) };
@@ -1472,6 +1666,10 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
                     let x = text_left + view.x((caret.head - start).min(len));
                     painter.rect_filled(Rect::from_min_size(pos2(x - 1.0, y - 9.0), vec2(2.0, 18.0)), 0.0, p.caret);
                 }
+            }
+            if current && main && clip_rect.y_range().contains(y) {
+                let x = list.column().map(|col| text_left + view.x(col));
+                name = x.map(|x| Rect::from_x_y_ranges(x..=x, row.y_range()));
             }
             if current && caret_on {
                 let col = cursor::line_col(&doc.buffer, doc.sel.head).1;
@@ -1549,6 +1747,9 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, p: &Palette, clip: &mut LineClip, matche
     doc.view = output.inner_rect.size();
     problem_strip(ui, doc, p, output.inner_rect);
     color_picker(ui, doc, id, &mut out);
+    if main {
+        list.show(ui, doc, p, name, &mut out.error);
+    }
     out.focused = ui.memory(|m| m.has_focus(id));
     out
 }
@@ -1664,13 +1865,19 @@ fn reveal_offset(ui: &Ui, doc: &Doc, p: &Palette, mono: &egui::FontId) -> Vec2 {
     off
 }
 
-fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, out: &mut Outcome) {
+fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, list: &mut Complete, out: &mut Outcome) {
     let events = ui.input(|i| i.events.clone());
     let page = ((doc.view.y / LINE_H).floor() as isize - 1).max(1);
     for event in events {
         match event {
             Event::Text(text) if !text.chars().any(char::is_control) => {
+                if let Some(c) = text.chars().next() {
+                    list.finish(doc, c, &mut out.error);
+                }
                 out.error = doc.edit(|b, s, _| ops::type_text(b, s, &text)).or(out.error.take());
+                if let Some(c) = text.chars().last() {
+                    list.typed(doc, c);
+                }
             }
             Event::Ime(egui::ImeEvent::Commit(text)) if !text.is_empty() => {
                 out.error = doc.edit(|b, s, _| ops::type_text(b, s, &text)).or(out.error.take());
@@ -1704,6 +1911,9 @@ fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, out: &mut Outcome) 
                     })
                     .or(out.error.take());
             }
+            Event::Key {
+                key, pressed: true, modifiers, ..
+            } if list.key(doc, key, modifiers, &mut out.error) => {}
             Event::Key {
                 key, pressed: true, modifiers, ..
             } => key_press(doc, key, modifiers, page, out),
@@ -1765,6 +1975,7 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
         Key::Home => doc.travel(shift, |d, s, _| if word { 0 } else { cursor::home(&d.buffer, s.head) }),
         Key::End => doc.travel(shift, |d, s, _| if word { d.buffer.len_chars() } else { cursor::end(&d.buffer, s.head) }),
         Key::Escape => {
+            doc.stops.clear();
             // First back to one caret, then to no selection.
             if !doc.more.is_empty() {
                 doc.more.clear();
@@ -1777,6 +1988,7 @@ fn key_press(doc: &mut Doc, key: Key, m: Modifiers, page: isize, out: &mut Outco
         Key::Backspace => err = doc.edit(|b, s, o| ops::backspace(b, s, o, word)),
         Key::Delete => err = doc.edit(|b, s, _| ops::delete(b, s, word)),
         Key::Tab if shift => err = doc.edit_each(true, ops::outdent),
+        Key::Tab if doc.next_stop() => {}
         Key::Tab => err = doc.edit_each(doc.carets().iter().any(|s| !s.is_empty()), ops::indent),
         _ => {}
     }
@@ -2224,7 +2436,7 @@ mod tests {
                 };
                 let start = Instant::now();
                 let mut out = ctx.run_ui(input, |ui| {
-                    show(ui, doc, &codecraft_theme::DARK, &mut clip, &[], false, true);
+                    show(ui, doc, &codecraft_theme::DARK, &mut clip, &mut Complete::default(), &[], true, false, true);
                 });
                 let took = start.elapsed();
                 out.textures_delta.clear();

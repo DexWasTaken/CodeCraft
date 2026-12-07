@@ -18,6 +18,7 @@ pub enum Section {
     #[default]
     Projects,
     Appearance,
+    Editor,
     Languages,
     New,
     Clone,
@@ -161,6 +162,7 @@ impl Welcome {
             for (section, name, icon) in [
                 (Section::Projects, "Projects", Icon::Folder),
                 (Section::Appearance, "Appearance", Icon::Roller),
+                (Section::Editor, "Editor", Icon::FileText),
                 (Section::Languages, "Languages", Icon::FileCode),
             ] {
                 if item(ui, p, radius, name, self.section == section, |ui, at| icons::paint(ui, icon, at, 16.0, p.muted)) {

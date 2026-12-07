@@ -79,6 +79,11 @@ impl Lang {
         }
     }
 
+    /// The words the language itself has.
+    pub fn words(self) -> impl Iterator<Item = &'static str> {
+        self.keywords().iter().chain(self.constants()).copied()
+    }
+
     fn keywords(self) -> &'static [&'static str] {
         match self {
             Lang::TypeScript | Lang::Tsx | Lang::JavaScript => &[

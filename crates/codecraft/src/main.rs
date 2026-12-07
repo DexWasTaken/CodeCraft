@@ -6,16 +6,20 @@
 mod appearance;
 mod colors;
 mod commands;
+mod complete;
 mod create;
 mod editor;
 mod find;
+mod fit;
 mod git;
+mod guides;
 mod history;
 mod icons;
 mod index;
 mod languages;
 mod layout;
 mod look;
+mod options;
 mod problems;
 mod recent;
 mod results;
@@ -23,10 +27,12 @@ mod script;
 mod search;
 mod servers;
 mod setup;
+mod snippet;
 mod start;
 mod tree;
 mod watch;
 mod welcome;
+mod words;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -165,6 +171,7 @@ struct App {
     tree: tree::Node,
     tabs: Vec<editor::Doc>,
     clip: editor::LineClip,
+    complete: complete::Complete,
     find: find::Find,
     history: history::History,
     search: search::Search,
@@ -215,8 +222,8 @@ struct App {
     gap: i8,
     /// The Settings tab, after the files. It shows while no file is active.
     page: Option<appearance::Page>,
-    /// It is at Languages, not at Appearance.
-    languages: bool,
+    /// Which of its pages shows.
+    page_at: welcome::Section,
     show_project: bool,
     show_outline: bool,
     show_bottom: bool,
@@ -298,6 +305,7 @@ impl App {
             tree,
             tabs: Vec::new(),
             clip: editor::LineClip::default(),
+            complete: complete::Complete::default(),
             find: find::Find::default(),
             history: history::History::new(store.dir().map(|d| d.join("history"))),
             search: search::Search::default(),
@@ -320,7 +328,7 @@ impl App {
             look,
             store,
             page: None,
-            languages: false,
+            page_at: welcome::Section::Appearance,
             applied: None,
             gap: 0,
             show_project: true,
@@ -597,6 +605,7 @@ impl App {
                 | Command::Clone
                 | Command::NewWindow
                 | Command::Appearance
+                | Command::EditorPage
                 | Command::Languages
                 | Command::ZoomIn
                 | Command::ZoomOut
@@ -688,11 +697,18 @@ impl App {
             Command::Problems => self.show_window(Bottom::Problems),
             Command::Git => self.show_window(Bottom::Git),
             Command::History => self.show_window(Bottom::History),
-            Command::Appearance => self.open_page(false),
-            Command::Languages => self.open_page(true),
+            Command::Appearance => self.open_page(welcome::Section::Appearance),
+            Command::EditorPage => self.open_page(welcome::Section::Editor),
+            Command::Languages => self.open_page(welcome::Section::Languages),
             Command::ZoomIn => egui::gui_zoom::zoom_in(ctx),
             Command::ZoomOut => egui::gui_zoom::zoom_out(ctx),
             Command::ZoomReset => ctx.set_zoom_factor(1.0),
+            Command::Complete => {
+                if let Some(doc) = doc {
+                    self.complete.request(doc);
+                    ctx.request_repaint();
+                }
+            }
             Command::Edit(edit) => {
                 if let Some(error) = doc.and_then(|d| d.run(edit)) {
                     self.error = Some(error);
@@ -712,7 +728,7 @@ impl App {
         let look = if self.at_welcome() {
             self.welcome.section == welcome::Section::Languages
         } else {
-            self.languages && self.page.is_some() && self.active.is_none()
+            self.page_at == welcome::Section::Languages && self.page.is_some() && self.active.is_none()
         };
         if look && !self.servers.look {
             // The page has just been drawn without knowing anything.
@@ -728,6 +744,8 @@ impl App {
         if let Some(note) = note {
             self.say(note);
         }
+        let doc = self.active.and_then(|i| self.tabs.get_mut(i));
+        self.complete.tick(doc, &mut self.servers, &self.index, ctx);
     }
 
     /// Show the active file a second time on the right, or go back to one view.
@@ -779,15 +797,15 @@ impl App {
         }
     }
 
-    fn open_page(&mut self, languages: bool) {
+    /// Open a page of the settings.
+    fn open_page(&mut self, at: welcome::Section) {
         if !self.in_use() {
-            let pages = [welcome::Section::Appearance, welcome::Section::Languages];
-            self.welcome.section = pages[usize::from(languages)];
+            self.welcome.section = at;
             return;
         }
         self.leave_welcome();
         self.page.get_or_insert_default();
-        self.languages = languages;
+        self.page_at = at;
         self.active = None;
     }
 
@@ -1095,6 +1113,7 @@ impl App {
         egui::CentralPanel::default().frame(self.island(p.editor)).show(ui, |ui| match section {
             // These have their own margins.
             Section::Appearance => self.welcome.look.show(ui, &mut self.look, &p, self.store.dir()),
+            Section::Editor => options::show(ui, &mut self.look, &p),
             Section::Languages => self.languages_page(ui),
             _ => {
                 Frame::new().inner_margin(Margin::symmetric(28, 22)).show(ui, |ui| {
@@ -1332,6 +1351,7 @@ impl App {
             && !self.results.focused
             && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
             && !doc.picker_open()
+            && !self.complete.is_open()
             && !egui::Popup::is_any_open(ctx)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -1511,7 +1531,7 @@ impl eframe::App for App {
         if !ui.input(|i| i.pointer.any_down())
             && let Err(e) = self.store.sync(&self.look)
         {
-            self.error = Some(format!("Couldn't save the appearance settings: {e}"));
+            self.error = Some(format!("Couldn't save the settings: {e}"));
         }
         let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         if focused && !self.focused {
@@ -1731,8 +1751,8 @@ impl App {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings: appearance and languages", Tone::Normal).clicked() {
-                    self.open_page(self.languages);
+                if icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings", Tone::Normal).clicked() {
+                    self.open_page(self.page_at);
                 }
                 let tip = commands::tip("Find anything", Command::FindAnything);
                 if icons::icon_button(ui, &p, r, 30.0, Icon::Search, &tip, Tone::Normal).clicked() {
@@ -1827,7 +1847,7 @@ impl App {
         if self.menu_row(ui, None, "More…", false, |ui, right, y| {
             icons::paint(ui, Icon::ChevR, pos2(right - 7.0, y), 14.0, p.muted)
         }) {
-            self.open_page(false);
+            self.open_page(welcome::Section::Appearance);
             ui.close();
         }
     }
@@ -2396,12 +2416,13 @@ impl App {
         }
         if show_languages {
             self.leave();
-            self.open_page(true);
+            self.open_page(welcome::Section::Languages);
         }
     }
 
-    /// The Settings tab: its two pages, and buttons to switch between them.
+    /// The Settings tab: its pages, and buttons to switch between them.
     fn settings(&mut self, ui: &mut Ui) {
+        use welcome::Section;
         let p = self.palette;
         Frame::new()
             .inner_margin(Margin {
@@ -2413,20 +2434,28 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    for (name, languages) in [("Appearance", false), ("Languages", true)] {
-                        let fill = if self.languages == languages { p.select } else { p.panel };
+                    for (name, at) in [
+                        ("Appearance", Section::Appearance),
+                        ("Editor", Section::Editor),
+                        ("Languages", Section::Languages),
+                    ] {
+                        let fill = if self.page_at == at { p.select } else { p.panel };
                         let button = ui.add(appearance::plain_button(&p, name).fill(fill));
-                        button.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, self.languages == languages, name));
+                        button.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, self.page_at == at, name));
                         if button.clicked() {
-                            self.languages = languages;
+                            self.page_at = at;
                         }
                     }
                 });
             });
-        if self.languages {
-            self.languages_page(ui);
-        } else if let Some(page) = &mut self.page {
-            page.show(ui, &mut self.look, &p, self.store.dir());
+        match self.page_at {
+            Section::Languages => self.languages_page(ui),
+            Section::Editor => options::show(ui, &mut self.look, &p),
+            _ => {
+                if let Some(page) = &mut self.page {
+                    page.show(ui, &mut self.look, &p, self.store.dir());
+                }
+            }
         }
     }
 
@@ -2551,7 +2580,7 @@ impl App {
             }
         }
         let matches = if main { self.find.shown() } else { &[] };
-        let outcome = editor::show(ui, tab, &p, &mut self.clip, matches, blocked, main);
+        let outcome = editor::show(ui, tab, &p, &mut self.clip, &mut self.complete, matches, self.look.indent_lines, blocked, main);
         if outcome.error.is_some() {
             self.error = outcome.error;
         }
@@ -2734,7 +2763,7 @@ impl App {
                 }
                 self.show_tab(i);
             }
-            Some(_) => self.open_page(self.languages),
+            Some(_) => self.open_page(self.page_at),
             None => {}
         }
         match close {
