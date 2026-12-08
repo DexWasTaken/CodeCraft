@@ -1,10 +1,12 @@
-//! Read-only Git facts for the window: branch, changed files and per-line changes.
+//! Git facts for the window: branch, changed files and per-line changes.
 //! Runs the `git` command line; a folder that isn't a repository simply has no Git facts. This happens by
 //! itself, so in a folder that isn't trusted nothing from the repository's own settings may run.
+//! The one thing it writes is that a file moved (`moved`), with the same care.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::RwLock;
 
 /// The folders the user trusts, as Git also reads files outside the project.
@@ -340,13 +342,75 @@ fn native(path: &str) -> PathBuf {
     PathBuf::from(path.replace('/', std::path::MAIN_SEPARATOR_STR))
 }
 
-/// Ask Git something without changing anything.
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+/// Tell Git that the file or folder `old` is now `new`, so that a commit takes the whole move. Only the
+/// index changes: nothing is added, and what Git doesn't keep stays that way.
+pub fn moved(old: &Path, new: &Path) -> Result<(), String> {
+    // The folder it was in and the one it is in now, as Git names them. Both are there.
+    let place = |path: &Path| {
+        let out = git(path.parent()?, &["rev-parse", "--show-toplevel", "--show-prefix"])?;
+        let mut lines = out.lines();
+        let (top, prefix) = (lines.next()?, lines.next().unwrap_or_default());
+        Some((native(top), format!("{prefix}{}", path.file_name()?.to_string_lossy())))
+    };
+    let (Some((top, was)), Some((other, now))) = (place(old), place(new)) else {
+        return Ok(());
+    };
+    if top != other {
+        return Ok(());
+    }
+    let kept = git(&top, &["--literal-pathspecs", "ls-files", "--stage", "-z", "--", &was]).unwrap_or_default();
+    let input = index_moves(&kept, &was, &now)?;
+    if input.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = command(&top);
+    cmd.args(["update-index", "-z", "--index-info"]).stdin(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    if out.status.success() { Ok(()) } else { Err(said) }
+}
+
+/// What `update-index --index-info` has to hear to move the entries that `ls-files --stage` listed.
+fn index_moves(kept: &str, was: &str, now: &str) -> Result<String, String> {
+    let (mut gone, mut come) = (String::new(), String::new());
+    for entry in kept.split('\0').filter(|e| !e.is_empty()) {
+        let Some((about, path)) = entry.split_once('\t') else { continue };
+        let mut about = about.split(' ');
+        let (Some(mode), Some(hash), Some(stage)) = (about.next(), about.next(), about.next()) else {
+            continue;
+        };
+        let Some(rest) = path.strip_prefix(was).filter(|r| r.is_empty() || r.starts_with('/')) else {
+            continue;
+        };
+        if stage != "0" {
+            return Err(format!("{path} has a merge conflict."));
+        }
+        // A repository inside this one stays as it is: moving it takes more than its entry.
+        if mode != "160000" {
+            gone.push_str(&format!("0 {}\t{path}\0", "0".repeat(hash.len())));
+            come.push_str(&format!("{mode} {hash}\t{now}{rest}\0"));
+        }
+    }
+    // All the old ones first, as a new name can differ only in its letters.
+    Ok(gone + &come)
+}
+
+/// A Git command that runs nothing of a repository that isn't trusted.
+fn command(dir: &Path) -> Command {
     let mut cmd = reader(dir);
     if !is_trusted(dir) {
         harmless(&mut cmd, dir);
     }
-    said(cmd.args(args))
+    cmd
+}
+
+/// Ask Git something without changing anything.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    said(command(dir).args(args))
 }
 
 fn reader(dir: &Path) -> Command {
@@ -468,5 +532,35 @@ mod tests {
         let _ = reader(&dir).arg("status").output();
         assert!(dir.join("ran").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_move_is_told_to_git_without_running_anything() {
+        let dir = std::env::temp_dir().join(format!("codecraft-git-moved-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("old [1]")).unwrap();
+        let run = |args: &[&str]| assert!(reader(&dir).args(args).output().unwrap().status.success(), "{args:?}");
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join("old [1]").join("a.txt"), "one\n").unwrap();
+        run(&["add", "."]);
+        run(&["-c", "commit.gpgSign=false", "commit", "-q", "-m", "one"]);
+        run(&["config", "core.fsmonitor", "touch ran; false"]);
+        std::fs::write(dir.join(".git/hooks/post-index-change"), "#!/bin/sh\ntouch ran\n").unwrap();
+        std::fs::write(dir.join("old [1]").join("new.txt"), "two\n").unwrap();
+        std::fs::rename(dir.join("old [1]"), dir.join("new")).unwrap();
+        moved(&dir.join("old [1]"), &dir.join("new")).unwrap();
+        assert!(!dir.join("ran").exists());
+        let status = said(command(&dir).args(["status", "--porcelain", "-uall", "--no-renames"])).unwrap();
+        // The file Git didn't keep is still new.
+        assert_eq!(status, "A  new/a.txt\nD  \"old [1]/a.txt\"\n?? new/new.txt\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_entries_of_what_moved_are_moved() {
+        let kept = "100644 ab 0\ta\x00100755 cd 0\ta/b\x00100644 ef 0\tab\x00";
+        assert_eq!(index_moves(kept, "a", "z").unwrap(), "0 00\ta\x000 00\ta/b\x00100644 ab\tz\x00100755 cd\tz/b\0");
+        assert!(index_moves("100644 ab 2\ta\0", "a", "z").is_err());
     }
 }

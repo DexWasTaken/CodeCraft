@@ -28,7 +28,11 @@ impl App {
         change(&mut self.tools);
         let terminal = had && self.tools.shown(slot).is_none() && !self.tools.is_open(Tool::Terminal);
         let run = (self.runs.console.had_focus && !self.tools.is_open(Tool::Run)) || (self.debugs.console.had_focus && !self.tools.is_open(Tool::Debug));
-        if (terminal || run)
+        let tree = self.explorer.had_focus && !self.tools.is_open(Tool::Project);
+        if tree {
+            self.explorer.let_go();
+        }
+        if (terminal || run || tree)
             && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
         {
             doc.focus = true;

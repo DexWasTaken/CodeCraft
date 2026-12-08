@@ -94,6 +94,20 @@ impl Changes {
         vec![step]
     }
 
+    /// A file or folder got another name or place. Changes to what is in it can still be undone together.
+    pub fn moved(&mut self, old: &Path, new: &Path) {
+        for part in self.list.iter_mut().flat_map(|c| &mut c.parts) {
+            if let Some(path) = crate::files::follow(&part.file.path, old, new) {
+                part.file.path = path;
+            }
+        }
+        if let Some(asking) = &mut self.asking
+            && let Some(path) = crate::files::follow(&asking.path, old, new)
+        {
+            asking.path = path;
+        }
+    }
+
     /// The tab of a file was closed, and its undo steps went with it.
     pub fn closed(&mut self, path: &Path) {
         for part in self.list.iter_mut().flat_map(|c| &mut c.parts).filter(|p| p.file.path == path) {

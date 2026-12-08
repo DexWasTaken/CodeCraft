@@ -21,6 +21,7 @@ mod dock;
 mod docs;
 mod editor;
 mod edits;
+mod files;
 mod find;
 mod fit;
 mod fixes;
@@ -36,6 +37,7 @@ mod launch;
 mod layout;
 mod links;
 mod look;
+mod manage;
 mod media;
 mod new;
 mod options;
@@ -246,6 +248,8 @@ struct App {
     setup_editor: Option<setups::Editor>,
     /// A file or folder that is being made.
     new: Option<new::New>,
+    /// What the project tree does with files, and its keyboard.
+    explorer: manage::Explorer,
     sessions: session::Store,
     session_at: Instant,
     /// The folder was only just opened. What is slow starts once the window has been drawn.
@@ -388,6 +392,7 @@ impl App {
             setups: setups::Setups::load(store.dir(), &root),
             setup_editor: None,
             new: None,
+            explorer: manage::Explorer::default(),
             // What `CODECRAFT_OPEN` shows isn't from last time, and isn't kept.
             sessions: session::Store::new(store.dir().filter(|_| std::env::var_os("CODECRAFT_OPEN").is_none()).map(|d| d.join("sessions"))),
             session_at: Instant::now(),
@@ -492,6 +497,7 @@ impl App {
 
     /// Show a file, and remember where the user was.
     fn open(&mut self, path: &Path) {
+        self.explorer.let_go();
         self.leave_welcome();
         if self.active.and_then(|i| self.tabs.get(i)).is_some_and(|t| t.path() != Some(path)) {
             self.leave();
@@ -521,6 +527,7 @@ impl App {
     }
 
     fn visit(&mut self, path: &Path, line: usize, col: usize) {
+        self.explorer.let_go();
         self.show_file(path);
         if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)).filter(|t| t.path() == Some(path)) {
             doc.go_to(line, col);
@@ -970,6 +977,7 @@ impl App {
         if self.at_welcome() && !anywhere {
             return;
         }
+        let in_tree = self.in_tree(ctx);
         let doc = self.active.and_then(|i| self.tabs.get_mut(i));
         match command {
             Command::FindAnything => {
@@ -992,6 +1000,7 @@ impl App {
             }
             Command::Fixes => self.quick_fixes(ctx),
             Command::Format => self.format(ctx),
+            Command::Rename if in_tree => self.rename_picked(ctx),
             Command::Rename => self.start_rename(ctx),
             Command::CloseTab if self.runs.focused() => self.runs.close_active(),
             Command::CloseTab if self.debugs.focused() => self.debugs.close_active(),
@@ -1059,7 +1068,7 @@ impl App {
             Command::Split => self.toggle_split(),
             Command::Layout(layout) => self.set_layout(layout),
             Command::SwitchSide => self.next_view(),
-            Command::Project => self.toggle_window(Tool::Project),
+            Command::Project => self.toggle_project(ctx),
             Command::Outline => self.toggle_window(Tool::Outline),
             Command::HideTools => self.change_tools(tools::Tools::toggle_all),
             Command::ResetTools => self.change_tools(tools::Tools::reset),
@@ -1650,6 +1659,7 @@ impl App {
         self.setups = setups::Setups::load(self.store.dir(), &root);
         self.setup_editor = None;
         self.new = None;
+        self.explorer = manage::Explorer::default();
         self.fresh = true;
         self.search = search::Search::default();
         self.index = index::Index::new(&root, self.store.dir().map(|d| d.join("index")), ctx);
@@ -1698,6 +1708,7 @@ impl App {
             || self.debugs.asking().is_some()
             || self.setup_editor.is_some()
             || self.new.is_some()
+            || self.explorer.is_asking()
             || self.changes.is_asking()
             || self.rename.as_ref().is_some_and(rename::Rename::is_open)
             || self.pending_close.is_some()
@@ -1831,6 +1842,7 @@ impl App {
             && !terminal
             && !self.runs.focused()
             && !self.debugs.focused()
+            && !self.in_tree(ctx)
             && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
             && !doc.picker_open()
             && !self.complete.is_open()
@@ -2106,6 +2118,7 @@ impl eframe::App for App {
             .frame(Frame::new().fill(p.shell).inner_margin(Margin::symmetric(8, 0)))
             .show_separator_line(square)
             .show(ui, |ui| self.status(ui));
+        self.tick_tree(ui.ctx());
         self.dock(ui);
         self.tick_changes(ui.ctx());
         self.show_fixes(ui.ctx());
@@ -2113,6 +2126,7 @@ impl eframe::App for App {
         self.find_anything(ui.ctx());
         self.setups_dialog(ui.ctx());
         self.new_dialog(ui.ctx());
+        self.tree_dialog(ui.ctx());
         self.changes_dialog(ui.ctx());
         self.git_dialog(ui.ctx());
         self.running_dialog(ui.ctx());
@@ -2460,31 +2474,7 @@ impl App {
             });
             return;
         }
-        let mut act = None;
-        let selected = self.active.and_then(|i| self.tabs.get(i)).and_then(|t| t.buffer.path().map(Path::to_path_buf));
-        let hint = home_relative(&self.root);
-        let look = tree::Look {
-            p: &p,
-            repo: self.repo.as_ref(),
-            selected: selected.as_deref(),
-            pill: self.look.corners.pills(),
-            root_hint: &hint,
-        };
-        // The room below the rows stands for the project folder.
-        let below = ui.interact(ui.available_rect_before_wrap(), ui.scope_id().with("below"), egui::Sense::click());
-        below.context_menu(|ui| act = new::menu(ui, &p, &self.root, true));
-        egui::ScrollArea::both().id_salt("project").auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(2.0);
-            self.tree.show(ui, &look, 0, &mut act);
-            // Keeps the last row clear of the scroll bar.
-            ui.add_space(32.0);
-        });
-        match act {
-            Some(new::Act::Open(path)) => self.open(&path),
-            Some(new::Act::New(new)) => self.new = Some(new),
-            None => {}
-        }
+        self.project_tree(ui);
     }
 
     /// The active file's classes, functions and methods; a click jumps there.
@@ -2827,6 +2817,8 @@ impl App {
         let p = self.palette;
         let root = self.root.clone();
         let blocked = self.dialog_open();
+        // After a dialog the keyboard goes back to a terminal, a program or the tree, when it was there.
+        let held = self.terminals.console.had_focus || self.runs.console.had_focus || self.debugs.console.had_focus || self.explorer.had_focus;
         let small = self.radii().small;
         let main = side == self.side;
         let Some(tab) = self.tabs.get_mut(index) else { return };
@@ -2859,7 +2851,7 @@ impl App {
             let id = editor::view_id(side);
             let wanted = tab.focus;
             let focused = editor::take_keyboard(ui, tab, id, blocked, main);
-            if blocked && (self.terminals.console.had_focus || self.runs.console.had_focus || self.debugs.console.had_focus) {
+            if blocked && held {
                 tab.focus = wanted;
             }
             media.show(ui, &p, tab.path().unwrap_or(Path::new("")), small, id, focused && !blocked, blocked);
@@ -2918,8 +2910,7 @@ impl App {
             tab.close_diff();
             tab.focus = main;
         }
-        // After a dialog, the keyboard goes back to the terminal or program when it was there.
-        if blocked && (self.terminals.console.had_focus || self.runs.console.had_focus || self.debugs.console.had_focus) {
+        if blocked && held {
             tab.focus = wanted;
         }
         let test = outcome.test.and_then(|i| Some((tab.path()?.to_path_buf(), tab.tests.get(i)?.names.clone())));

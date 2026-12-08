@@ -1,13 +1,15 @@
-//! New files and folders: the menu in the project tree, and the window that asks for a name.
+//! New files and folders: the window that asks for a name. Also the right-click menu of the project tree.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use codecraft_theme::{Corners, Palette};
-use egui::{Align2, Key, Modifiers, Rect, RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2};
+use egui::{Align2, Color32, Key, Modifiers, Rect, RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2};
 
 use crate::App;
+use crate::commands::{self, Command};
 use crate::icons::{self, Icon};
+use crate::manage::Todo;
 
 /// What a new file can be, with how its name ends.
 const KINDS: [(&str, &str); 11] = [
@@ -33,11 +35,15 @@ const WIDTH: f32 = 480.0;
 const TYPE_W: f32 = 180.0;
 const FIELD_H: f32 = 34.0;
 const ROW_H: f32 = 28.0;
+const MENU_W: f32 = 240.0;
 
 /// What was asked for in the tree.
 pub enum Act {
-    Open(PathBuf),
+    /// Show a file. With `true` the keyboard goes to it.
+    Open(PathBuf, bool),
     New(New),
+    /// Do something with a file or folder.
+    File(Todo, PathBuf),
 }
 
 /// A file or folder that has no name yet.
@@ -71,7 +77,7 @@ fn kind_of(name: &str) -> Option<usize> {
 }
 
 /// What is wrong with a name. It can have folders in it.
-fn trouble(name: &str) -> Option<&'static str> {
+pub fn trouble(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return Some("Type a name first.");
     }
@@ -91,36 +97,76 @@ fn trouble(name: &str) -> Option<&'static str> {
     None
 }
 
-/// New file and New folder, for a right click on `path`.
-pub fn menu(ui: &mut Ui, p: &Palette, path: &Path, dir: bool) -> Option<Act> {
+/// A line of the menu below New: what it does, its icon, name and keys, and whether it can be done.
+type Item<'a> = (Todo, Option<Icon>, &'a str, &'a str, bool);
+
+/// The menu for a right click on `path`. The project folder itself, the `root`, can't be cut, renamed or
+/// deleted. `paste` says that there is something to paste, and `many` that the click was on one of several
+/// picked rows, so that what takes only one is off.
+pub fn menu(ui: &mut Ui, p: &Palette, path: &Path, dir: bool, root: bool, paste: bool, many: bool) -> Option<Act> {
     let mut act = None;
-    ui.set_width(180.0);
+    ui.set_width(MENU_W);
+    ui.spacing_mut().item_spacing.y = 1.0;
     for (file, icon, label) in [(true, Icon::FilePlus, "New file…"), (false, Icon::FolderPlus, "New folder…")] {
-        if row(ui, p, label, "", false, |ui, at| icons::paint(ui, icon, at, 16.0, p.muted)) {
+        let color = if many { p.faint } else { p.muted };
+        if row(ui, p, label, "", false, !many, |ui, at| icons::paint(ui, icon, at, 16.0, color)) {
             act = Some(Act::New(New::at(path, dir, file)));
+        }
+    }
+    let rename = commands::keys(Command::Rename);
+    let groups: [&[Item]; 3] = [
+        &[
+            (Todo::Cut, Some(Icon::Cut), "Cut", "Ctrl+X", !root),
+            (Todo::Copy, Some(Icon::Copy), "Copy", "Ctrl+C", !root),
+            (Todo::CopyPath, None, "Copy path", "Ctrl+Shift+C", true),
+            (Todo::CopyRelative, None, "Copy relative path", "", !root),
+            (Todo::Paste, Some(Icon::Clipboard), "Paste", "Ctrl+V", paste),
+        ],
+        &[
+            (Todo::Rename, Some(Icon::Pencil), "Rename…", &rename, !root && !many),
+            (Todo::Delete, Some(Icon::Trash), "Delete…", "Delete", !root),
+        ],
+        &[(Todo::Reveal, Some(Icon::External), "Show in Explorer", "", !many)],
+    ];
+    for group in groups {
+        ui.separator();
+        for &(todo, icon, label, keys, on) in group {
+            let color = if on { p.muted } else { p.faint };
+            let paint = |ui: &Ui, at| {
+                if let Some(icon) = icon {
+                    icons::paint(ui, icon, at, 16.0, color);
+                }
+            };
+            if row(ui, p, label, keys, false, on, paint) {
+                act = Some(Act::File(todo, path.to_path_buf()));
+            }
         }
     }
     act
 }
 
-/// A line in a menu. Returns true when it is clicked.
-fn row(ui: &mut Ui, p: &Palette, label: &str, end: &str, on: bool, icon: impl FnOnce(&Ui, egui::Pos2)) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
-    if on || resp.hovered() || resp.has_focus() {
+/// A line in a menu, with `end` at its right. Returns true when it is clicked, which it can't be when it
+/// isn't `enabled`.
+fn row(ui: &mut Ui, p: &Palette, label: &str, end: &str, on: bool, enabled: bool, icon: impl FnOnce(&Ui, egui::Pos2)) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), sense);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, label));
+    if on || (enabled && (resp.hovered() || resp.has_focus())) {
         let fill = if on { p.select } else { p.hover };
         ui.painter().rect_filled(rect, ui.visuals().widgets.hovered.corner_radius, fill);
     }
-    kind_label(ui, p, rect.shrink2(vec2(8.0, 0.0)), label, end, icon);
-    resp.clicked()
+    let colors = if enabled { (p.text, p.muted) } else { (p.faint, p.faint) };
+    kind_label(ui, colors, rect.shrink2(vec2(8.0, 0.0)), label, end, icon);
+    enabled && resp.clicked()
 }
 
-/// An icon with a name on the left, and an ending on the right.
-fn kind_label(ui: &Ui, p: &Palette, rect: Rect, label: &str, end: &str, icon: impl FnOnce(&Ui, egui::Pos2)) {
+/// An icon with a name on the left, and an ending on the right, in these two colours.
+fn kind_label(ui: &Ui, colors: (Color32, Color32), rect: Rect, label: &str, end: &str, icon: impl FnOnce(&Ui, egui::Pos2)) {
     let (y, font) = (rect.center().y, icons::ui_font(13.0));
     icon(ui, pos2(rect.left() + 8.0, y));
-    ui.painter().text(pos2(rect.left() + 25.0, y), Align2::LEFT_CENTER, label, font.clone(), p.text);
-    ui.painter().text(rect.right_center(), Align2::RIGHT_CENTER, end, font, p.muted);
+    ui.painter()
+        .text(pos2(rect.left() + 25.0, y), Align2::LEFT_CENTER, label, font.clone(), colors.0);
+    ui.painter().text(rect.right_center(), Align2::RIGHT_CENTER, end, font, colors.1);
 }
 
 fn badge(ui: &Ui, p: &Palette, kind: usize, at: egui::Pos2) {
@@ -175,7 +221,7 @@ impl New {
             return Err(wrong.to_owned());
         }
         let path = name.split(['/', '\\']).fold(self.folder.clone(), |path, part| path.join(part));
-        let there = || format!("{name} is already exists.");
+        let there = || format!("{name} already exists.");
         if path.symlink_metadata().is_ok() {
             return Err(there());
         }
@@ -284,13 +330,13 @@ impl New {
         }
         ui.painter().vline(rect.left(), rect.y_range(), Stroke::new(1.0, p.line));
         let inner = Rect::from_min_max(rect.min + vec2(10.0, 0.0), rect.max - vec2(30.0, 0.0));
-        kind_label(ui, p, inner, label, end, |ui, at| badge(ui, p, kind, at));
+        kind_label(ui, (p.text, p.muted), inner, label, end, |ui, at| badge(ui, p, kind, at));
         icons::paint(ui, Icon::ChevD, pos2(rect.right() - 16.0, rect.center().y), 14.0, p.muted);
         egui::Popup::menu(&resp).show(|ui| {
             ui.set_width(TYPE_W - 14.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             for (i, (label, end)) in KINDS.iter().enumerate() {
-                if row(ui, p, label, end, i == kind, |ui, at| badge(ui, p, i, at)) {
+                if row(ui, p, label, end, i == kind, true, |ui, at| badge(ui, p, i, at)) {
                     self.pick(i);
                     self.focus = true;
                 }
@@ -315,7 +361,10 @@ impl App {
                     new.focus = true;
                 }
             },
-            Some(Done::Cancel) => self.new = None,
+            Some(Done::Cancel) => {
+                self.new = None;
+                self.explorer.back();
+            }
             None => return,
         }
         ctx.request_repaint();
@@ -323,6 +372,7 @@ impl App {
 
     /// Show what was just made.
     fn made(&mut self, path: &Path, file: bool, ctx: &egui::Context) {
+        self.explorer.pick(path);
         let folders: BTreeSet<PathBuf> = path.ancestors().skip(1).map(Path::to_path_buf).collect();
         self.tree.refresh(Some(&folders));
         self.tree.reveal(path);
@@ -332,6 +382,8 @@ impl App {
         self.refresh_git(ctx);
         if file {
             self.open(path);
+        } else {
+            self.explorer.back();
         }
     }
 }

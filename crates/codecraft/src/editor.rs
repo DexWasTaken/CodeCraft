@@ -338,6 +338,48 @@ impl Doc {
         doc
     }
 
+    /// The file got another name or place. Text, undo, carets and breakpoints stay.
+    pub fn renamed(&mut self, path: &Path) {
+        self.buffer.set_path(path);
+        self.name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let lang = Lang::from_path(path);
+        if lang != self.lang {
+            self.relearn(lang);
+        }
+        self.testing = launch::has_tests(path);
+        self.tests.clear();
+        self.went.clear();
+        self.went_for = None;
+        self.new_structure = Later::at(Some(Instant::now()));
+        // The last commit has it under the old name.
+        self.close_diff();
+        self.head = None;
+        self.new_head = Later::at(Some(Instant::now()));
+        self.new_marks = Later::at(Some(Instant::now()));
+        if self.media.is_some() {
+            self.media = Some(Box::new(Media::new(path)));
+        }
+    }
+
+    /// Start over with the colours and folds of another language.
+    fn relearn(&mut self, lang: Lang) {
+        let lines = self.buffer.len_lines();
+        self.lang = lang;
+        self.tree = Parsed::new(lang, self.buffer.rope());
+        let lexed = self.tree.is_none() && lang != Lang::Plain;
+        self.states = if lexed { vec![syntax::State::Normal; lines] } else { Vec::new() };
+        self.stale = 0;
+        self.settled = lines;
+        self.runs.clear();
+        self.symbols.clear();
+        self.folds.clear();
+        self.folded.clear();
+        self.hidden.clear();
+        self.pair = None;
+        self.pair_for = None;
+        self.lex(LEX_OPEN);
+    }
+
     pub fn toggle_breakpoint(&mut self, line: usize) {
         if self.read_only {
             return;

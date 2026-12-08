@@ -10,6 +10,7 @@ use egui::{Color32, Sense, Stroke, Ui, pos2, vec2};
 use similar::{ChangeTag, TextDiff};
 
 use crate::editor::Doc;
+use crate::files::follow;
 use crate::icons;
 
 /// Unsaved changes are stored this long after the last version.
@@ -97,6 +98,28 @@ impl History {
 
     pub fn forget(&mut self, path: &Path) {
         self.stored.remove(path);
+    }
+
+    /// A file or folder got another name or place, and the versions of what is in it go along.
+    pub fn moved(&mut self, old: &Path, new: &Path) {
+        let stored = std::mem::take(&mut self.stored).into_iter();
+        self.stored = stored.map(|(path, kept)| (follow(&path, old, new).unwrap_or(path), kept)).collect();
+        self.list = None;
+        self.picked = None;
+        let Some(dir) = &self.dir else { return };
+        for from in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+            let Ok(was) = std::fs::read_to_string(from.join("path")) else { continue };
+            let Some(now) = follow(Path::new(&was), old, new) else { continue };
+            let Some(to) = self.folder(&now) else { continue };
+            // There can be versions under the new name already, from a file that had it before.
+            if to != from && std::fs::rename(&from, &to).is_err() {
+                for version in versions(&from) {
+                    let Some(name) = version.file.file_name() else { continue };
+                    let _ = std::fs::rename(&version.file, to.join(name));
+                }
+            }
+            let _ = std::fs::write(to.join("path"), now.to_string_lossy().as_bytes());
+        }
     }
 
     /// Where a file's versions are.
@@ -350,6 +373,19 @@ mod tests {
         }
         assert_eq!(versions(&history.folder(file).unwrap()).len(), MAX_VERSIONS);
         assert!(history.store(Path::new("/x/.env.local"), "KEY=1").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn versions_follow_a_renamed_folder() {
+        let dir = std::env::temp_dir().join(format!("codecraft-history-moved-{}", std::process::id()));
+        let mut history = History::new(Some(dir.clone()));
+        let (old, new) = (Path::new("/x/old"), Path::new("/x/new"));
+        history.store(&old.join("a.rs"), "one");
+        history.store(&new.join("a.rs"), "before");
+        history.moved(old, new);
+        assert_eq!(versions(&history.folder(&new.join("a.rs")).unwrap()).len(), 2);
+        assert!(versions(&history.folder(&old.join("a.rs")).unwrap()).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

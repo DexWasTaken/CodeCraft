@@ -3,7 +3,7 @@
 //! once the window has settled. Steps: `type:TEXT`, `key:[ctrl+][shift+][alt+]NAME` (egui key
 //! names such as Enter, Tab, ArrowLeft, Z), `paste:TEXT`, `copy`, `cut`, `goto:LINE:COL` and
 //! `sel:LINE:COL:LINE:COL` (lines and columns from 0), and `click:X:Y` (a left click at window
-//! point X, Y; press and release play on separate steps; `altclick` holds Alt and `ctrlclick` Ctrl),
+//! point X, Y; press and release play on separate steps; `altclick` holds Alt, `ctrlclick` Ctrl and `shiftclick` Shift),
 //! `hover:X:Y` (move the pointer there; `ctrlhover` holds Ctrl), `shift` (press and let go of Shift),
 //! `wheel:X:Y:DY` (turn the wheel over X, Y), `wait:MS`, and `folder:PATH` (as if PATH was picked in the
 //! "Open folder" dialog). `drag:X:Y:X:Y` drags with the left button (`hold` doesn't
@@ -112,9 +112,10 @@ fn drag(step: &str) -> Option<Vec<Step>> {
 
 /// `click:X:Y` as a move-and-press step and a release step.
 fn click(step: &str) -> Option<Vec<Step>> {
-    let (step, modifiers) = match (step.strip_prefix("alt"), step.strip_prefix("ctrl")) {
-        (Some(step), _) => (step, Modifiers::ALT),
-        (_, Some(step)) => (step, Modifiers::COMMAND | Modifiers::CTRL),
+    let (step, modifiers) = match (step.strip_prefix("alt"), step.strip_prefix("ctrl"), step.strip_prefix("shift")) {
+        (Some(step), ..) => (step, Modifiers::ALT),
+        (_, Some(step), _) => (step, Modifiers::COMMAND | Modifiers::CTRL),
+        (.., Some(step)) => (step, Modifiers::SHIFT),
         _ => (step, Modifiers::NONE),
     };
     let (x, y) = step.strip_prefix("click:")?.split_once(':')?;

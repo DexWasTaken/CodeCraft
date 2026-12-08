@@ -337,6 +337,11 @@ impl Buffer {
         self.path.as_deref()
     }
 
+    /// The file got another name or place. Text, undo steps and unsaved changes stay.
+    pub fn set_path(&mut self, path: impl Into<PathBuf>) {
+        self.path = Some(path.into());
+    }
+
     /// Whether the text differs from the last load or save (undoing back to it counts as unchanged).
     pub fn is_modified(&self) -> bool {
         self.undo.last().map_or(0, |g| g.id) != self.saved_id
