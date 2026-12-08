@@ -4,7 +4,7 @@
 
 ## Platform
 
-desktop (native, Windows first). Not one of web/ios/android: the shipped app draws its own UI in egui. HTML in this folder is a design sketch only.
+desktop (native, Windows first; Linux and macOS as the last step of 1.0). Not one of web/ios/android: the shipped app draws its own UI in egui. HTML in this folder is a design sketch only.
 
 ## Stack
 
@@ -12,11 +12,11 @@ Rust + egui/eframe (user's choice). Editor widget is custom (rope buffer, tree-s
 
 ## Users
 
-One developer (the owner) using it as a personal daily-driver IDE for long sessions on TypeScript/JavaScript and Python projects, on a Windows desktop.
+For now one developer (the owner) using it as a personal daily-driver IDE for long sessions on TypeScript/JavaScript and Python projects, on a Windows desktop. Later, developers who want a free, open source alternative to the JetBrains IDEs, in many languages.
 
 ## Product Purpose
 
-CodeCraft (working title) is a fast native IDE with the layout and working style of the JetBrains family of IDEs: dockable tool windows around a central editor, deep language understanding, search across everything, refactoring and quick fixes, run/debug, and Git. Success is that the owner stops reaching for another editor for daily TS/JS and Python work.
+CodeCraft (working title) is a fast native IDE with the layout and working style of the JetBrains family of IDEs: dockable tool windows around a central editor, deep language understanding, search across everything, refactoring and quick fixes, run/debug, and Git. The final product is a fast, customisable and open source IDE: a free alternative to the JetBrains IDEs. The first success is that the owner stops reaching for another editor for daily TS/JS and Python work.
 
 ## Positioning
 
@@ -29,8 +29,8 @@ Long coding sessions at a desk. Mixed TS frontend/backend and Python services in
 ## Capabilities and Constraints
 
 - v1 scope: tool windows + layout; universal search over files, symbols, actions and settings; refactors, inspections and Alt+Enter quick fixes; run/debug; VCS.
-- Language focus: TypeScript/JavaScript and Python.
-- Working title: CodeCraft (user choice, fits their Craft app naming). Undecided: final name, extension model, settings format.
+- Language focus for 1.0: TypeScript/JavaScript and Python. Other languages come as language packs (see PLAN.md).
+- Working title: CodeCraft (user choice, fits their Craft app naming). Undecided: final name, the plugin API for 2.x, settings format.
 - Must not use JetBrains' trademarked product or feature names; features get their own names.
 
 ## Brand Commitments

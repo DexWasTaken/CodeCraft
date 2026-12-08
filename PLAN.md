@@ -1,13 +1,13 @@
 # CodeCraft plan
 
-CodeCraft (working title) is a native IDE in Rust + egui, built for one developer's daily work in TypeScript/JavaScript and Python. It follows the JetBrains-style layout and workflow: tool windows docked around a central editor, deep language understanding, search across everything, quick fixes, run/debug and Git. The visuals are its own. See [PRODUCT.md](PRODUCT.md) for product facts and [DESIGN.md](DESIGN.md) for the design system.
+CodeCraft (working title) is a native IDE in Rust + egui. The goal is a fast, customisable and open source IDE: a free alternative to the JetBrains IDEs. It starts with TypeScript, JavaScript and Python, the daily work of its maker. It follows the JetBrains-style layout and workflow: tool windows docked around a central editor, deep language understanding, search across everything, quick fixes, run/debug and Git. The visuals are its own. See [PRODUCT.md](PRODUCT.md) for product facts and [DESIGN.md](DESIGN.md) for the design system.
 
 ## Decisions so far
 
 | Area | Decision |
 |---|---|
-| Stack | Rust + egui/eframe, one native binary, Windows first |
-| Languages for v1 | TypeScript/JavaScript, Python |
+| Stack | Rust + egui/eframe, one native binary. Windows first; Linux and macOS are the last step of 1.0, once the product works (M12) |
+| Languages | Deep support for TypeScript/JavaScript and Python in 1.0. Others come as language packs, see "Versions" |
 | v1 features | Tool windows + layout, a project-wide code model, search across everything, refactors, inspections and quick fixes, run/test/debug, VCS |
 | Code understanding | Hybrid: our own index (tree-sitter, every file) for structure and navigation, language servers for types, plus our own code where they fall short |
 | Layout | JetBrains-style: top toolbar, tool-window stripes on both edges, project tree, tabs + breadcrumbs, bottom tool window, status bar |
@@ -15,7 +15,19 @@ CodeCraft (working title) is a native IDE in Rust + egui, built for one develope
 | Corners | Square (flat, joined panels), Standard (floating panels, 8px, default), Rounded (16px panels, pill selections), or exact sizes with sliders |
 | Change colours | Yellow = modified, green = added, grey = removed, everywhere (gutter, tree, tabs, toolbar) |
 | Names | No JetBrains trademarks: "Find anything", "Quick fixes", etc. |
-| Plugins | No plugin API and no VS Code extensions. Instead, language servers, formatters, debug adapters, snippets and themes can be added in the settings (M11). Everything goes through one command registry, so an API can still come later |
+| Plugins | No VS Code extensions. In 1.0, language packs, snippets and themes can be added without changing CodeCraft (M11). A plugin API comes in 2.x, as it is hard to change once people depend on it. Everything goes through one command registry, which prepares for that |
+
+## Versions
+
+| Version | Goal |
+|---|---|
+| **1.0** | Excellent for TypeScript, JavaScript and Python on Windows: debugger, refactoring, language packs, your own keys, snippets and themes. Then, as its last step, Linux and macOS |
+| **1.x** | Frameworks, the database tool, and good packs for Rust, Go, PHP, C and C++: colours, errors, completion, go to definition, formatting and debugging |
+| **2.x** | Packs for Java, Kotlin, C# and Ruby with colours, errors and completion, where a good free language server exists. A plugin API |
+
+Speed, open source and one IDE for every language are what set CodeCraft apart. Matching JetBrains in every language isn't the aim: most languages come from people who use them, through language packs.
+
+Not planned: Unity, Unreal Engine, and special support for Spring, Rails, Laravel and Symfony. With the plugin API, others can make those.
 
 ## What we take from JetBrains IDEs
 
@@ -32,41 +44,42 @@ Their strength is that they understand code rather than edit text. Each strength
 
 ## The best of both worlds
 
-The goal by the end of the plan: how JetBrains IDEs understand code and bring every tool together, with how light, open and easy to extend VS Code is. This is for TypeScript, JavaScript and Python on Windows, not for every language and system.
+The goal by the end of the plan: how JetBrains IDEs understand code and bring every tool together, with how light, open and easy to extend VS Code is. This table is for TypeScript, JavaScript and Python. What comes for other languages is under "Versions".
 
 Work is counted in parts. One part is about as much as the terminal, or Run. The numbers are guesses, and the hard ones are the least certain. The rows are in the order they get built.
 
-| Goal | Best in | Milestone | Difficulty | Parts | What to expect |
-|---|---|---|---|---|---|
-| Git for every day: changes, diff, commit, push, pull, branches | both | M5 part 1, done | Medium | 2–3 | As good as both for daily use |
-| Speed and stability: measure the budgets, long runs, a release build with an installer | VS Code | M9 part 1, done | Medium | 1–2 | Lighter than both, if the measurements agree |
-| Tests: pytest, Vitest, Jest | JetBrains | M4 part 4, done | Medium | 2–3 | Close to JetBrains for these three |
-| Debugger: breakpoints, stepping, variables, watches, also for tests | both | M7 | Hard | 4–6 | The everyday parts. Source maps and child processes are the hard bit |
-| Type hints and our own checks | JetBrains | M3 part 6 | Medium | 2–3 | Hints as good as both; far fewer checks than JetBrains |
-| The rest of Git: three-way merge, parts of a file, log, blame | JetBrains | M5 part 2 | Hard | 3–4 | The merge view close to JetBrains, the log simpler |
-| Refactoring TypeScript and JavaScript: extract, inline, move | JetBrains | M6 part 1 | Medium | 2–3 | As good as VS Code, with a preview and one undo step on top |
-| Refactoring Python: extract, inline, move, change signature | JetBrains | M6 part 2 | Very hard | 4–6 | The common cases. JetBrains stays ahead |
-| AI: an agent in a tool window, with its changes as a diff to accept | VS Code | M10 part 1 | Medium | 2–3 | Good, as the agent itself is made by others |
-| AI: suggestions while typing | VS Code | M10 part 2 | Hard | 2–3 | Depends on which model service can be used, and costs money |
-| Your own languages and tools: add a language server, formatter, debug adapter, snippet or theme without changing CodeCraft | VS Code | M11 | Medium | 3–4 | Covers most of what extensions are used for, not the extensions themselves |
-| React, Next.js, Django and FastAPI | JetBrains | M8 part 1 | Very hard | 4–6 | Routes, components and models. Never finished, as frameworks keep changing |
-| Database tool: SQLite and PostgreSQL | JetBrains | M8 part 2 | Hard | 3–4 | Browse, query and edit rows; much smaller than theirs |
-| Structural search and a Markdown preview | both | M8 part 3 | Medium | 2 | Good |
-| Polish: keymap editor with a VS Code keymap, floating windows, layouts, terminal search and links | both | M9 part 2 | Medium | 2–4 | Good |
+| Version | Goal | Best in | Milestone | Difficulty | Parts | What to expect |
+|---|---|---|---|---|---|---|
+| 1.0 | Git for every day: changes, diff, commit, push, pull, branches | both | M5 part 1, done | Medium | 2–3 | As good as both for daily use |
+| 1.0 | Speed and stability: measure the budgets, long runs, a release build with an installer | VS Code | M9 part 1, done | Medium | 1–2 | Lighter than both, if the measurements agree |
+| 1.0 | Tests: pytest, Vitest, Jest | JetBrains | M4 part 4, done | Medium | 2–3 | Close to JetBrains for these three |
+| 1.0 | Debugger: breakpoints, stepping, variables, watches, also for tests | both | M7 | Hard | 4–6 | The everyday parts. Source maps and child processes are the hard bit |
+| 1.0 | Language packs, snippets and themes that anyone can add without changing CodeCraft | VS Code | M11 | Medium | 3–4 | Covers most of what extensions are used for, not the extensions themselves |
+| 1.0 | Type hints and our own checks | JetBrains | M3 part 6 | Medium | 2–3 | Hints as good as both; far fewer checks than JetBrains |
+| 1.0 | The rest of Git: three-way merge, parts of a file, log, blame | JetBrains | M5 part 2 | Hard | 3–4 | The merge view close to JetBrains, the log simpler |
+| 1.0 | Refactoring TypeScript and JavaScript: extract, inline, move | JetBrains | M6 part 1 | Medium | 2–3 | As good as VS Code, with a preview and one undo step on top |
+| 1.0 | Refactoring Python: extract, inline, move, change signature | JetBrains | M6 part 2 | Very hard | 4–6 | The common cases. JetBrains stays ahead |
+| 1.0 | AI: an agent in a tool window, with its changes as a diff to accept | VS Code | M10 part 1 | Medium | 2–3 | Good, as the agent itself is made by others |
+| 1.0 | AI: suggestions while typing | VS Code | M10 part 2 | Hard | 2–3 | Depends on which model service can be used, and costs money |
+| 1.0 | Polish: keymap editor with a VS Code keymap, floating windows, layouts, terminal search and links | both | M9 part 2 | Medium | 2–4 | Good |
+| 1.0 | Linux and macOS, once everything above works well on Windows | VS Code | M12 | Hard | 4–6 | The same app on all three. It needs computers and people to test it on |
+| 1.x | React, Next.js, Django and FastAPI | JetBrains | M8 part 1 | Very hard | 4–6 | Routes, components and models. Never finished, as frameworks keep changing |
+| 1.x | Database tool: SQLite and PostgreSQL | JetBrains | M8 part 2 | Hard | 3–4 | Browse, query and edit rows; much smaller than theirs |
+| 1.x | Structural search and a Markdown preview | both | M8 part 3 | Medium | 2 | Good |
 
-Together that is 38–56 parts. There are three points to stop and look:
+Together that is 42–62 parts, 33–50 of them for 1.0. There are three points to stop and look:
 
 1. **No other IDE needed on a normal day:** after the debugger, 4–6 parts from now. Realistic.
 2. **Better than VS Code for this work:** after refactoring TypeScript and the AI agent. Realistic, apart from extensions and remote work.
 3. **As good as JetBrains at understanding code:** not realistic in full. They have over 20 years of work in it. The aim is the part used every day.
 
-From the Git window on, CodeCraft is used for real work every day, and what annoys there goes before the next row. A row that isn't missed in daily use can be dropped.
+From the Git window on, CodeCraft is used for real work every day, and what annoys there goes before the next row. A row that isn't missed in daily use can be dropped, apart from language packs and Linux and macOS, which are there for other people.
 
-Not planned, as the work is far bigger than the gain for one developer:
+Not planned, as the work is far bigger than the gain:
 
 - **Running VS Code extensions.** They need VS Code's own extension host and a browser engine. M11 covers the languages and tools most of them bring.
 - **Remote work (SSH, containers).** It splits the app in two halves that talk over a network, which touches everything. WSL comes first if it is ever needed; 6 parts or more.
-- **Notebooks, profilers, live sharing** and languages beyond the ones here, apart from what M11 allows.
+- **Notebooks, profilers, live sharing** for now.
 
 ## What we avoid from JetBrains IDEs
 
@@ -137,7 +150,8 @@ The order is in the table under "The best of both worlds". Git for every day (M5
 9. **M8 Frameworks and tools:** in three parts. 1: React and Next.js, Django and FastAPI. 2: the database tool. 3: structural search and replace, and a Markdown preview.
 10. **M9 Polish:** in two parts. 1, early: measure the budgets above, long-run soak tests, a release build with an installer. 2: keymap editor with a VS Code keymap, tool windows that float or go on another screen, named layouts, search and links in the terminal, the rest of the settings. *Started early: the Appearance and Editor pages, more themes and custom themes. Part 1 done: every budget is measured and met, `tools/soak.mjs` plays long runs, and `tools/install.ps1` installs and updates CodeCraft.*
 11. **M10 AI:** 1: a tool window for a coding agent (such as Claude Code), through an open protocol if that works well enough. Its changes show as a diff to accept or refuse, and are one undo step. 2: suggestions while typing. Both are off until you set them up, and no code leaves the PC before that.
-12. **M11 Your own languages and tools:** add a language server, grammar, formatter, linter or debug adapter in the settings, own snippets, and import VS Code themes. As now, project tools only run in trusted folders.
+12. **M11 Language packs:** a pack is a small folder with what one language needs: grammar, language server, formatter, linter, debug adapter and file icon. Also your own snippets, and importing VS Code themes. Together with a guide for making a pack and for contributing, automatic checks for every change, and a list of small first tasks. As now, project tools only run in trusted folders.
+13. **M12 Linux and macOS:** the last step of 1.0, when CodeCraft is a working product on Windows. The terminal, stopping programs, finding Python and Node, the keys on a Mac, installing and updating, and builds and tests for all three systems.
 
 ## Risks
 
@@ -147,6 +161,6 @@ The order is in the table under "The best of both worlds". Git for every day (M5
 - **Python refactoring:** Python is dynamic, so some references can only be guessed. Refactors must show guessed matches separately in the preview, never apply them silently.
 - **Index size and speed:** monorepos and big `node_modules` can blow the budgets. Strict ignore rules and declaration-only package indexing are the plan; the budgets above are the check.
 - **Debugger:** the hardest step before CodeCraft can stand on its own; `js-debug` and `debugpy` each behave a bit differently.
-- **Name:** "CodeCraft" is a working title. Check it against existing products before any public release.
+- **Name:** "CodeCraft" is a working title. Check it against existing products soon, as renaming gets harder with every user.
 - **Real file icons:** the letter badges (TS, JS, PY, RS) and the line icons for other files are placeholders. Before the next release, use the actual icons of the languages and file types everywhere these show: the project tree, tabs, the New file window, search, run lists and the rest. `file_badge` in `icons.rs` draws nearly all of them. Check the licence of the icon set first.
 - **Licence of the MP3 decoder:** Symphonia is under MPL-2.0. Before the next release, mention it in the README and with the installer, with a link to its source (https://github.com/pdeljanov/Symphonia).
