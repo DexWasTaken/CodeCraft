@@ -4,17 +4,18 @@ use codecraft_terminal::{Color, Run, Screen, Shape, Style};
 use codecraft_theme::{Palette, READABLE, contrast, readable};
 use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 
-pub const ROW_H: f32 = 18.0;
+use crate::fonts;
+
 /// The font of the editor, but without signs that are drawn as one: in a terminal every sign counts.
 pub const FAMILY: &str = "terminal";
 
 pub fn font() -> FontId {
-    FontId::new(13.0, egui::FontFamily::Name(FAMILY.into()))
+    FontId::new(fonts::size() - 0.5, egui::FontFamily::Name(FAMILY.into()))
 }
 
 /// The size of one character.
 pub fn cell(painter: &Painter) -> Vec2 {
-    vec2(painter.fonts_mut(|f| f.glyph_width(&font(), '0')), ROW_H)
+    vec2(painter.fonts_mut(|f| f.glyph_width(&font(), '0')), fonts::scaled(18.0))
 }
 
 /// Draw `screen` from `min` on. `cursor` says whether to draw it, and whether it is filled.

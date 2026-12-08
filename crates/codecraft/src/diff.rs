@@ -12,7 +12,7 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::commands::{self, Command};
 use crate::complete::Complete;
-use crate::editor::{self, Doc, LINE_H, Later, LineClip};
+use crate::editor::{self, Doc, Later, LineClip, line_h};
 use crate::git::{self, Change};
 use crate::icons::{self, Icon, Tone};
 use crate::tips::Tips;
@@ -211,12 +211,12 @@ impl Diff {
         for x in [strip.left(), strip.right()] {
             painter.vline(x, strip.y_range(), Stroke::new(1.0, p.line_soft));
         }
-        let y = |doc: &Doc, line: usize| strip.top() + doc.row_of(line) as f32 * LINE_H - doc.scroll.y;
+        let y = |doc: &Doc, line: usize| strip.top() + doc.row_of(line) as f32 * line_h() - doc.scroll.y;
         for (i, hunk) in self.hunks.iter().enumerate() {
             // An empty side is a thin line there.
             let span = |doc: &Doc, lines: &Range<usize>| {
                 let top = y(doc, lines.start);
-                let end = if lines.is_empty() { top + 1.0 } else { y(doc, lines.end - 1) + LINE_H };
+                let end = if lines.is_empty() { top + 1.0 } else { y(doc, lines.end - 1) + line_h() };
                 (top, end)
             };
             let (a, b) = (span(&self.old, &hunk.old), span(doc, &hunk.new));
@@ -230,7 +230,7 @@ impl Diff {
                 pos2(strip.left(), a.1),
             ];
             painter.add(link(corners, color(p, hunk.change())));
-            let at = pos2(strip.center().x, (a.0 + b.0) / 2.0 + LINE_H / 2.0);
+            let at = pos2(strip.center().x, (a.0 + b.0) / 2.0 + line_h() / 2.0);
             if strip.shrink2(vec2(0.0, 8.0)).contains(at) && self.revision == Some(doc.buffer.revision()) && !self.new_hunks.is_busy() {
                 let rect = Rect::from_center_size(at, Vec2::splat(20.0));
                 let mut ui = ui.new_child(egui::UiBuilder::new().id_salt(("put-back", i)).max_rect(rect));
@@ -260,12 +260,12 @@ impl Diff {
         let (source, target): (&Doc, &mut Doc) = if from == 1 { (doc, &mut self.old) } else { (&self.old, doc) };
         // What is a third of the way down stays level.
         let third = source.view.y / 3.0;
-        let row = (source.scroll.y + third) / LINE_H;
+        let row = (source.scroll.y + third) / line_h();
         let line = source.line_at(row as usize) as f32 + row.fract();
         let line = level(&self.hunks, line, from == 1);
         let row = target.row_of(line as usize) as f32 + line.fract();
-        let end = (target.rows_and_room() as f32 * LINE_H - target.view.y).max(0.0);
-        let to = vec2(source.scroll.x, (row * LINE_H - third).clamp(0.0, end).round());
+        let end = (target.rows_and_room() as f32 * line_h() - target.view.y).max(0.0);
+        let to = vec2(source.scroll.x, (row * line_h() - third).clamp(0.0, end).round());
         // The start of one belongs to the start of the other.
         let to = if source.scroll.y <= 0.0 { vec2(to.x, 0.0) } else { to };
         if (to - target.scroll).length() >= 1.0 {
@@ -422,7 +422,11 @@ impl App {
             self.open(path);
         }
         let side = self.side;
-        if let Some(tab) = self.active.and_then(|i| self.tabs.get_mut(i)).filter(|t| t.path() == Some(path)) {
+        if let Some(tab) = self
+            .active
+            .and_then(|i| self.tabs.get_mut(i))
+            .filter(|t| t.path() == Some(path) && t.media.is_none())
+        {
             tab.diff = Some(Box::new(Diff::new(tab, side)));
         }
     }
@@ -430,7 +434,8 @@ impl App {
     /// Compare the active file with the last commit, or go back to just the file.
     pub fn toggle_diff(&mut self) {
         let side = self.side;
-        let Some(tab) = self.active.and_then(|i| self.tabs.get_mut(i)) else { return };
+        let tab = self.active.and_then(|i| self.tabs.get_mut(i));
+        let Some(tab) = tab.filter(|t| t.media.is_none()) else { return };
         if tab.diff.as_ref().is_some_and(|d| d.side == side) {
             tab.close_diff();
         } else {

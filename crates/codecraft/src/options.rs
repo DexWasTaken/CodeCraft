@@ -47,7 +47,7 @@ pub fn show(ui: &mut Ui, look: &mut Look, p: &Palette) {
 }
 
 /// A checkbox with what it does under it.
-fn option(ui: &mut Ui, p: &Palette, on: &mut bool, name: &str, about: &str) {
+pub fn option(ui: &mut Ui, p: &Palette, on: &mut bool, name: &str, about: &str) {
     ui.checkbox(on, name);
     ui.horizontal(|ui| {
         ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);

@@ -1,4 +1,4 @@
-//! The Appearance page: themes, text colours and corners, with a preview. Everything applies at once.
+//! The Appearance page: themes, text colours, the code font and corners, with a preview. Everything applies at once.
 
 use std::ops::Range;
 use std::path::Path;
@@ -9,15 +9,17 @@ use codecraft_theme::{Corners, Palette, READABLE, Syntax, contrast};
 use egui::text::LayoutJob;
 use egui::{Color32, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, TextFormat, Ui, pos2, vec2};
 
+use crate::fonts::{self, Code, List};
+use crate::icons::Icon;
 use crate::look::{Choice, Colors, Look, MATCH_THEME, hex, parse_hex};
-use crate::{editor, icons};
+use crate::{editor, icons, options};
 
 const PREVIEW_W: f32 = 400.0;
 /// Below this width the preview goes above the settings.
 const WIDE: f32 = 880.0;
 
 const SAMPLE: &str = "// Total up a basket of items
-import { db } from './db';
+import { load } from './db';
 
 const LIMIT = 20;
 
@@ -25,9 +27,9 @@ export class Basket {
   items: Item[] = [];
 
   async total(rate = 0.2) {
-    const prices = await db.load(this.items);
-    if (prices.length > LIMIT) {
-      throw new Error(`Max ${LIMIT} items`);
+    const prices = await load(this.items);
+    if (prices.length >= LIMIT) {
+      throw new Error(`Max ${LIMIT}`);
     }
     return sum(prices) * (1 + rate);
   }
@@ -38,6 +40,7 @@ pub struct Page {
     sample: Vec<(Range<usize>, Kind)>,
     theme: Editing,
     text: Editing,
+    fonts: List,
 }
 
 impl Default for Page {
@@ -48,6 +51,7 @@ impl Default for Page {
             sample: parsed.map(|p| p.runs(&rope, 0..SAMPLE.len())).unwrap_or_default(),
             theme: Editing::default(),
             text: Editing::default(),
+            fonts: List::default(),
         }
     }
 }
@@ -79,6 +83,13 @@ impl Page {
                 // which would move the sliders away from the pointer.
                 section(ui, p, "Corners", "How round the window's parts are.");
                 corners(ui, look, p);
+                section(
+                    ui,
+                    p,
+                    "Code font",
+                    "For the editor and the terminal. The list has the installed fonts with equally wide letters.",
+                );
+                code_font(ui, p, &mut look.code, &mut self.fonts);
                 section(ui, p, "Theme", "The colours of the whole window.");
                 let pick = theme_cards(ui, look, p);
                 self.theme.pick(&mut look.theme, pick);
@@ -105,12 +116,16 @@ impl Page {
             ui.set_width(ui.available_width());
             let mut job = LayoutJob::default();
             for (range, kind) in self.sample.iter().filter(|(r, _)| r.start < end) {
-                let mut format = code_format(12.5, editor::color(p, kind));
+                let mut format = code_format(fonts::size(), editor::color(p, kind));
                 format.italics = *kind == Kind::Comment;
-                format.line_height = Some(20.0);
+                format.line_height = Some(editor::line_h());
                 job.append(&SAMPLE[range.start..range.end.min(end)], 0.0, format);
             }
-            ui.add(egui::Label::new(job).extend().selectable(false));
+            // Large text is cut off, or it would push the settings aside.
+            let size = vec2(ui.available_width(), lines as f32 * editor::line_h());
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let g = ui.painter().layout_job(job);
+            ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(rect.min, g, p.text);
         });
         if contrast(p.text, p.editor) < READABLE || contrast(p.text, p.panel) < READABLE {
             ui.add_space(8.0);
@@ -256,6 +271,71 @@ fn corners(ui: &mut Ui, look: &mut Look, p: &Palette) {
             ui.add(egui::DragValue::new(value).range(0..=max).suffix(" px"));
         });
     }
+}
+
+/// The font of code, its size, the height of lines and ligatures.
+fn code_font(ui: &mut Ui, p: &Palette, code: &mut Code, list: &mut List) {
+    let found = list.get(ui.ctx());
+    let has_standard = found.is_some_and(|all| all.iter().any(|f| f.name == fonts::STANDARD));
+    let standard = if has_standard {
+        format!("{} (default)", fonts::STANDARD)
+    } else {
+        "Default".to_owned()
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let name = code.font.as_ref().map_or(&standard, |f| &f.name);
+        let label = egui::Button::new(RichText::new(name).color(p.text)).truncate();
+        let label = label.fill(p.panel).stroke(Stroke::new(1.0, p.line)).min_size(vec2(240.0, 28.0));
+        let open = ui.add_sized(vec2(240.0, 28.0), label.right_text(""));
+        icons::paint(ui, Icon::ChevD, open.rect.right_center() - vec2(14.0, 0.0), 14.0, p.muted);
+        egui::Popup::menu(&open).width(240.0).show(|ui| {
+            ui.set_min_width(230.0);
+            let Some(found) = found else {
+                ui.label(RichText::new("Looking for fonts…").color(p.muted));
+                return;
+            };
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                let fonts = found.iter().filter(|f| f.name != fonts::STANDARD);
+                for font in std::iter::once(None).chain(fonts.map(Some)) {
+                    let on = code.font.as_ref() == font;
+                    let name = font.map_or(&standard, |f| &f.name);
+                    let row = egui::Button::selectable(on, RichText::new(name).color(p.text)).truncate();
+                    if ui.add_sized(vec2(ui.available_width(), 28.0), row.right_text("")).clicked() {
+                        code.font = font.cloned();
+                    }
+                }
+            });
+        });
+        if *code != Code::default() && button(ui, p, "Reset").clicked() {
+            *code = Code::default();
+        }
+    });
+    ui.add_space(8.0);
+    // As high as the buttons, or the first label sits higher than the rest.
+    let row = vec2(ui.available_width(), 28.0);
+    ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("Size").color(p.text));
+        let size = egui::DragValue::new(&mut code.size).range(fonts::MIN_SIZE..=fonts::MAX_SIZE).suffix(" px");
+        code.size = fonts::tidy(steps(ui, p, size.speed(0.1), "size") * 0.5 + code.size);
+        ui.add_space(12.0);
+        ui.label(RichText::new("Line height").color(p.text))
+            .on_hover_text("In the editor. The terminal keeps its own.");
+        let line = egui::DragValue::new(&mut code.line).range(fonts::MIN_LINE..=fonts::MAX_LINE);
+        code.line = fonts::tidy_line(steps(ui, p, line.speed(0.02), "line height") * 0.1 + code.line);
+    });
+    ui.add_space(8.0);
+    let about = "Draw signs such as => and != as one in the editor, if the font can.";
+    options::option(ui, p, &mut code.ligatures, "Ligatures", about);
+}
+
+/// A number between buttons for less and more. Returns how many steps those change it by.
+fn steps(ui: &mut Ui, p: &Palette, number: egui::DragValue<'_>, name: &str) -> f32 {
+    let less = button(ui, p, "−").on_hover_text(format!("Smaller {name}")).clicked();
+    ui.add(number.fixed_decimals(1));
+    let more = button(ui, p, "+").on_hover_text(format!("Larger {name}")).clicked();
+    f32::from(i8::from(more) - i8::from(less))
 }
 
 /// A slider whose knob stays inside its bar. egui handles the input but draws nothing: its knob is

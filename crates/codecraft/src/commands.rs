@@ -137,7 +137,7 @@ pub const ALL: &[Entry] = &[
     entry(Command::Split, "Split the editor, or go back to one view", &[(CTRL, Key::Backslash)]),
     entry(Command::OpenFolder, "Open folder…", &[(CTRL_SHIFT, Key::O)]),
     entry(Command::OpenFile, "Open file…", &[(CTRL, Key::O)]),
-    entry(Command::Appearance, "Appearance: themes, text colours and corners", &[]),
+    entry(Command::Appearance, "Appearance: themes, text colours, code font and corners", &[]),
     entry(Command::Languages, "Languages: install or remove error checking", &[]),
     entry(Command::FindAnything, "Find anything", &[(CTRL_SHIFT, Key::A)]),
     entry(Command::Explain, "Show documentation", &[(CTRL, Key::Q)]),

@@ -215,7 +215,9 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 - **Settings tab:** a tab in the editor area with three pages, picked with the buttons at its top.
 - **Editor page:** checkboxes with a `muted` line under each that says what it does. Switches for how the editor shows code, and for what saving does to a file, go here.
 - **Languages page:** one `panel` card per language with what it finds, its state and one button. Only Install is filled with `select`.
-- **Appearance page:** corners, theme cards, text colour cards and a live code preview.
+- **Picture tab:** a 36px bar with size, type and zoom, over the picture on the editor plane, with grey squares behind see-through parts. It fits the tab at first, but is never made larger than it is.
+- **Sound tab:** a card in the middle with a round play button, a time bar and the volume. Nothing plays by itself.
+- **Appearance page:** corners, the code font (a list of installed fonts, its size in steps of 0.5, line height in steps of 0.1, and ligatures), theme cards, text colour cards and a live code preview.
 
 ## Do's and Don'ts
 

@@ -46,6 +46,7 @@ pub enum Icon {
     FileConfig,
     FileCode,
     FileImage,
+    FileMusic,
     Split,
     History,
 }
@@ -92,6 +93,7 @@ impl Icon {
             Icon::Split => egui::include_image!("../icons/split.svg"),
             Icon::History => egui::include_image!("../icons/history.svg"),
             Icon::FileImage => egui::include_image!("../icons/file-image.svg"),
+            Icon::FileMusic => egui::include_image!("../icons/file-music.svg"),
         }
     }
 }
@@ -192,6 +194,7 @@ pub fn file_badge(ui: &Ui, p: &Palette, path: &Path, center: egui::Pos2) {
         "html" | "htm" | "svg" | "xml" => (Icon::FileCode, p.syntax.keyword),
         "css" | "scss" | "less" => (Icon::FileCode, p.syntax.constant),
         "png" | "jpg" | "jpeg" | "gif" | "ico" | "webp" => (Icon::FileImage, p.ok),
+        "mp3" => (Icon::FileMusic, p.syntax.constant),
         _ if name.starts_with('.') => (Icon::FileConfig, p.faint),
         _ => (Icon::File, p.faint),
     };

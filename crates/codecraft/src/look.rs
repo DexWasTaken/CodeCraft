@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use codecraft_theme::{Corners, DARK, Named, Palette, Syntax, TEXT_COLORS, THEMES};
 use egui::Color32;
 
+use crate::fonts::{self, Code, Font};
+
 /// The text colours that belong to the theme.
 pub const MATCH_THEME: &str = "Match theme";
 
@@ -207,6 +209,7 @@ pub struct Look {
     pub theme: Choice<Palette>,
     pub text: Choice<Syntax>,
     pub corners: Corners,
+    pub code: Code,
     /// Lines in the code that show its blocks.
     pub indent_lines: bool,
     /// Format files when they are saved.
@@ -221,6 +224,7 @@ impl Default for Look {
             theme: Choice::default(),
             text: Choice::default(),
             corners: Corners::STANDARD,
+            code: Code::default(),
             indent_lines: true,
             format_on_save: false,
             fix_on_save: false,
@@ -279,6 +283,20 @@ impl Look {
         if let Some(control) = number("corners_control", Corners::MAX_CONTROL) {
             look.corners.control = control;
         }
+        if let Some(size) = find(&values, "code_size").and_then(|v| v.parse().ok()) {
+            look.code.size = fonts::tidy(size);
+        }
+        if let Some(height) = find(&values, "code_line_height").and_then(|v| v.parse().ok()) {
+            look.code.line = fonts::tidy_line(height);
+        }
+        look.code.ligatures = find(&values, "code_ligatures") != Some("false");
+        if let (Some(name), Some(file)) = (find(&values, "code_font"), find(&values, "code_font_file")) {
+            look.code.font = Some(Font {
+                name: name.to_owned(),
+                file: file.into(),
+                index: find(&values, "code_font_index").and_then(|v| v.parse().ok()).unwrap_or(0),
+            });
+        }
         look.indent_lines = find(&values, "indent_lines") != Some("false");
         look.format_on_save = find(&values, "format_on_save") == Some("true");
         look.fix_on_save = find(&values, "fix_on_save") == Some("true");
@@ -292,6 +310,15 @@ impl Look {
         let mut text = line("theme", &self.theme.name) + &line("text_colors", &self.text.name);
         text += &line("corners_panel", &self.corners.panel.to_string());
         text += &line("corners_control", &self.corners.control.to_string());
+        text += &line("code_size", &self.code.size.to_string());
+        text += &line("code_line_height", &self.code.line.to_string());
+        text += &line("code_ligatures", &self.code.ligatures.to_string());
+        if let Some(font) = &self.code.font {
+            text += &line("code_font", &font.name);
+            // Finding it by name again would slow down every start.
+            text += &line("code_font_file", &font.file.to_string_lossy());
+            text += &line("code_font_index", &font.index.to_string());
+        }
         text += &line("indent_lines", &self.indent_lines.to_string());
         text += &line("format_on_save", &self.format_on_save.to_string());
         text += &line("fix_on_save", &self.fix_on_save.to_string());
@@ -410,6 +437,16 @@ mod tests {
         look.text.current().unwrap().colors.keyword = Color32::from_rgb(9, 8, 7);
         look.corners = Corners { panel: 11, control: 3 };
         look.indent_lines = false;
+        look.code = Code {
+            font: Some(Font {
+                name: "Some Mono".into(),
+                file: r"C:\Fonts\some = mono.ttc".into(),
+                index: 2,
+            }),
+            size: 15.5,
+            line: 1.2,
+            ligatures: false,
+        };
         store.sync(&look).unwrap();
         assert_eq!(open().1, look);
         assert_eq!(look.palette().syntax.keyword, Color32::from_rgb(9, 8, 7));

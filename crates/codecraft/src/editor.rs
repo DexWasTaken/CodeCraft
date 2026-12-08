@@ -20,26 +20,26 @@ use crate::commands::{self, Command, Edit};
 use crate::complete::Complete;
 use crate::diff::{self, Diff, Tint};
 use crate::edits;
+use crate::fonts;
 use crate::git::{self, LineMark};
 use crate::guides;
 use crate::icons::{self, Icon};
 use crate::launch;
+use crate::media::Media;
 use crate::problems;
 use crate::session::Spot;
 use crate::snippet::Snippet;
 use crate::testing::How;
 use crate::tips::Tips;
 
-pub const LINE_H: f32 = 22.0;
+pub use crate::fonts::line_h;
+
 // Gutter columns, left to right: line number, running tests (only in files with tests), breakpoint, fold, change bar.
-const NUM_W: f32 = 52.0;
 const RUN_W: f32 = 18.0;
 const MARK_W: f32 = 18.0;
 const FOLD_W: f32 = 14.0;
 const VC_W: f32 = 6.0;
-const GUTTER_W: f32 = NUM_W + MARK_W + FOLD_W + VC_W;
 const TEXT_PAD: f32 = 10.0;
-const TEXT_X: f32 = GUTTER_W + TEXT_PAD;
 /// Space kept on both sides of the caret while the view follows it sideways.
 const CARET_ROOM: f32 = 40.0;
 /// Space after the widest line. More than `CARET_ROOM`, or the view would jump back while typing at its end.
@@ -71,6 +71,19 @@ const PAIR_LINES_TREE: usize = 300;
 /// Room left before a colour value for its colour box, and the box's side.
 const SWATCH_SPACE: f32 = 16.0;
 const SWATCH_BOX: f32 = 10.0;
+
+/// The room for line numbers. They are as large as the code.
+fn num_w() -> f32 {
+    fonts::scaled(52.0).max(52.0)
+}
+
+fn gutter_w() -> f32 {
+    num_w() + MARK_W + FOLD_W + VC_W
+}
+
+fn text_x() -> f32 {
+    gutter_w() + TEXT_PAD
+}
 
 /// The open colour picker: which text it rewrites and the colour being picked.
 struct Picker {
@@ -236,6 +249,8 @@ pub struct Doc {
     pub tints: Vec<Tint>,
     /// The text can be selected and copied, not changed.
     pub read_only: bool,
+    /// A picture or sound instead of text. The text is empty then, and is never saved.
+    pub media: Option<Box<Media>>,
 }
 
 /// Colours for a line, by byte range.
@@ -311,15 +326,34 @@ impl Doc {
             diff: None,
             tints: Vec::new(),
             read_only: false,
+            media: None,
         };
         doc.lex(LEX_OPEN);
         doc
+    }
+
+    /// A tab for a picture or sound.
+    pub fn media(path: &Path) -> Doc {
+        // As if the file is gone, which keeps anything from saving or storing its text.
+        let mut doc = Doc::new(path, Buffer::missing(path));
+        doc.read_only = true;
+        doc.media = Some(Box::new(Media::new(path)));
+        doc
+    }
+
+    /// The file isn't there any more.
+    pub fn is_missing(&self) -> bool {
+        self.media.as_ref().map_or(self.buffer.is_missing(), |m| m.is_gone())
     }
 
     /// Pick up changes other programs made to the file: reload it, or with unsaved changes set
     /// `conflict` instead.
     pub fn check_disk(&mut self) -> Result<(), TextError> {
         self.conflict = None;
+        if let (Some(media), Some(path)) = (&mut self.media, self.buffer.path()) {
+            media.check_disk(path);
+            return Ok(());
+        }
         if let DiskCheck::Changed(version) = self.buffer.check_disk()? {
             if self.buffer.is_modified() && version.text() != self.buffer.text() {
                 self.conflict = Some(version);
@@ -455,7 +489,7 @@ impl Doc {
             anchor: cursor::line_col(&self.buffer, sel.anchor),
             head: cursor::line_col(&self.buffer, sel.head),
             // Folds don't come back, so go by lines.
-            top: self.line_at((scroll.y / LINE_H).round().max(0.0) as usize),
+            top: self.line_at((scroll.y / line_h()).round().max(0.0) as usize),
             left: scroll.x.round(),
         };
         let away = self.away.iter().map(|(side, a)| spot(*side, a.sel, a.scroll));
@@ -469,11 +503,23 @@ impl Doc {
             let at = |(line, col)| cursor::pos(&self.buffer, line, col);
             self.sel = Selection::new(at(spot.anchor), at(spot.head));
             let top = spot.top.min(self.buffer.len_lines().saturating_sub(1));
-            self.scroll = vec2(spot.left, top as f32 * LINE_H);
+            self.scroll = vec2(spot.left, top as f32 * line_h());
             self.restore = true;
         }
         self.away.retain(|(side, _)| spots.iter().any(|s| s.view == *side));
         self.focus = false;
+    }
+
+    /// The code font changed, and lines were `old` high: keep the same lines in view.
+    pub fn new_font(&mut self, old: f32) {
+        let by = line_h() / old;
+        self.scroll.y *= by;
+        self.restore = true;
+        for (_, away) in &mut self.away {
+            away.scroll.y *= by;
+            away.restore = true;
+        }
+        self.widest.1 = 0.0;
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -728,7 +774,7 @@ impl Doc {
 
     /// Empty rows that keep the last line off the bottom edge: five, or fewer in a low view.
     fn room_below(&self) -> usize {
-        ((self.view.y / LINE_H / 3.0) as usize).min(5)
+        ((self.view.y / line_h() / 3.0) as usize).min(5)
     }
 
     pub fn row_of(&self, line: usize) -> usize {
@@ -1521,7 +1567,7 @@ impl LineView {
     /// The column nearest to `x`.
     fn col(&self, x: f32) -> usize {
         match &self.text {
-            Some(text) => char_col(text, self.galley.cursor_from_pos(vec2(x, LINE_H / 2.0)).index.into()),
+            Some(text) => char_col(text, self.galley.cursor_from_pos(vec2(x, line_h() / 2.0)).index.into()),
             None => ((x / self.advance).round().max(0.0) as usize).min(self.len),
         }
     }
@@ -1587,28 +1633,9 @@ pub fn show(
     main: bool,
 ) -> Outcome {
     let mut out = Outcome::default();
-    let id = egui::Id::unique("code-editor").with(doc.side);
+    let id = view_id(doc.side);
     let window_focused = ui.input(|i| i.focused);
-    match ui.memory(egui::Memory::focused) {
-        _ if blocked => {
-            ui.memory_mut(|m| m.surrender_focus(id));
-            // Take the keyboard back once the dialog is gone.
-            doc.focus = main;
-        }
-        Some(f) if f == id => doc.had_focus = true,
-        Some(_) => doc.had_focus = false,
-        None if doc.had_focus && window_focused => doc.focus = true,
-        None => {}
-    }
-    let focused = ui.memory(|m| m.has_focus(id));
-    if doc.focus && !blocked && ui.memory(|m| m.top_modal_layer().is_some()) {
-        // A dialog that just closed still keeps the keyboard for this frame.
-        ui.ctx().request_repaint();
-    } else if doc.focus && !blocked {
-        ui.memory_mut(|m| m.request_focus(id));
-        doc.focus = false;
-        doc.blink_from = Instant::now();
-    }
+    let focused = take_keyboard(ui, doc, id, blocked, main);
     if focused {
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
@@ -1632,11 +1659,11 @@ pub fn show(
     // Where the popups of `tips` go.
     let mut tip_at = [None; 2];
 
-    let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
+    let mono = egui::FontId::monospace(fonts::size());
     let area = ui.available_rect_before_wrap();
     let hovering = ui.rect_contains_pointer(area);
     // Where the gutter ends, and where the breakpoints in it start.
-    let (gutter_w, mark_x) = (GUTTER_W + doc.run_w(), NUM_W + doc.run_w());
+    let (gutter_w, mark_x) = (gutter_w() + doc.run_w(), num_w() + doc.run_w());
     doc.tick(ui.ctx());
     doc.unfold_caret();
     let lines = doc.buffer.len_lines();
@@ -1662,17 +1689,17 @@ pub fn show(
         doc.jump = false;
     }
 
-    let output = scroll.show_rows(ui, LINE_H, doc.rows_and_room(), |ui, range| {
+    let output = scroll.show_rows(ui, line_h(), doc.rows_and_room(), |ui, range| {
         let range = range.start.min(doc.rows())..range.end.min(doc.rows());
         let shown_lines: Vec<usize> = range.clone().map(|row| doc.line_at(row)).collect();
         doc.color_lines(&shown_lines);
         ui.spacing_mut().item_spacing.y = 0.0;
         let clip_rect = ui.clip_rect();
         let top = ui.cursor().top();
-        let line0_y = top - range.start as f32 * LINE_H;
+        let line0_y = top - range.start as f32 * line_h();
         // Up to the right edge of what is on screen, however far the text is scrolled sideways.
         let width = clip_rect.right() - ui.cursor().left();
-        let rows = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(width, range.len() as f32 * LINE_H));
+        let rows = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(width, range.len() as f32 * line_h()));
         // The empty part below the last line takes clicks too.
         let below = rows.with_max_y(rows.bottom().max(clip_rect.bottom()));
         let resp = ui.interact(below, id, Sense::click_and_drag());
@@ -1684,12 +1711,12 @@ pub fn show(
         // that colour) if there is one.
         // The last part says whether it is on the "…" of a folded line.
         let hit = |doc: &Doc, pos: egui::Pos2| -> (usize, usize, Option<Picker>, bool) {
-            let row = (((pos.y - line0_y) / LINE_H).floor().max(0.0) as usize).min(doc.rows().saturating_sub(1));
+            let row = (((pos.y - line0_y) / line_h()).floor().max(0.0) as usize).min(doc.rows().saturating_sub(1));
             let line = doc.line_at(row);
             let view = doc.view(ui.painter(), line, &visible, p, &mono);
             let (galley, text) = (&view.galley, view.text.as_deref().unwrap_or_default());
             let line_start = doc.buffer.line_to_char(line);
-            let galley_top = line0_y + row as f32 * LINE_H + LINE_H / 2.0 - galley.size().y / 2.0;
+            let galley_top = line0_y + row as f32 * line_h() + line_h() / 2.0 - galley.size().y / 2.0;
             let picker = view.swatches.iter().find_map(|sw| {
                 let r = swatch_rect(galley, sw.range.start).translate(vec2(text_left, galley_top));
                 let start = line_start + char_col(text, sw.range.start);
@@ -1724,13 +1751,13 @@ pub fn show(
                 doc.picker = swatch;
             } else if in_gutter && resp.clicked() {
                 let bulb = main && doc.bulb == Some(line) && !doc.breakpoints.contains(&line);
-                let in_run = (gutter_x + NUM_W..gutter_x + mark_x).contains(&pos.x);
+                let in_run = (gutter_x + num_w()..gutter_x + mark_x).contains(&pos.x);
                 let test = doc.tests.iter().position(|t| in_run && t.line == line);
                 if test.is_some() {
                     out.test = test;
                 } else if pos.x >= gutter_x + mark_x && bulb {
                     out.fixes = true;
-                } else if pos.x >= gutter_x + NUM_W {
+                } else if pos.x >= gutter_x + num_w() {
                     if !doc.read_only && !doc.breakpoints.remove(&line) {
                         doc.breakpoints.insert(line);
                     }
@@ -1821,7 +1848,7 @@ pub fn show(
             doc.anchor_at = None;
         }
         for (at, (row, index)) in range.clone().zip(shown_lines).enumerate() {
-            let row = Rect::from_min_size(pos2(rows.left(), line0_y + row as f32 * LINE_H), vec2(width, LINE_H));
+            let row = Rect::from_min_size(pos2(rows.left(), line0_y + row as f32 * line_h()), vec2(width, line_h()));
             let y = row.center().y;
             let view = doc.view(&painter, index, &visible, p, &mono);
             let galley = &view.galley;
@@ -1900,7 +1927,7 @@ pub fn show(
             }
             // On top of what is faded.
             for (place, color) in waves {
-                wave(&painter, place, y + 8.0, color);
+                wave(&painter, place, y + fonts::scaled(8.0).min(line_h() / 2.0 - 2.0), color);
             }
             // The worst problem that starts here.
             let starts = doc
@@ -1909,7 +1936,7 @@ pub fn show(
                 .filter(|q| q.1.severity != Severity::Hint && (start..next).contains(&q.0.start));
             let worst = starts.clone().map(|q| q.1.severity).min().map(|s| problems::mark(p, s));
             if let Some(name) = link.as_ref().filter(|l| (start..next).contains(&l.start)) {
-                painter.hline(span(name).x_range(), y + 8.0, Stroke::new(1.0, p.text));
+                painter.hline(span(name).x_range(), y + fonts::scaled(8.0).min(line_h() / 2.0 - 2.0), Stroke::new(1.0, p.text));
             }
             let folded = doc.folded.contains(&index);
             if folded {
@@ -1924,7 +1951,8 @@ pub fn show(
             if caret_on {
                 for caret in more.iter().filter(|s| (start..next).contains(&s.head)) {
                     let x = text_left + view.x((caret.head - start).min(len));
-                    painter.rect_filled(Rect::from_min_size(pos2(x - 1.0, y - 9.0), vec2(2.0, 18.0)), 0.0, p.caret);
+                    let caret = Rect::from_center_size(pos2(x, y), vec2(2.0, fonts::scaled(18.0).min(line_h())));
+                    painter.rect_filled(caret, 0.0, p.caret);
                 }
             }
             for (place, at) in tip_at.iter_mut().zip(tips_for) {
@@ -1944,13 +1972,14 @@ pub fn show(
             if current && caret_on {
                 let col = cursor::line_col(&doc.buffer, doc.sel.head).1;
                 let x = text_left + view.x(col);
-                painter.rect_filled(Rect::from_min_size(pos2(x - 1.0, y - 9.0), vec2(2.0, 18.0)), 0.0, p.caret);
+                let caret = Rect::from_center_size(pos2(x, y), vec2(2.0, fonts::scaled(18.0).min(line_h())));
+                painter.rect_filled(caret, 0.0, p.caret);
                 ui.ctx().output_mut(|o| {
                     o.ime = Some(egui::output::IMEOutput {
                         purpose: egui::IMEPurpose::Normal,
                         should_interrupt_composition: false,
                         rect: area,
-                        cursor_rect: Rect::from_min_size(pos2(x, y - 9.0), vec2(2.0, 18.0)),
+                        cursor_rect: caret,
                     })
                 });
             }
@@ -1959,7 +1988,7 @@ pub fn show(
             let gutter = Rect::from_x_y_ranges(gutter_x..=gutter_x + gutter_w + TEXT_PAD - 4.0, row.y_range());
             painter.rect_filled(gutter, 0.0, if current { p.caret_line } else { p.editor });
             painter.text(
-                pos2(gutter_x + NUM_W - 4.0, y),
+                pos2(gutter_x + num_w() - 4.0, y),
                 egui::Align2::RIGHT_CENTER,
                 (index + 1).to_string(),
                 mono.clone(),
@@ -1974,7 +2003,7 @@ pub fn show(
                 if index < 9_999 {
                     icons::paint(ui, icon, pos2(gutter_x + 8.0, y), 12.0, color);
                 }
-                if pointer.is_some_and(|pos| row.y_range().contains(pos.y) && pos.x < gutter_x + NUM_W) {
+                if pointer.is_some_and(|pos| row.y_range().contains(pos.y) && pos.x < gutter_x + num_w()) {
                     under_pointer.extend(starts.map(|q| &q.1));
                 }
             }
@@ -1988,7 +2017,7 @@ pub fn show(
                 painter.hline(clip_rect.x_range(), y, Stroke::new(1.0, diff::color(p, tint.change).gamma_multiply(3.0)));
             }
             if let Some(at) = doc.tests.iter().position(|t| doc.run_w() > 0.0 && t.line == index) {
-                let place = Rect::from_min_size(pos2(gutter_x + NUM_W, row.top()), vec2(RUN_W, LINE_H));
+                let place = Rect::from_min_size(pos2(gutter_x + num_w(), row.top()), vec2(RUN_W, line_h()));
                 let hover = pointer.is_some_and(|pos| place.contains(pos)) && resp.hovered();
                 if hover {
                     painter.rect_filled(place.shrink2(vec2(0.0, 2.0)), 4.0, p.hover);
@@ -2002,7 +2031,7 @@ pub fn show(
                 };
                 icons::paint(ui, icon, place.center(), 15.0, color);
             }
-            let mark = Rect::from_min_size(pos2(gutter_x + mark_x, row.top()), vec2(MARK_W, LINE_H));
+            let mark = Rect::from_min_size(pos2(gutter_x + mark_x, row.top()), vec2(MARK_W, line_h()));
             let mark_hover = pointer.is_some_and(|pos| row.y_range().contains(pos.y) && pos.x >= mark.left() && pos.x < mark.right());
             if doc.breakpoints.contains(&index) {
                 painter.circle_filled(mark.center(), 8.0, BREAKPOINT.gamma_multiply(0.18));
@@ -2019,7 +2048,7 @@ pub fn show(
                 icons::paint(ui, chev, pos2(mark.right() + FOLD_W / 2.0, y), 12.0, p.faint);
             }
             let vc = mark.right() + FOLD_W;
-            let bar = |color| painter.rect_filled(Rect::from_min_size(pos2(vc + 1.0, row.top()), vec2(4.0, LINE_H)), 1.0, color);
+            let bar = |color| painter.rect_filled(Rect::from_min_size(pos2(vc + 1.0, row.top()), vec2(4.0, line_h())), 1.0, color);
             match doc.marks.get(index).copied().flatten() {
                 Some(LineMark::Modified) => {
                     bar(p.modified);
@@ -2036,7 +2065,7 @@ pub fn show(
             }
             // Room for the widest line so horizontal scrolling reaches it.
             doc.widest.1 = doc.widest.1.max(view.width);
-            ui.allocate_space(vec2(gutter_w + TEXT_PAD + doc.widest.1 + END_ROOM, LINE_H));
+            ui.allocate_space(vec2(gutter_w + TEXT_PAD + doc.widest.1 + END_ROOM, line_h()));
         }
         // Between the numbers and the code.
         let x = gutter_x + gutter_w + TEXT_PAD - 4.0;
@@ -2082,13 +2111,13 @@ fn wave(painter: &egui::Painter, place: Rect, y: f32, color: Color32) {
 
 /// Marks on the right edge for the problems of the whole file, errors on top.
 fn problem_strip(ui: &Ui, doc: &Doc, p: &Palette, area: Rect) {
-    let scale = (area.height() / (doc.rows_and_room() as f32 * LINE_H)).min(1.0);
+    let scale = (area.height() / (doc.rows_and_room() as f32 * line_h())).min(1.0);
     for severity in [Severity::Info, Severity::Warning, Severity::Error] {
         let color = problems::mark(p, severity).1;
         let mut last = None;
         for (at, _) in doc.problems.iter().filter(|q| q.1.severity == severity) {
             let row = doc.row_of(doc.buffer.char_to_line(at.start));
-            let y = (area.top() + (row as f32 + 0.5) * LINE_H * scale).round();
+            let y = (area.top() + (row as f32 + 0.5) * line_h() * scale).round();
             // Many can end up on the same spot.
             if last.replace(y) != Some(y) {
                 let mark = Rect::from_center_size(pos2(area.right() - 3.0, y), vec2(6.0, 3.0));
@@ -2100,7 +2129,7 @@ fn problem_strip(ui: &Ui, doc: &Doc, p: &Palette, area: Rect) {
 
 /// The "…" after a folded line whose text ends at `x`, on the row around `y`.
 fn fold_dots(x: f32, y: f32) -> Rect {
-    Rect::from_center_size(pos2(x + 20.0, y), vec2(24.0, 16.0))
+    Rect::from_center_size(pos2(x + 20.0, y), vec2(24.0, line_h().min(16.0)))
 }
 
 /// The colour picker window, while one is open: each change rewrites the value in its own format.
@@ -2164,32 +2193,32 @@ fn reveal_offset(ui: &Ui, doc: &Doc, p: &Palette, mono: &egui::FontId) -> Vec2 {
     let mut off = doc.scroll;
     let (line, col) = cursor::line_col(&doc.buffer, doc.sel.head);
     let row = doc.row_of(line);
-    let y = row as f32 * LINE_H;
-    let around = if doc.by_mouse || doc.view.y < 4.0 * LINE_H { 0.0 } else { LINE_H };
+    let y = row as f32 * line_h();
+    let around = if doc.by_mouse || doc.view.y < 4.0 * line_h() { 0.0 } else { line_h() };
     let last = row + 1 == doc.rows() && !doc.by_mouse;
-    let below = if last { doc.room_below() as f32 * LINE_H } else { around };
-    if doc.jump && (y < off.y || y + LINE_H > off.y + doc.view.y) {
+    let below = if last { doc.room_below() as f32 * line_h() } else { around };
+    if doc.jump && (y < off.y || y + line_h() > off.y + doc.view.y) {
         off.y = (y - doc.view.y / 3.0).max(0.0);
     } else if y - around < off.y {
         off.y = (y - around).max(0.0);
-    } else if y + LINE_H + below > off.y + doc.view.y {
-        off.y = y + LINE_H + below - doc.view.y;
+    } else if y + line_h() + below > off.y + doc.view.y {
+        off.y = y + line_h() + below - doc.view.y;
     }
-    let x = TEXT_X + doc.view(ui.painter(), line, &(0.0..0.0), p, mono).x(col);
+    let x = text_x() + doc.view(ui.painter(), line, &(0.0..0.0), p, mono).x(col);
     off.x = follow(x, off.x, doc.view.x - doc.run_w(), if doc.by_mouse { 2.0 } else { CARET_ROOM });
     off
 }
 
 /// How far to scroll sideways so the caret at `x` has `room` on both sides, moving as little as possible.
 fn follow(x: f32, off: f32, width: f32, room: f32) -> f32 {
-    let room = room.min((width - TEXT_X) / 3.0).max(0.0);
+    let room = room.min((width - text_x()) / 3.0).max(0.0);
     let off = off.max(x + room - width);
-    off.min(x - room - TEXT_X).max(0.0)
+    off.min(x - room - text_x()).max(0.0)
 }
 
 fn keyboard(ui: &mut Ui, doc: &mut Doc, clip: &mut LineClip, list: &mut Complete, tips: &mut Tips, out: &mut Outcome) {
     let events = ui.input(|i| i.events.clone());
-    let page = ((doc.view.y / LINE_H).floor() as isize - 1).max(1);
+    let page = ((doc.view.y / line_h()).floor() as isize - 1).max(1);
     for event in events {
         let before = doc.buffer.revision();
         match event {
@@ -2505,6 +2534,38 @@ fn detect_indent(lines: &[String]) -> (String, String) {
     (format!("{unit} spaces"), " ".repeat(unit))
 }
 
+/// What has the keyboard in a view of the editor.
+pub fn view_id(side: usize) -> egui::Id {
+    egui::Id::unique("code-editor").with(side)
+}
+
+/// Get the keyboard when the tab asks for it, and back after a dialog or a click on a button. Returns
+/// whether it has it.
+pub fn take_keyboard(ui: &Ui, doc: &mut Doc, id: egui::Id, blocked: bool, main: bool) -> bool {
+    let window_focused = ui.input(|i| i.focused);
+    match ui.memory(egui::Memory::focused) {
+        _ if blocked => {
+            ui.memory_mut(|m| m.surrender_focus(id));
+            // Take the keyboard back once the dialog is gone.
+            doc.focus = main;
+        }
+        Some(f) if f == id => doc.had_focus = true,
+        Some(_) => doc.had_focus = false,
+        None if doc.had_focus && window_focused => doc.focus = true,
+        None => {}
+    }
+    let focused = ui.memory(|m| m.has_focus(id));
+    if doc.focus && !blocked && ui.memory(|m| m.top_modal_layer().is_some()) {
+        // A dialog that just closed still keeps the keyboard for this frame.
+        ui.ctx().request_repaint();
+    } else if doc.focus && !blocked {
+        ui.memory_mut(|m| m.request_focus(id));
+        doc.focus = false;
+        doc.blink_from = Instant::now();
+    }
+    focused
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2689,6 +2750,18 @@ mod tests {
     }
 
     #[test]
+    fn pictures_have_no_text_to_save() {
+        let path = std::env::temp_dir().join(format!("codecraft-media-{}.png", std::process::id()));
+        std::fs::write(&path, b"picture").unwrap();
+        let mut d = Doc::media(&path);
+        d.check_disk().unwrap();
+        assert!(d.is_gone() && !d.is_missing() && !d.buffer.is_modified());
+        std::fs::remove_file(&path).unwrap();
+        d.check_disk().unwrap();
+        assert!(d.is_gone() && d.is_missing());
+    }
+
+    #[test]
     fn long_lines_sit_on_a_grid() {
         let d = doc("/none/a.js", &format!("f('{}');\té漢 end\nshort", "x".repeat(LONG_LINE_WIDE)));
         assert!(d.is_long(0) && !d.is_long(1));
@@ -2834,7 +2907,7 @@ mod tests {
         let (width, letter) = (500.0, 8.0);
         let mut off = 0.0;
         for n in 0..200 {
-            let x = TEXT_X + n as f32 * letter;
+            let x = text_x() + n as f32 * letter;
             let next = follow(x, off, width, CARET_ROOM);
             assert!(next >= off && next - off <= letter, "{off} to {next}");
             assert!(next + width <= x + END_ROOM || next == 0.0, "past the end of the line");
@@ -2842,7 +2915,7 @@ mod tests {
         }
         assert!(off > 0.0);
         // Back to the start, also in a view that has hardly any room.
-        assert_eq!(follow(TEXT_X, off, width, CARET_ROOM), 0.0);
-        assert_eq!(follow(TEXT_X, off, TEXT_X, CARET_ROOM), 0.0);
+        assert_eq!(follow(text_x(), off, width, CARET_ROOM), 0.0);
+        assert_eq!(follow(text_x(), off, text_x(), CARET_ROOM), 0.0);
     }
 }

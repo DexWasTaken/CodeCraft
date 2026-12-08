@@ -21,6 +21,7 @@ mod edits;
 mod find;
 mod fit;
 mod fixes;
+mod fonts;
 mod format;
 mod git;
 mod guides;
@@ -32,6 +33,7 @@ mod launch;
 mod layout;
 mod links;
 mod look;
+mod media;
 mod options;
 mod problems;
 mod recent;
@@ -279,6 +281,8 @@ struct App {
     /// The colours of `look` for this frame, and what egui's style was last made from.
     palette: Palette,
     applied: Option<(Palette, Corners)>,
+    /// The code font in use.
+    code: fonts::Code,
     /// Around panels. Held while the mouse is down, so a corner slider stays under the pointer.
     gap: i8,
     /// The Settings tab, after the files. It shows while no file is active.
@@ -341,7 +345,8 @@ impl App {
     }
 
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf, store: look::Store, look: look::Look, folders: recent::Recent) -> Self {
-        install_fonts(&cc.egui_ctx);
+        fonts::set_size(&look.code);
+        fonts::install(&cc.egui_ctx, &look.code);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         // Ctrl+- and Ctrl+= fold code; zoom is on Ctrl+Alt (see `shortcuts`).
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -408,6 +413,7 @@ impl App {
             side: 0,
             split_at: Vec2::splat(0.5),
             palette: look.palette(),
+            code: look.code.clone(),
             look,
             store,
             page: None,
@@ -854,6 +860,12 @@ impl App {
 
     /// Open a file in a new tab, which isn't shown yet.
     fn load(&mut self, path: &Path) -> Result<usize, TextError> {
+        if media::is_media(path) {
+            // For the same error as other files that can't be opened.
+            std::fs::File::open(path)?;
+            self.tabs.push(editor::Doc::media(path));
+            return Ok(self.tabs.len() - 1);
+        }
         let mut buffer = Buffer::open(path)?;
         let shared = self.changes.opened(path, &mut buffer);
         let mut doc = editor::Doc::new(path, buffer);
@@ -991,7 +1003,7 @@ impl App {
                 }
             }
             Command::Find | Command::Replace => {
-                if let Some(doc) = doc {
+                if let Some(doc) = doc.filter(|d| d.media.is_none()) {
                     self.find.start(doc, command == Command::Replace);
                 }
             }
@@ -1686,7 +1698,7 @@ impl App {
 
     /// Save one tab. Returns false (and shows why) when it failed.
     fn save(&mut self, index: usize, ctx: &egui::Context) -> bool {
-        let Some(tab) = self.tabs.get_mut(index).filter(|t| !t.is_gone()) else {
+        let Some(tab) = self.tabs.get_mut(index).filter(|t| !t.is_gone() && t.media.is_none()) else {
             return false;
         };
         // Never write over a change nobody has seen yet.
@@ -1963,6 +1975,17 @@ impl eframe::App for App {
         if self.applied != Some(now) {
             ui.ctx().set_global_style(codecraft_theme::style(&now.0, now.1));
             self.applied = Some(now);
+        }
+        if self.code != self.look.code {
+            let old = editor::line_h();
+            fonts::set_size(&self.look.code);
+            if (&self.code.font, self.code.ligatures) != (&self.look.code.font, self.look.code.ligatures) {
+                fonts::install(ui.ctx(), &self.look.code);
+            }
+            self.code = self.look.code.clone();
+            for doc in &mut self.tabs {
+                doc.new_font(old);
+            }
         }
         if !ui.input(|i| i.pointer.any_down()) {
             self.gap = self.radii().gap;
@@ -2602,7 +2625,7 @@ impl App {
                         vec![Part::Icon(Icon::Branch, 12.0, p.muted), Part::Text(repo.branch.clone(), font.clone(), p.muted)],
                     );
                 }
-                if let Some(tab) = tab {
+                if let Some(tab) = tab.filter(|t| t.media.is_none()) {
                     let seg = |ui: &mut Ui, text: String, tip: &str| {
                         icons::chip(ui, &p, &style, &text, vec![Part::Text(text.clone(), font.clone(), p.muted)]).on_hover_text(tip)
                     };
@@ -2771,6 +2794,21 @@ impl App {
         }
         ui.painter().hline(crumbs.x_range(), crumbs.bottom(), Stroke::new(1.0, p.line_soft));
 
+        if let Some(mut media) = tab.media.take() {
+            let id = editor::view_id(side);
+            let wanted = tab.focus;
+            let focused = editor::take_keyboard(ui, tab, id, blocked, main);
+            if blocked && (self.terminals.console.had_focus || self.runs.console.had_focus) {
+                tab.focus = wanted;
+            }
+            media.show(ui, &p, tab.path().unwrap_or(Path::new("")), small, id, focused && !blocked, blocked);
+            tab.media = Some(media);
+            if focused && !main && !moving {
+                self.go_to_view(side);
+            }
+            return;
+        }
+
         let notice = tab.path().and_then(|path| self.servers.notice(tab.lang, path));
         let mut saved = Ok(());
         if let Some((kind, notice)) = notice {
@@ -2916,7 +2954,7 @@ impl App {
             let active = current == Some(i);
             let name = tab.map_or("Settings", |t| t.name.as_str());
             let modified = tab.is_some_and(|t| t.buffer.is_modified());
-            let missing = tab.is_some_and(|t| t.buffer.is_missing());
+            let missing = tab.is_some_and(editor::Doc::is_missing);
             let path = tab.and_then(|t| t.buffer.path()).map(Path::to_path_buf).unwrap_or_default();
             let change = self.change(&path);
             let rect = Rect::from_min_max(pos2(x, top), pos2(x + w, bar.bottom()));
@@ -2963,7 +3001,12 @@ impl App {
             ui.painter().galley(pos2(rect.left() + 34.0, y - g.size().y / 2.0), g, color);
             if missing {
                 ui.painter().hline(name_x, y + 1.0, Stroke::new(1.0, color));
-                resp.clone().on_hover_text("Deleted from disk. Saving creates it again.");
+                let again = if tab.is_some_and(|t| t.media.is_some()) {
+                    ""
+                } else {
+                    " Saving creates it again."
+                };
+                resp.clone().on_hover_text(format!("Deleted from disk.{again}"));
             }
             if x_resp.hovered() {
                 ui.painter().rect_filled(x_rect, r.small, p.raised);
@@ -3142,28 +3185,6 @@ fn home_relative(path: &Path) -> String {
         Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
         None => path.display().to_string(),
     }
-}
-
-/// Segoe UI (regular and semibold) and Cascadia Code from the system when present; otherwise egui's defaults.
-fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    let proportional = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
-    fonts.families.insert(egui::FontFamily::Name(icons::SEMIBOLD.into()), proportional);
-    if let Some(dir) = std::env::var_os("WINDIR").map(|w| PathBuf::from(w).join("Fonts")) {
-        let mut add = |name: &str, file: &str, family: egui::FontFamily| {
-            if let Ok(bytes) = std::fs::read(dir.join(file)) {
-                fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-                fonts.families.entry(family).or_default().insert(0, name.to_owned());
-            }
-        };
-        add("segoe-ui", "segoeui.ttf", egui::FontFamily::Proportional);
-        add("segoe-ui-semibold", "seguisb.ttf", egui::FontFamily::Name(icons::SEMIBOLD.into()));
-        add("cascadia-code", "CascadiaCode.ttf", egui::FontFamily::Monospace);
-        add("cascadia-mono", "CascadiaMono.ttf", egui::FontFamily::Name(cells::FAMILY.into()));
-    }
-    let code = fonts.families.get(&egui::FontFamily::Monospace).cloned().unwrap_or_default();
-    fonts.families.entry(egui::FontFamily::Name(cells::FAMILY.into())).or_default().extend(code);
-    ctx.set_fonts(fonts);
 }
 
 /// Keep number keys meant for an open menu from being typed into the code, which is drawn after it.

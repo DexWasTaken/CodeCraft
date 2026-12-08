@@ -11,7 +11,7 @@ CodeCraft (working title) is a native IDE in Rust + egui, built for one develope
 | v1 features | Tool windows + layout, a project-wide code model, search across everything, refactors, inspections and quick fixes, run/test/debug, VCS |
 | Code understanding | Hybrid: our own index (tree-sitter, every file) for structure and navigation, language servers for types, plus our own code where they fall short |
 | Layout | JetBrains-style: top toolbar, tool-window stripes on both edges, project tree, tabs + breadcrumbs, bottom tool window, status bar |
-| Themes | Dark (neutral charcoal, default), Light (pale mint), Forest (the icon's green), plus Black, Midnight, Ocean, Ember, Slate, Frosted, Violet, Paper and Contrast; custom themes; text colours chosen separately |
+| Themes | Dark (neutral charcoal, default), Light (pale mint), Forest (the icon's green), plus Black, Midnight, Ocean, Ember, Slate, Frosted, Violet, Paper and Contrast; custom themes; text colours and the code font chosen separately |
 | Corners | Square (flat, joined panels), Standard (floating panels, 8px, default), Rounded (16px panels, pill selections), or exact sizes with sliders |
 | Change colours | Yellow = modified, green = added, grey = removed, everywhere (gutter, tree, tabs, toolbar) |
 | Names | No JetBrains trademarks: "Find anything", "Quick fixes", etc. |
