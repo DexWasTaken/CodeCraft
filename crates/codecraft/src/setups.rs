@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::console::free_name;
 use crate::icons::{self, Icon, Tone};
-use crate::launch::{self, Package, Setup, Tests, What};
+use crate::launch::{self, Package, Runner, Setup, Tests, What};
 use crate::runs::Target;
 use crate::session;
 
@@ -45,8 +45,10 @@ impl Setups {
                 name: name.to_owned(),
             },
             _ => picked["tests"].as_str().map_or(Target::Current, |folder| {
+                let runner = Runner::ALL.into_iter().find(|r| picked["runner"] == r.name());
                 Target::Tests(Tests {
                     folder: folder.to_owned(),
+                    runner: runner.unwrap_or_default(),
                     ..Tests::default()
                 })
             }),
@@ -58,7 +60,7 @@ impl Setups {
         let picked = match &self.picked {
             Target::Setup(name) => json!({ "setup": name }),
             Target::Script { folder, name } => json!({ "script": name, "folder": folder }),
-            Target::Tests(tests) => json!({ "tests": tests.folder }),
+            Target::Tests(tests) => json!({ "tests": tests.folder, "runner": tests.runner.name() }),
             Target::Current | Target::File(_) => json!({}),
         };
         json!({ "picked": picked, "setups": self.all.iter().map(write_setup).collect::<Vec<_>>() })
@@ -490,6 +492,7 @@ mod tests {
             Target::Current,
             Target::Tests(Tests {
                 folder: "api".into(),
+                runner: Runner::Jest,
                 ..Tests::default()
             }),
             Target::Script {

@@ -227,6 +227,8 @@ struct App {
     problems: problems::Window,
     terminals: terminal::Terminals,
     runs: runs::Runs,
+    /// The tool window that has the keyboard.
+    tool_focus: Option<Tool>,
     setups: setups::Setups,
     /// The dialog to change those.
     setup_editor: Option<setups::Editor>,
@@ -362,6 +364,7 @@ impl App {
             problems: problems::Window::default(),
             terminals: terminal::Terminals::default(),
             runs: runs::Runs::default(),
+            tool_focus: None,
             setups: setups::Setups::load(store.dir(), &root),
             setup_editor: None,
             // What `CODECRAFT_OPEN` shows isn't from last time, and isn't kept.
@@ -2978,7 +2981,9 @@ impl App {
                     (rect.left() + 8.0, rect.right() - 8.0)
                 };
                 let underline = Rect::from_min_max(pos2(l, rect.bottom() - 2.0), pos2(rr, rect.bottom()));
-                ui.painter().rect_filled(underline, if square { 0.0 } else { 2.0 }, p.indicator);
+                let away = self.tool_focus.is_some_and(|t| self.tools.is_open(t));
+                ui.painter()
+                    .rect_filled(underline, if square { 0.0 } else { 2.0 }, if away { p.faint } else { p.indicator });
             } else if self.layout != Layout::One && self.views.contains(&i) {
                 let underline = Rect::from_min_max(pos2(rect.left() + 8.0, rect.bottom() - 2.0), pos2(rect.right() - 8.0, rect.bottom()));
                 ui.painter().rect_filled(underline, 2.0, p.faint);

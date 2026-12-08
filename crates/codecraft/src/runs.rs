@@ -222,7 +222,7 @@ pub struct Runs {
     /// The scripts of the project, from when the list was last opened.
     packages: Vec<Package>,
     /// The folders with tests, from then too.
-    suites: Vec<String>,
+    suites: Vec<Tests>,
     pub marks: Marks,
     tree: testing::View,
 }
@@ -573,6 +573,17 @@ impl Runs {
     }
 }
 
+impl Runs {
+    /// What to call tests. All tests in a folder get the name of what runs them when there are others in there.
+    fn title(&self, which: &Tests) -> String {
+        let same = |s: &&Tests| which.file.is_empty() && s.folder == which.folder && s.runner != which.runner;
+        match self.suites.iter().find(same) {
+            Some(_) => format!("{} ({})", which.title(), which.runner.name()),
+            None => which.title(),
+        }
+    }
+}
+
 impl App {
     /// The setup behind something to run. For the current file it is the one that is open now.
     fn setup_for(&self, target: &Target) -> Result<(Target, Setup), String> {
@@ -599,7 +610,7 @@ impl App {
                 },
             ),
             Target::Setup(name) => self.setups.named(name).cloned().ok_or("This run setup is gone.")?,
-            Target::Tests(which) => Setup::new(which.title(), What::Tests(which.clone(), Vec::new())),
+            Target::Tests(which) => Setup::new(self.runs.title(which), What::Tests(which.clone(), Vec::new())),
         };
         Ok((target.clone(), setup))
     }
@@ -833,11 +844,7 @@ impl App {
         ui.set_width(MENU_W);
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut rows = vec![(None, Target::Current)];
-        let suites = self.runs.suites.iter().map(|folder| Tests {
-            folder: folder.clone(),
-            ..Tests::default()
-        });
-        rows.extend(suites.map(|s| (None, Target::Tests(s))));
+        rows.extend(self.runs.suites.iter().map(|s| (None, Target::Tests(s.clone()))));
         let own = self.setups.all.iter().map(|s| Target::Setup(s.name.clone()));
         rows.extend(own.enumerate().map(|(i, t)| ((i == 0).then(|| "Run setups".to_owned()), t)));
         for package in &self.runs.packages {
@@ -917,9 +924,9 @@ impl App {
 /// The tests in a file, or the one with these names.
 fn in_file(path: &Path, names: Vec<String>) -> Tests {
     Tests {
-        folder: String::new(),
         file: path.display().to_string(),
         names,
+        ..Tests::default()
     }
 }
 

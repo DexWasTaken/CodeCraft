@@ -140,21 +140,36 @@ impl App {
         let mut ui = ui.new_child(egui::UiBuilder::new().id_salt(tool.name()).max_rect(rect).layout(layout));
         ui.set_clip_rect(rect.intersect(ui.clip_rect()));
         self.window_head(&mut ui, tool);
+        let body = ui.available_rect_before_wrap();
         if !matches!(tool, Tool::Project | Tool::Outline) {
-            let body = ui.available_rect_before_wrap();
             ui.painter().hline(body.x_range(), body.top(), Stroke::new(1.0, p.line_soft));
         }
+        self.window_body(&mut ui, tool);
+        // Only its place: asking for its response can take the keyboard away.
+        let focused = ui.memory(|m| m.focused());
+        let place = focused.and_then(|id| ui.ctx().viewport(|v| v.this_pass.widgets.get(id).map(|w| w.rect)));
+        if place.is_some_and(|r| body.contains(r.center())) {
+            self.tool_focus = Some(tool);
+            // The same line as under the tab of a file that has the keyboard.
+            let line = body.with_max_y(body.top() + 2.0);
+            ui.painter().rect_filled(line, 0.0, p.indicator);
+        } else if self.tool_focus == Some(tool) {
+            self.tool_focus = None;
+        }
+    }
+
+    fn window_body(&mut self, ui: &mut Ui, tool: Tool) {
         match tool {
-            Tool::Project => self.project(&mut ui),
-            Tool::Outline => self.outline(&mut ui),
-            Tool::Find => self.find_body(&mut ui),
-            Tool::Run => self.run_body(&mut ui),
-            Tool::Terminal => self.terminal_body(&mut ui),
-            Tool::Problems => self.problems_body(&mut ui),
-            Tool::Git => self.git_body(&mut ui),
+            Tool::Project => self.project(ui),
+            Tool::Outline => self.outline(ui),
+            Tool::Find => self.find_body(ui),
+            Tool::Run => self.run_body(ui),
+            Tool::Terminal => self.terminal_body(ui),
+            Tool::Problems => self.problems_body(ui),
+            Tool::Git => self.git_body(ui),
             Tool::History => {
                 let doc = self.active.and_then(|i| self.tabs.get_mut(i));
-                if let Some(error) = self.history.show(&mut ui, doc, &p) {
+                if let Some(error) = self.history.show(ui, doc, &self.palette) {
                     self.error = Some(error);
                 }
             }

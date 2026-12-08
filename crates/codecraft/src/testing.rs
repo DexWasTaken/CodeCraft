@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use codecraft_syntax::Lang;
+use codecraft_syntax::{ANY, Lang, Test, begins};
 use codecraft_terminal::{Size, Terminal};
 use codecraft_text::Rope;
 use codecraft_theme::Palette;
@@ -17,9 +17,8 @@ use serde_json::{Value, json};
 use crate::editor::Doc;
 use crate::icons::{self, ChipStyle, Icon, Part, Tone};
 use crate::index;
-use crate::launch::Tests;
+use crate::launch::{Runner, Tests};
 
-const PYTEST: &str = include_str!("../reporters/codecraft_pytest.py");
 const ROW_H: f32 = 24.0;
 const HEAD_H: f32 = 30.0;
 /// With more tests than this, only what has a failed one in it starts open.
@@ -29,16 +28,28 @@ const MAX_LINES: usize = 3000;
 /// How much to read at once while tests run.
 const MAX_READ: u64 = 4 << 20;
 
-/// A test by its file, and its name in there as the runner writes it. Without a name it is the whole file.
+/// A test by its file, and its name in there as the runner writes it. For Vitest and Jest that is a list of names
+/// in JSON. Without a name it is the whole file.
 pub type Only = (PathBuf, String);
 
 /// The folder where a run keeps its reporter and results. It goes away with this.
 #[derive(Debug)]
 pub struct Scratch(pub PathBuf);
 
+impl Runner {
+    /// The file with its reporter, and what is in there.
+    fn reporter(self) -> (&'static str, &'static str) {
+        match self {
+            Runner::Pytest => ("codecraft_pytest.py", include_str!("../reporters/codecraft_pytest.py")),
+            Runner::Vitest => ("codecraft_vitest.mjs", include_str!("../reporters/codecraft_vitest.mjs")),
+            Runner::Jest => ("codecraft_jest.cjs", include_str!("../reporters/codecraft_jest.cjs")),
+        }
+    }
+}
+
 impl Scratch {
     /// With the reporter in it, and the list of the only tests to run when there is one.
-    pub fn new(only: &[Only]) -> std::io::Result<Scratch> {
+    pub fn new(runner: Runner, only: &[Only]) -> std::io::Result<Scratch> {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let since = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis();
         let name = format!("codecraft-tests-{}-{since}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
@@ -46,12 +57,16 @@ impl Scratch {
         // This fails when it is there already, as then it isn't ours.
         std::fs::create_dir(&folder)?;
         let scratch = Scratch(folder);
-        std::fs::write(scratch.0.join("codecraft_pytest.py"), PYTEST)?;
+        std::fs::write(scratch.reporter(runner), runner.reporter().1)?;
         if !only.is_empty() {
             let all: Vec<Value> = only.iter().map(|o| json!([o.0.to_string_lossy(), o.1])).collect();
             std::fs::write(scratch.only(), Value::from(all).to_string())?;
         }
         Ok(scratch)
+    }
+
+    pub fn reporter(&self, runner: Runner) -> PathBuf {
+        self.0.join(runner.reporter().0)
     }
 
     pub fn results(&self) -> PathBuf {
@@ -127,7 +142,7 @@ impl Marks {
             let folder = key(&root.join(&which.folder));
             self.files.retain(|file, _| !Path::new(file).starts_with(&folder));
         } else if let Some(tests) = self.files.get_mut(&key(&root.join(&which.file))) {
-            tests.retain(|(names, _), _| !names.starts_with(&which.names));
+            tests.retain(|(names, _), _| !begins(names, &which.names));
         }
     }
 
@@ -140,9 +155,17 @@ impl Marks {
         };
     }
 
-    /// How a test went, or all tests in a class.
-    fn of(&self, file: &str, names: &[String]) -> Option<How> {
-        let all = self.files.get(file)?.iter().filter(|t| t.0.0.starts_with(names));
+    /// How a test went, or all tests in a class. `others` are the tests in the same file.
+    fn of(&self, file: &str, names: &[String], others: &[Test]) -> Option<How> {
+        let is_open = |names: &[String]| names.iter().any(|n| n.contains(ANY));
+        // With a name that isn't known, the ones that another test is sure of don't count.
+        let sure: Vec<&Test> = if is_open(names) {
+            others.iter().filter(|o| o.names.len() == names.len() && !is_open(&o.names)).collect()
+        } else {
+            Vec::new()
+        };
+        let mine = |t: &[String]| begins(t, names) && !sure.iter().any(|o| t.starts_with(&o.names));
+        let all = self.files.get(file)?.iter().filter(|t| mine(&t.0.0));
         let all: Vec<How> = all.map(|t| *t.1).collect();
         [How::Failed, How::Running, How::Passed, How::Skipped].into_iter().find(|h| all.contains(h))
     }
@@ -153,7 +176,7 @@ impl Marks {
             return;
         }
         let file = doc.path().map(key).unwrap_or_default();
-        let went: Vec<Option<How>> = doc.tests.iter().map(|t| self.of(&file, &t.names)).collect();
+        let went: Vec<Option<How>> = doc.tests.iter().map(|t| self.of(&file, &t.names, &doc.tests)).collect();
         // A class hasn't passed while some of its tests didn't run.
         let all_ran = |at: usize| {
             let inside = doc
@@ -170,13 +193,43 @@ impl Marks {
     }
 }
 
+/// The file and names of a test for Vitest or Jest, which can have anything in them: `["a.test.ts","Cart","adds up"]`.
+fn list(id: &str) -> Option<Vec<String>> {
+    let all: Vec<String> = serde_json::from_str(id).ok()?;
+    (!all.is_empty()).then_some(all)
+}
+
 /// The file, names and brackets in the name of a test: `tests/test_a.py::TestCart::test_add[1-2]`.
-fn parts(id: &str) -> (&str, Vec<String>, &str) {
+fn parts(id: &str) -> (String, Vec<String>, String) {
+    if let Some(mut all) = list(id) {
+        return (all.remove(0), all, String::new());
+    }
     let (file, rest) = id.split_once("::").unwrap_or((id, ""));
     // What is in the brackets can be anything.
     let (names, case) = rest.split_at(rest.find('[').unwrap_or(rest.len()));
     let names = names.split("::").filter(|n| !n.is_empty()).map(str::to_owned).collect();
-    (file, names, case)
+    (file.to_owned(), names, case.to_owned())
+}
+
+/// The id of what is called `name` inside of another one.
+fn inside(id: &str, name: &str) -> String {
+    match list(id) {
+        Some(mut all) => {
+            all.push(name.to_owned());
+            json!(all).to_string()
+        }
+        None => format!("{id}::{name}"),
+    }
+}
+
+/// Its names, for above its output.
+fn title(id: &str) -> String {
+    let name = match list(id) {
+        Some(all) if all.len() > 1 => all[1..].join(" > "),
+        Some(all) => all.concat(),
+        None => id.split_once("::").map_or(id, |n| n.1).to_owned(),
+    };
+    name.replace(char::is_control, " ")
 }
 
 /// The run itself, a file, a class, a test with several cases, or a test.
@@ -193,6 +246,8 @@ struct Node {
     /// How many tests in here are at each step.
     counts: [usize; 5],
     time: f64,
+    /// How much of that is its own.
+    took: f64,
     text: String,
     line: usize,
     /// The file and line (from 0) where it failed.
@@ -223,7 +278,9 @@ impl Open {
         }
         let text = text.or_else(|| index::read_text(&self.path).map(|t| Rope::from_str(&t))).unwrap_or_default();
         let tests = codecraft_syntax::tests(Lang::from_path(&self.path), &text);
-        tests.iter().find(|t| t.names == self.names).map_or(self.line, |t| t.line)
+        let same = tests.iter().find(|t| t.names == self.names);
+        let like = || tests.iter().find(|t| t.names.len() == self.names.len() && begins(&self.names, &t.names));
+        same.or_else(like).map_or(self.line, |t| t.line)
     }
 }
 
@@ -328,13 +385,19 @@ impl Results {
                 self.set(at, How::Running, marks);
             }
             "done" => self.done(id, event, marks),
+            // What a file says outside of its tests.
+            "text" => {
+                let at = self.node(id);
+                self.nodes[at].text = event["text"].as_str().unwrap_or_default().to_owned();
+                self.detail = None;
+            }
             _ => {}
         }
     }
 
     fn done(&mut self, id: &str, event: &Value, marks: &mut Marks) {
         // Tests are known by now. This is a file or class that couldn't be read.
-        let broken = self.known.get(id).is_none_or(|at| self.nodes[*at].own.is_none());
+        let broken = self.known.get(id).is_none_or(|at| self.nodes[*at].own.is_none() || self.nodes[*at].broken);
         let at = self.test(id, 0);
         let place = &event["place"];
         let place = place[0].as_str().map(|path| {
@@ -345,7 +408,9 @@ impl Results {
         node.broken = broken;
         node.text = event["text"].as_str().unwrap_or_default().to_owned();
         node.place = place;
-        let more = event["time"].as_f64().unwrap_or_default();
+        // A test can be done more than once. The last time counts.
+        let took = event["time"].as_f64().unwrap_or_default();
+        let more = took - std::mem::replace(&mut node.took, took);
         self.up(at, |n| n.time += more);
         let how = match event["how"].as_str().unwrap_or_default() {
             "passed" => How::Passed,
@@ -378,9 +443,15 @@ impl Results {
     pub fn failed(&self) -> Vec<Only> {
         let failed = self.nodes.iter().filter(|n| n.own == Some(How::Failed));
         let only = failed.map(|node| {
-            let (file, name) = node.id.split_once("::").unwrap_or((&node.id, ""));
+            let (file, name) = match list(&node.id) {
+                Some(all) => (all[0].clone(), json!(all[1..]).to_string()),
+                None => {
+                    let (file, name) = node.id.split_once("::").unwrap_or((&node.id, ""));
+                    (file.to_owned(), name.to_owned())
+                }
+            };
             let path = self.base.join(file).components().collect::<PathBuf>();
-            (path, if node.broken { String::new() } else { name.to_owned() })
+            (path, if node.broken { String::new() } else { name })
         });
         let only: Vec<Only> = only.collect();
         if only.iter().all(|o| o.0.is_file()) { only } else { Vec::new() }
@@ -391,21 +462,24 @@ impl Results {
         if let Some(at) = self.known.get(id).copied().filter(|at| self.nodes[*at].own.is_some()) {
             return at;
         }
-        let (file, names, case) = parts(id);
-        let mut at = self.child(0, file, file.to_owned());
-        for name in &names {
-            let id = format!("{}::{name}", self.nodes[at].id);
-            at = self.child(at, name, id);
-        }
-        if !case.is_empty() {
-            at = self.child(at, case, id.to_owned());
-        }
+        let at = self.node(id);
         self.nodes[at].line = line;
         if self.nodes[at].own.is_none() {
             self.nodes[at].own = Some(How::Waiting);
             self.up(at, |n| n.counts[How::Waiting as usize] += 1);
         }
         at
+    }
+
+    fn node(&mut self, id: &str) -> usize {
+        let (file, names, case) = parts(id);
+        let whole = if list(id).is_some() { json!([file]).to_string() } else { file.clone() };
+        let mut at = self.child(0, &file, whole);
+        for name in &names {
+            let id = inside(&self.nodes[at].id, name);
+            at = self.child(at, name, id);
+        }
+        if case.is_empty() { at } else { self.child(at, &case, id.to_owned()) }
     }
 
     fn child(&mut self, parent: usize, name: &str, id: String) -> usize {
@@ -427,6 +501,7 @@ impl Results {
             own: None,
             counts: [0; 5],
             time: 0.0,
+            took: 0.0,
             text: String::new(),
             line: 0,
             place: None,
@@ -459,7 +534,7 @@ impl Results {
         if !self.nodes[at].broken {
             let (file, names, case) = parts(&self.nodes[at].id);
             let how = Some(how).filter(|h| *h != How::Waiting);
-            marks.set(&self.base.join(file), (names, case.to_owned()), how);
+            marks.set(&self.base.join(file), (names, case), how);
         }
     }
 
@@ -503,19 +578,19 @@ impl Results {
         all
     }
 
-    /// "1 failed, 12 passed".
-    fn summary(&self) -> String {
+    /// "1 failed" and "12 passed".
+    fn summary(&self) -> Vec<(How, String)> {
         let root = &self.nodes[0];
         let counted = [How::Failed, How::Passed, How::Skipped].into_iter().filter(|h| root.count(*h) > 0);
-        let mut all: Vec<String> = counted.map(|h| format!("{} {}", root.count(h), h.word())).collect();
+        let mut all: Vec<(How, String)> = counted.map(|h| (h, format!("{} {}", root.count(h), h.word()))).collect();
         let left = root.count(How::Waiting) + root.count(How::Running);
         if left > 0 {
-            all.push(format!("{left} {}", if self.over { "not run" } else { "to go" }));
+            all.push((How::Waiting, format!("{left} {}", if self.over { "not run" } else { "to go" })));
         }
         if all.is_empty() {
-            return "Looking for tests…".to_owned();
+            all.push((How::Waiting, "Looking for tests…".to_owned()));
         }
-        all.join(", ")
+        all
     }
 
     /// What a double click opens.
@@ -547,8 +622,7 @@ impl Results {
             if i == at {
                 all.push(node.text.clone());
             } else if !node.text.is_empty() {
-                let name = node.id.split_once("::").map_or(node.id.as_str(), |n| n.1);
-                all.push(format!("\x1b[1m{}\x1b[0m\n{}", name.replace(char::is_control, " "), node.text));
+                all.push(format!("\x1b[1m{}\x1b[0m\n{}", title(&node.id), node.text));
             }
         }
         all.retain(|t| !t.is_empty());
@@ -646,10 +720,18 @@ impl Results {
             let tip = "Run only the failed tests again";
             again = icons::chip(&mut bar, p, &style, tip, parts).on_hover_text(tip).clicked();
         }
-        let color = if failed > 0 { p.error } else { p.muted };
+        let mut job = egui::text::LayoutJob::default();
+        for (i, (how, text)) in self.summary().into_iter().enumerate() {
+            let (font, color) = match how {
+                How::Failed => (icons::semibold(12.0), p.error),
+                How::Passed => (icons::ui_font(12.0), p.ok),
+                _ => (icons::ui_font(12.0), p.muted),
+            };
+            job.append(&text, if i == 0 { 0.0 } else { 10.0 }, egui::TextFormat::simple(font, color));
+        }
         bar.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(egui::RichText::new(self.summary()).size(12.0).color(color)).truncate());
+            ui.add(egui::Label::new(job).truncate());
         });
         again
     }
@@ -815,6 +897,10 @@ mod tests {
         json!({"kind": "done", "id": id, "how": how, "time": 0.5, "text": format!("{id} says hi"), "place": null})
     }
 
+    fn totals(results: &Results) -> String {
+        results.summary().into_iter().map(|s| s.1).collect::<Vec<_>>().join(", ")
+    }
+
     fn started(marks: &mut Marks) -> Results {
         let mut results = Results::new(&Tests::default(), false, Path::new("base"), marks);
         let ids = [
@@ -836,7 +922,7 @@ mod tests {
     fn results_are_a_tree_that_counts() {
         let mut marks = Marks::default();
         let mut results = started(&mut marks);
-        assert_eq!(results.summary(), "4 to go");
+        assert_eq!(totals(&results), "4 to go");
         play(
             &mut results,
             &mut marks,
@@ -849,7 +935,7 @@ mod tests {
             ],
         );
         results.end(false, &mut marks);
-        assert_eq!(results.summary(), "1 failed, 2 passed, 1 skipped");
+        assert_eq!(totals(&results), "1 failed, 2 passed, 1 skipped");
         let row = |i: &usize| (results.nodes[*i].depth, results.nodes[*i].name.as_str(), results.how(*i));
         assert_eq!(
             results.rows(false).iter().map(row).collect::<Vec<_>>(),
@@ -889,7 +975,7 @@ mod tests {
             ],
         );
         let file = key(&Path::new("base").join("t/test_a.py"));
-        let of = |marks: &Marks, name: &str| marks.of(&file, &[name.to_owned()]);
+        let of = |marks: &Marks, name: &str| marks.of(&file, &[name.to_owned()], &[]);
         assert_eq!(of(&marks, "TestX"), Some(How::Passed));
         assert_eq!(of(&marks, "test_2"), Some(How::Failed));
         assert_eq!(of(&marks, "test_9"), None);
@@ -915,6 +1001,37 @@ mod tests {
             assert_eq!(results.how(results.known["test_b.py::test_3"]), how);
             assert_eq!(results.how(results.known["t/test_a.py"]), How::Waiting);
         }
+    }
+
+    #[test]
+    fn script_tests_can_have_anything_in_their_names() {
+        let mut marks = Marks::default();
+        let mut results = Results::new(&Tests::default(), false, Path::new("base"), &mut marks);
+        let id = |names: &[&str]| json!(names).to_string();
+        let (one, two) = (id(&["a.test.ts", "x::y [1]", "adds 1"]), id(&["a.test.ts", "x::y [1]", "other"]));
+        let events = [
+            json!({"kind": "begin", "root": "base"}),
+            json!({"kind": "text", "id": id(&["a.test.ts"]), "text": "hello"}),
+            json!({"kind": "found", "tests": [[one, 0], [two, 0]]}),
+            // It failed at first, and then ran again.
+            done(&one, "failed"),
+            done(&one, "passed"),
+            done(&two, "failed"),
+            done(&id(&["b.test.ts"]), "failed"),
+        ];
+        play(&mut results, &mut marks, &events);
+        assert_eq!(totals(&results), "2 failed, 1 passed");
+        assert!((results.nodes[0].time - 1.5).abs() < 1e-9);
+        assert!(results.text(1).starts_with("hello\n\n\x1b[1mx::y [1] > adds 1\x1b[0m\n"));
+        let test = |name: String| Test {
+            names: vec!["x::y [1]".to_owned(), name],
+            line: 0,
+        };
+        let (open, sure) = (test(format!("{ANY}")), test("other".to_owned()));
+        let file = key(&Path::new("base").join("a.test.ts"));
+        assert_eq!(marks.of(&file, &open.names, &[open.clone(), sure.clone()]), Some(How::Passed));
+        assert_eq!(marks.of(&file, &open.names[..1], &[open.clone(), sure]), Some(How::Failed));
+        assert_eq!(marks.of(&key(&Path::new("base").join("b.test.ts")), &[], &[]), None);
     }
 
     #[test]

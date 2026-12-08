@@ -125,7 +125,7 @@ CodeCraft is a working tool first. Anyone fluent in a JetBrains IDE should find 
 The reference implementation is [design/editor-sketch.html](design/editor-sketch.html); screenshots of every theme and corner style are in [design/screenshots/](design/screenshots/). The Rust tokens live in `crates/codecraft-theme`.
 
 **Key Characteristics:**
-- Three main themes on one token set: Dark (charcoal, default), Light (pale mint), Forest (the icon's green). Eight more (Black, Midnight, Ocean, Ember, Slate, Violet, Paper, Contrast) and the user's own use the same tokens, some with their own accent colour.
+- Three main themes on one token set: Dark (charcoal, default), Light (pale mint), Forest (the icon's green). Nine more (Black, Midnight, Ocean, Ember, Slate, Frosted, Violet, Paper, Contrast) and the user's own use the same tokens, some with their own accent colour.
 - Three corner styles that change layout, not just radii: Square (flat, joined panels), Standard (floating panels), Rounded (large radii, pill selections).
 - One change-colour code everywhere, taken from the icon's window dots.
 
@@ -186,8 +186,8 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 
 ## Components
 
-- **Tabs:** file-type badge, name coloured by change state, close button. The active tab takes the editor background and a 2px indicator underline.
-- **Gutter:** line number, marker column (breakpoint, quick-fix bulb), fold arrow, then a 4px change bar (yellow modified, green added) or a grey wedge for removed lines, and a 1px line in see-through `muted` before the code.
+- **Tabs:** file-type badge, name coloured by change state, close button. The active tab takes the editor background and a 2px indicator underline. While a tool window has the keyboard, that underline is `faint` and the window has the 2px `indicator` line under its head.
+- **Gutter:** line number, marker column (breakpoint, quick-fix bulb), fold arrow, then a 4px change bar (yellow modified, green added) or a grey wedge for removed lines, and a 1px line in faint, see-through `muted` before the code.
 - **Scroll bars:** 8px, see-through, in the colour of muted text, over the content. They always show when something scrolls, and get wider and clearer under the pointer. The project tree scrolls sideways too. The editor has five empty lines after the last one, and nothing springs back at the end.
 - **Problems:** a wavy underline, the line number in the problem's colour with its icon at the gutter's left edge, and a 6x3px mark on the right edge of the editor. Unused code is faded, except on the caret's line.
 - **Indent lines:** 1px `line_soft` lines from under a block's first line to above its last, none at the left edge. The one for the block around the caret uses `line_number` at 70%.

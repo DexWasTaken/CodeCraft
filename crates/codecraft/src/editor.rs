@@ -2040,10 +2040,10 @@ pub fn show(
         }
         // Between the numbers and the code.
         let x = gutter_x + gutter_w + TEXT_PAD - 4.0;
-        painter.vline(x, clip_rect.y_range(), Stroke::new(1.0, p.muted.gamma_multiply(0.45)));
+        painter.vline(x, clip_rect.y_range(), Stroke::new(1.0, p.muted.gamma_multiply(0.22)));
         tips.over(ui, doc, over.filter(|_| window_focused && !blocked));
         if let Some(name) = over_test.and_then(|i| doc.tests.get(i)).and_then(|t| t.names.last()) {
-            resp.on_hover_text_at_pointer(format!("Run {name}"));
+            resp.on_hover_text_at_pointer(format!("Run {}", name.replace(codecraft_syntax::ANY, "…")));
         } else if !under_pointer.is_empty() {
             resp.on_hover_ui_at_pointer(|ui| problems::details(ui, p, &under_pointer));
         }

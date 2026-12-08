@@ -9,7 +9,7 @@ const fn c(hex: u32) -> Color32 {
 }
 
 /// Every theme, by name. The first three are in the toolbar's theme menu.
-pub const THEMES: [(&str, Palette); 11] = [
+pub const THEMES: [(&str, Palette); 12] = [
     ("Dark", DARK),
     ("Light", LIGHT),
     ("Forest", FOREST),
@@ -18,6 +18,7 @@ pub const THEMES: [(&str, Palette); 11] = [
     ("Ocean", OCEAN),
     ("Ember", EMBER),
     ("Slate", SLATE),
+    ("Frosted", FROSTED),
     ("Violet", VIOLET),
     ("Paper", PAPER),
     ("Contrast", CONTRAST),
@@ -290,6 +291,46 @@ const SLATE: Palette = Palette {
         constant: c(0x79B8FF),
     },
     ..DARK
+};
+
+/// Cool blue-grey with icy accents.
+const FROSTED: Palette = Palette {
+    shell: c(0x252A35),
+    panel: c(0x2A303C),
+    editor: c(0x2E3441),
+    raised: c(0x434C5F),
+    hover: c(0x394151),
+    line: c(0x465065),
+    line_soft: c(0x3A4253),
+    text: c(0xD8DEE9),
+    muted: c(0xB2BDCE),
+    faint: c(0x9AA5B8),
+    select: c(0x3F6285),
+    select_soft: c(0x3C4C62),
+    caret_line: c(0x343B4A),
+    indicator: c(0x88C0D0),
+    line_number: c(0x909DB7),
+    caret: c(0xD8DEE9),
+    link: c(0x88C0D0),
+    ok: c(0xA3BE8C),
+    warn: c(0xEBCB8B),
+    error: c(0xF2A3A9),
+    modified: c(0xEBCB8B),
+    modified_text: c(0xEBCB8B),
+    added: c(0xA3BE8C),
+    added_text: c(0xA3BE8C),
+    removed: c(0xBF616A),
+    syntax: Syntax {
+        plain: c(0xD8DEE9),
+        punct: c(0xECEFF4),
+        keyword: c(0x81A1C1),
+        string: c(0xA3BE8C),
+        type_name: c(0x8FBCBB),
+        number: c(0xB790B0),
+        comment: c(0x959DAE),
+        function: c(0x88C0D0),
+        constant: c(0xD8DEE9),
+    },
 };
 
 /// Dusky purple.

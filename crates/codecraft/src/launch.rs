@@ -1,6 +1,7 @@
 //! What can be run, and how: a file, a script from `package.json`, or any command. Looking for scripts only
 //! reads files. `prepare` may run programs, so that is only for when the user runs something.
 
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -32,6 +33,8 @@ const PYTHON_PROJECT: [&str; 10] = [
 ];
 /// Longer lists of files may not fit in a command.
 const MAX_ARGS: usize = 8000;
+/// What can be between the names of a group and a test, in a pattern.
+const BETWEEN: &str = " (?:> )?";
 /// How many folders to search for one at most.
 const MAX_FOLDERS: usize = 400;
 
@@ -47,11 +50,34 @@ pub enum What {
     Tests(Tests, Vec<Only>),
 }
 
+/// What runs tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Runner {
+    #[default]
+    Pytest,
+    Vitest,
+    Jest,
+}
+
+impl Runner {
+    pub const ALL: [Runner; 3] = [Runner::Pytest, Runner::Vitest, Runner::Jest];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Runner::Pytest => "pytest",
+            Runner::Vitest => "Vitest",
+            Runner::Jest => "Jest",
+        }
+    }
+}
+
 /// Which tests to run: all in a folder, all in a file, or a class or test in there.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tests {
     /// From the project folder on, and empty for that itself. Only for all tests in there.
     pub folder: String,
+    /// Also only for those. A file knows its own.
+    pub runner: Runner,
     pub file: String,
     pub names: Vec<String>,
 }
@@ -59,7 +85,7 @@ pub struct Tests {
 impl Tests {
     pub fn title(&self) -> String {
         match (self.names.last(), self.file.as_str(), self.folder.as_str()) {
-            (Some(name), ..) => name.clone(),
+            (Some(name), ..) => name.replace(codecraft_syntax::ANY, "…").replace(char::is_control, " "),
             (_, "", "") => "All tests".to_owned(),
             (_, "", folder) => format!("All tests in {folder}"),
             (_, file, _) => setup::name_of(Path::new(file)),
@@ -182,7 +208,7 @@ pub fn prepare(what: &Setup, root: &Path, python: Option<&Path>) -> Result<Prepa
         }
         What::Script { folder, name } => script(&plain(root, folder), name, args, root)?,
         What::Command(text) => command(text, args, what, root, python)?,
-        What::Tests(which, only) => pytest(which, only, args, root, python)?,
+        What::Tests(which, only) => tests(which, only, args, root, python)?,
     };
     if !what.folder.trim().is_empty() {
         ready.launch.folder = plain(root, &what.folder);
@@ -229,9 +255,56 @@ fn python_path(launch: &mut Launch, roots: &[&Path], last: Option<&Path>) {
 
 /// Whether a file has tests, going by its name.
 pub fn has_tests(path: &Path) -> bool {
+    is_python_test(path) || (is_script_test(path) && script_runner(path, &mut HashMap::new()).is_some())
+}
+
+fn is_python_test(path: &Path) -> bool {
     let name = setup::name_of(path).to_lowercase();
     let stem = name.strip_suffix(".py");
     stem.is_some_and(|s| s.starts_with("test_") || s.ends_with("_test") || s == "tests")
+}
+
+/// Whether a file is called like one with tests for Vitest or Jest. Other tools use the same names.
+fn is_script_test(path: &Path) -> bool {
+    let name = setup::name_of(path).to_lowercase();
+    let stem = name.rsplit_once('.').map_or("", |n| n.0);
+    let script = kind(path).is_some_and(|k| k != Kind::Python) && !stem.ends_with(".d");
+    let near = path.parent().is_some_and(|f| f.ends_with("__tests__"));
+    script && (near || [".test", ".spec"].iter().any(|e| stem.ends_with(e)) || ["test", "spec"].contains(&stem))
+}
+
+/// What runs the tests in a script, and the folder to do that from. `known` has the folders that were looked at.
+fn script_runner(file: &Path, known: &mut HashMap<PathBuf, (Option<Runner>, bool)>) -> Option<(Runner, PathBuf)> {
+    for folder in file.ancestors().skip(1) {
+        let (runner, last) = *known.entry(folder.to_path_buf()).or_insert_with(|| runner_in(folder));
+        if runner.is_some() || last {
+            return runner.map(|r| (r, folder.to_path_buf()));
+        }
+    }
+    None
+}
+
+/// What a folder is set up to run its tests with, and whether nothing above it counts. This only reads.
+fn runner_in(folder: &Path) -> (Option<Runner>, bool) {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let names: Vec<String> = files.map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+    let has = |start: &str| names.iter().any(|n| n.starts_with(start));
+    let is = |name: &str| names.iter().any(|n| n == name);
+    let package = if is("package.json") { read(&folder.join("package.json")) } else { None }.unwrap_or_default();
+    let needs = |name: &str| ["dependencies", "devDependencies"].iter().any(|d| !package[*d][name].is_null());
+    let scripts = package["scripts"].as_object();
+    let runs = |name: &str| scripts.is_some_and(|s| s.values().filter_map(Value::as_str).any(|s| s.split_whitespace().any(|w| w == name)));
+    let runner = match () {
+        // These start it in a way of their own.
+        () if is("angular.json") || needs("react-scripts") => return (None, true),
+        () if has("vitest.config.") || has("vitest.workspace.") => Some(Runner::Vitest),
+        () if has("jest.config.") || package["jest"].is_object() => Some(Runner::Jest),
+        () if needs("vitest") || runs("vitest") => Some(Runner::Vitest),
+        () if needs("jest") || runs("jest") => Some(Runner::Jest),
+        () if has("vite.config.") && tool(&folder.join("x"), "vitest", "vitest").is_some() => Some(Runner::Vitest),
+        () => None,
+    };
+    (runner, is(".git"))
 }
 
 /// The folder that the tests in a file run from: that of the closest Python project around it.
@@ -243,22 +316,166 @@ fn tests_folder(file: &Path, root: &Path) -> PathBuf {
 }
 
 /// The folders with tests to run all at once, out of the files in a project. This only looks.
-pub fn suites<'a>(files: impl Iterator<Item = &'a Path>, root: &Path) -> Vec<String> {
-    let mut near: Vec<&Path> = files.filter(|f| has_tests(f)).filter_map(Path::parent).collect();
-    near.sort_unstable();
-    near.dedup();
-    let folder = |near: &Path| tests_folder(&near.join("x"), root).strip_prefix(root).map(|f| f.display().to_string());
-    let mut all: Vec<String> = near.into_iter().filter_map(|n| folder(n).ok()).collect();
-    all.sort();
-    all.dedup();
-    all
+pub fn suites<'a>(files: impl Iterator<Item = &'a Path>, root: &Path) -> Vec<Tests> {
+    let (mut python, mut scripts) = (BTreeSet::new(), BTreeSet::new());
+    for file in files {
+        let near = file.parent().unwrap_or(root);
+        if is_python_test(file) {
+            python.insert(near);
+        } else if is_script_test(file) {
+            scripts.insert(near);
+        }
+    }
+    let mut known = HashMap::new();
+    let python = python.into_iter().map(|near| (Runner::Pytest, tests_folder(&near.join("x"), root)));
+    let scripts = scripts.into_iter().filter_map(|near| script_runner(&near.join("x"), &mut known));
+    let all: BTreeSet<(String, Runner)> = python
+        .chain(scripts)
+        .filter_map(|(runner, folder)| Some((folder.strip_prefix(root).ok()?.display().to_string(), runner)))
+        .collect();
+    let suite = |(folder, runner)| Tests {
+        folder,
+        runner,
+        ..Tests::default()
+    };
+    all.into_iter().map(suite).collect()
 }
 
-fn pytest(which: &Tests, only: &[Only], args: Vec<OsString>, root: &Path, python: Option<&Path>) -> Result<Prepared, Failure> {
+/// Work out how to run tests.
+fn tests(which: &Tests, only: &[Only], args: Vec<OsString>, root: &Path, python: Option<&Path>) -> Result<Prepared, Failure> {
     let file = (!which.file.is_empty()).then(|| plain(root, &which.file));
     if let Some(file) = file.as_ref().filter(|f| !f.is_file()) {
         return Err(format!("{} doesn't exist.", file.display()).into());
     }
+    let (runner, folder) = match &file {
+        Some(file) if !is_python_test(file) => {
+            script_runner(file, &mut HashMap::new()).ok_or_else(|| Failure::from("This project isn't set up for Vitest or Jest.".to_owned()))?
+        }
+        _ => (which.runner, plain(root, &which.folder)),
+    };
+    match runner {
+        Runner::Pytest => pytest(which, only, args, root, python),
+        _ => script_tests(runner, &folder, which, only, file.as_deref(), args, root),
+    }
+}
+
+/// Run tests with the Vitest or Jest of the project.
+fn script_tests(
+    runner: Runner,
+    folder: &Path,
+    which: &Tests,
+    only: &[Only],
+    file: Option<&Path>,
+    args: Vec<OsString>,
+    root: &Path,
+) -> Result<Prepared, Failure> {
+    let jest = runner == Runner::Jest;
+    let name = if jest { "jest" } else { "vitest" };
+    let near = folder.join("x");
+    let script = tool(&near, name, name).or_else(|| tool(&near, "jest-cli", "jest").filter(|_| jest));
+    let script = script.ok_or_else(|| no_runner(runner, folder))?;
+    let mut files: Vec<&Path> = only.iter().map(|o| o.0.as_path()).chain(file.filter(|_| only.is_empty())).collect();
+    files.sort_unstable();
+    files.dedup();
+    if files.iter().map(|f| f.as_os_str().len() + 3).sum::<usize>() > MAX_ARGS {
+        files.clear();
+    }
+    let mut launch = start(find_node()?, folder);
+    let mut line = start(name.into(), folder);
+    if !jest {
+        launch.args.push("run".into());
+    } else if !files.is_empty() {
+        launch.args.push("--runTestsByPath".into());
+    }
+    line.args = launch.args.clone();
+    launch.args.extend(files.iter().map(|f| f.as_os_str().to_owned()));
+    line.args
+        .extend(files.iter().map(|f| f.strip_prefix(folder).unwrap_or(f).as_os_str().to_owned()));
+    let mut rest = Vec::new();
+    if let Some(pattern) = pattern(which, only) {
+        rest.extend(["-t".into(), pattern.into()]);
+    }
+    rest.extend(args);
+    launch.args.extend(rest.iter().cloned());
+    line.args.extend(rest);
+    let scratch = Scratch::new(runner, &[]).map_err(no_scratch)?;
+    let option = if jest { "--reporters" } else { "--reporter" };
+    launch.args.push(format!("{option}=default").into());
+    launch
+        .args
+        .push(format!("{option}={}", scratch.reporter(runner).display()).replace('\\', "/").into());
+    // One test alone would never reach what a project asks for.
+    launch.args.push(if jest { "--coverage=false" } else { "--coverage.enabled=false" }.into());
+    launch.args.insert(0, script.into());
+    if jest && wants_modules(folder) {
+        launch.args.insert(0, "--experimental-vm-modules".into());
+    }
+    launch.once = Some(shown(&line));
+    shells::activate(&mut launch, setup::environment(root).as_deref());
+    launch.set.push(("CODECRAFT_RESULTS".to_owned(), scratch.results().into()));
+    Ok(Prepared {
+        scratch: Some(scratch),
+        ..Prepared::new(launch, Vec::new())
+    })
+}
+
+/// Whether the project runs Jest with modules, which Node has to be asked for.
+fn wants_modules(folder: &Path) -> bool {
+    let package = read(&folder.join("package.json")).unwrap_or_default();
+    let mut scripts = package["scripts"].as_object().into_iter().flat_map(|s| s.values()).filter_map(Value::as_str);
+    scripts.any(|s| s.contains("jest") && s.contains("--experimental-vm-modules"))
+}
+
+/// What the whole name of a test has to look like to run, for Vitest and Jest. `None` is for all of them.
+fn pattern(which: &Tests, only: &[Only]) -> Option<String> {
+    let name = |names: &[String]| names.iter().map(|n| escape(n)).collect::<Vec<_>>().join(BETWEEN);
+    if only.is_empty() {
+        // This can be a group, with more names after it.
+        return (!which.names.is_empty()).then(|| format!("^{}($| )", name(&which.names)));
+    }
+    let names = only.iter().map(|o| serde_json::from_str::<Vec<String>>(&o.1).ok().filter(|n| !n.is_empty()));
+    // Without a name it is a whole file, and then there is one pattern for all files.
+    let mut all: Vec<String> = names.map(|n| n.map(|n| name(&n))).collect::<Option<_>>()?;
+    all.sort();
+    all.dedup();
+    Some(format!("^({})$", all.join("|"))).filter(|p| p.len() < MAX_ARGS)
+}
+
+/// A name as a pattern. Quotes and line ends don't always survive in a command.
+fn escape(name: &str) -> String {
+    let mut all = String::new();
+    for c in name.chars() {
+        match c {
+            codecraft_syntax::ANY => all.push_str("[^]*"),
+            '"' => all.push('.'),
+            c if c.is_control() => all.push_str("[^]"),
+            c if r"\^$.*+?()[]{}|/".contains(c) => all.extend(['\\', c]),
+            c => all.push(c),
+        }
+    }
+    all
+}
+
+fn no_scratch(error: std::io::Error) -> Failure {
+    format!("CodeCraft couldn't make a folder for the results: {error}").into()
+}
+
+/// What to say when Vitest or Jest isn't there.
+fn no_runner(runner: Runner, folder: &Path) -> Failure {
+    let (name, manager) = (runner.name(), manager(folder));
+    if folder.ancestors().any(|f| f.join(".pnp.cjs").is_file()) {
+        return format!("CodeCraft can't find {name}, as this project has no node_modules folder (Yarn Plug'n'Play). Run the tests with a script.").into();
+    }
+    let add = if manager == "npm" { "install" } else { "add" };
+    let missing = || {
+        let package = name.to_lowercase();
+        format!("{name} isn't installed for this project. Run this in the Terminal window first: {manager} {add} -D {package}")
+    };
+    not_installed(folder, manager).unwrap_or_else(missing).into()
+}
+
+fn pytest(which: &Tests, only: &[Only], args: Vec<OsString>, root: &Path, python: Option<&Path>) -> Result<Prepared, Failure> {
+    let file = (!which.file.is_empty()).then(|| plain(root, &which.file));
     let folder = file.as_ref().map_or_else(|| plain(root, &which.folder), |f| tests_folder(f, root));
     let near = file.clone().unwrap_or_else(|| folder.join("x"));
     let environment = setup::environment_near(&near, root).or_else(|| setup::environment_to_use(root, python));
@@ -271,7 +488,7 @@ fn pytest(which: &Tests, only: &[Only], args: Vec<OsString>, root: &Path, python
         ..launch.clone()
     };
     launch.once = Some(shown(&line));
-    let scratch = Scratch::new(only).map_err(|e| format!("CodeCraft couldn't make a folder for the results: {e}"))?;
+    let scratch = Scratch::new(Runner::Pytest, only).map_err(no_scratch)?;
     launch.args.splice(2..2, ["-p".into(), "codecraft_pytest".into()]);
     // First, as this starts with no variables at all.
     shells::activate(&mut launch, environment.as_deref());
@@ -854,7 +1071,8 @@ mod tests {
         project.put(&format!("api/.venv/{python}"), "");
         let file = project.put("api/tests/unit/test_cart.py", "");
         let files = [&file, &project.put("tools/check_test.py", ""), &project.put("api/cart.py", "")];
-        assert_eq!(suites(files.into_iter().map(PathBuf::as_path), &project.0), ["", "api"]);
+        let all = suites(files.into_iter().map(PathBuf::as_path), &project.0);
+        assert_eq!(all.iter().map(|s| s.folder.as_str()).collect::<Vec<_>>(), ["", "api"]);
         let which = Tests {
             file: file.display().to_string(),
             names: vec!["TestCart".to_owned(), "test_add".to_owned()],
@@ -886,6 +1104,53 @@ mod tests {
         let is = |name: &str| has_tests(Path::new(name));
         assert!(is("a/test_cart.py") && is("cart_test.py") && is("shop/tests.py"));
         assert!(!is("tests/cart.py") && !is("latest.py") && !is("test_cart.txt") && !is("conftest.py"));
+    }
+
+    #[test]
+    fn script_tests_run_with_what_the_project_has() {
+        let project = Project::new("scripts-tests");
+        project.put("package.json", r#"{"devDependencies": {"vitest": "5"}}"#);
+        project.put("old/jest.config.js", "");
+        let new = project.put("src/cart.test.ts", "");
+        let old = project.put("old/__tests__/cart.js", "");
+        let files = [&new, &old, &project.put("src/cart.ts", ""), &project.put("test_a.py", "")];
+        assert!(has_tests(&new) && has_tests(&old) && !has_tests(files[2]));
+        let all = suites(files.into_iter().map(PathBuf::as_path), &project.0);
+        let all: Vec<_> = all.iter().map(|s| (s.folder.as_str(), s.runner)).collect();
+        assert_eq!(all, [("", Runner::Pytest), ("", Runner::Vitest), ("old", Runner::Jest)]);
+        let which = Tests {
+            file: new.display().to_string(),
+            names: vec!["Cart (a)".to_owned(), format!("adds {}", codecraft_syntax::ANY)],
+            ..Tests::default()
+        };
+        assert_eq!(which.title(), "adds …");
+        let ready = |only: Vec<Only>| prepare(&Setup::new("x", What::Tests(which.clone(), only)), &project.0, None);
+        assert!(ready(Vec::new()).unwrap_err().why.ends_with("first: npm install"));
+        project.put("node_modules/vitest/package.json", r#"{"bin": {"vitest": "./vitest.mjs"}}"#);
+        project.put("node_modules/vitest/vitest.mjs", "");
+        if on_path("node").is_none() {
+            return;
+        }
+        let one = ready(Vec::new()).unwrap();
+        assert_eq!(one.launch.args[1..4], ["run".as_ref(), new.as_os_str(), "-t".as_ref()]);
+        assert_eq!(one.launch.args[4], r"^Cart \(a\) (?:> )?adds [^]*($| )");
+        assert!(one.scratch.as_ref().unwrap().reporter(Runner::Vitest).is_file());
+        let some = ready(vec![(new.clone(), r#"["a","b"]"#.to_owned()), (new.clone(), r#"["c"]"#.to_owned())]).unwrap();
+        assert_eq!(some.launch.args[4], "^(a (?:> )?b|c)$");
+        // One of them is a whole file.
+        let whole = ready(vec![(new.clone(), r#"["c"]"#.to_owned()), (new.clone(), String::new())]).unwrap();
+        assert!(!whole.launch.args.contains(&"-t".into()));
+    }
+
+    #[test]
+    fn script_tests_are_left_to_other_tools() {
+        let project = Project::new("other-tests");
+        let file = project.put("src/app.spec.ts", "");
+        assert!(!has_tests(&file));
+        project.put("package.json", r#"{"devDependencies": {"vitest": "5"}}"#);
+        assert!(has_tests(&file) && !has_tests(&project.0.join("src/app.test.d.ts")) && !has_tests(&project.0.join("src/latest.ts")));
+        project.put("angular.json", "{}");
+        assert!(!has_tests(&file));
     }
 
     #[test]
