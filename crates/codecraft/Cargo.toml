@@ -12,6 +12,7 @@ name = "codecraft"
 path = "src/main.rs"
 
 [dependencies]
+codecraft-dap.workspace = true
 codecraft-lsp.workspace = true
 codecraft-model.workspace = true
 codecraft-syntax.workspace = true

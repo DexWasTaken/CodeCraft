@@ -122,16 +122,27 @@ impl Setup {
     }
 }
 
+/// Whether something can be debugged.
+pub fn can_debug(setup: &Setup) -> bool {
+    matches!(&setup.what, What::File(file) if kind(Path::new(file.trim().trim_matches('"'))) == Some(Kind::Python))
+}
+
 /// Why something can't run, and where to get what is missing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub why: String,
     pub get: Option<(&'static str, &'static str)>,
+    /// The debugger isn't installed.
+    pub debugger: bool,
 }
 
 impl From<String> for Failure {
     fn from(why: String) -> Failure {
-        Failure { why, get: None }
+        Failure {
+            why,
+            get: None,
+            debugger: false,
+        }
     }
 }
 
@@ -139,6 +150,7 @@ fn missing(why: impl Into<String>, get: (&'static str, &'static str)) -> Failure
     Failure {
         why: why.into(),
         get: Some(get),
+        debugger: false,
     }
 }
 
@@ -149,11 +161,18 @@ pub struct Prepared {
     pub hints: Vec<(&'static str, String)>,
     /// Where tests tell how they go.
     pub scratch: Option<Scratch>,
+    /// It is a Python file, which can be debugged.
+    pub python: bool,
 }
 
 impl Prepared {
     fn new(launch: Launch, hints: Vec<(&'static str, String)>) -> Prepared {
-        Prepared { launch, hints, scratch: None }
+        Prepared {
+            launch,
+            hints,
+            scratch: None,
+            python: false,
+        }
     }
 }
 
@@ -239,7 +258,10 @@ fn python_file(path: &Path, args: Vec<OsString>, root: &Path, python: Option<&Pa
     launch.args.extend(args);
     shells::activate(&mut launch, environment.as_deref());
     python_path(&mut launch, &[root], None);
-    Ok(Prepared::new(launch, Vec::new()))
+    Ok(Prepared {
+        python: true,
+        ..Prepared::new(launch, Vec::new())
+    })
 }
 
 /// So that a file in a folder finds the modules of the project, as the editor does. `last` comes after all others.

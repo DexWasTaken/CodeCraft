@@ -3,8 +3,10 @@
 //! and the files on disk in step.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod adapters;
 mod appearance;
 mod branches;
+mod breakpoints;
 mod cells;
 mod changes;
 mod colors;
@@ -13,6 +15,7 @@ mod commit;
 mod complete;
 mod console;
 mod create;
+mod debug;
 mod diff;
 mod dock;
 mod docs;
@@ -34,6 +37,7 @@ mod layout;
 mod links;
 mod look;
 mod media;
+mod new;
 mod options;
 mod problems;
 mod recent;
@@ -64,6 +68,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use codecraft_dap::Step;
 use codecraft_lsp::Event;
 use codecraft_syntax as syntax;
 use codecraft_text::{Buffer, TextError};
@@ -229,11 +234,18 @@ struct App {
     problems: problems::Window,
     terminals: terminal::Terminals,
     runs: runs::Runs,
+    /// The same for the Debug window.
+    debugs: runs::Runs,
+    /// The last thing that started is there.
+    last_debug: bool,
+    breakpoints: breakpoints::Breakpoints,
     /// The tool window that has the keyboard.
     tool_focus: Option<Tool>,
     setups: setups::Setups,
     /// The dialog to change those.
     setup_editor: Option<setups::Editor>,
+    /// A file or folder that is being made.
+    new: Option<new::New>,
     sessions: session::Store,
     session_at: Instant,
     /// The folder was only just opened. What is slow starts once the window has been drawn.
@@ -369,9 +381,13 @@ impl App {
             problems: problems::Window::default(),
             terminals: terminal::Terminals::default(),
             runs: runs::Runs::default(),
+            debugs: runs::Runs::for_debug(),
+            last_debug: false,
+            breakpoints: breakpoints::Breakpoints::load(store.dir(), &root),
             tool_focus: None,
             setups: setups::Setups::load(store.dir(), &root),
             setup_editor: None,
+            new: None,
             // What `CODECRAFT_OPEN` shows isn't from last time, and isn't kept.
             sessions: session::Store::new(store.dir().filter(|_| std::env::var_os("CODECRAFT_OPEN").is_none()).map(|d| d.join("sessions"))),
             session_at: Instant::now(),
@@ -707,7 +723,7 @@ impl App {
 
     /// Close the window or folder, or ask first when something still runs. Unsaved changes are dealt with by now.
     fn end_all(&mut self, close: Close, ctx: &egui::Context) {
-        let running: Vec<String> = self.runs.would_end().chain(self.terminals.would_end()).collect();
+        let running: Vec<String> = self.runs.would_end().chain(self.debugs.would_end()).chain(self.terminals.would_end()).collect();
         if running.is_empty() {
             self.close_all(close, ctx);
         } else {
@@ -752,7 +768,7 @@ impl App {
             return self.ending_dialog(ctx);
         }
         let terminal = self.terminals.asking().cloned();
-        let (title, body) = match (&terminal, self.runs.asking()) {
+        let (title, body) = match (&terminal, self.runs.asking().or(self.debugs.asking())) {
             (Some((tab, program)), _) => (
                 format!("Close {tab}?"),
                 format!("{program} is still running in it. Closing the terminal ends it."),
@@ -767,6 +783,7 @@ impl App {
         let close = clicked == Some(0);
         if terminal.is_none() {
             self.runs.answer(close);
+            self.debugs.answer(close);
         } else if self.terminals.answer(close) {
             self.change_tools(|t| t.hide(Tool::Terminal));
         }
@@ -870,6 +887,8 @@ impl App {
         let shared = self.changes.opened(path, &mut buffer);
         let mut doc = editor::Doc::new(path, buffer);
         doc.shared = shared;
+        doc.breakpoints = self.breakpoints.of(path);
+        doc.breakpoints.retain(|b| *b < doc.buffer.len_lines());
         doc.set_problems(self.servers.problems(path));
         self.history.keep(&doc);
         self.tabs.push(doc);
@@ -975,6 +994,7 @@ impl App {
             Command::Format => self.format(ctx),
             Command::Rename => self.start_rename(ctx),
             Command::CloseTab if self.runs.focused() => self.runs.close_active(),
+            Command::CloseTab if self.debugs.focused() => self.debugs.close_active(),
             Command::CloseTab if self.terminals.console.focused => {
                 if self.terminals.close_active() {
                     self.change_tools(|t| t.hide(Tool::Terminal));
@@ -1049,9 +1069,22 @@ impl App {
                 let picked = self.setups.picked.clone();
                 self.start_run(&picked, ctx);
             }
+            Command::Debug => self.toggle_window(Tool::Debug),
+            Command::StartDebug => {
+                let picked = self.setups.picked.clone();
+                self.start_debug(&picked, ctx);
+            }
+            Command::DebugFile => self.start_debug(&runs::Target::Current, ctx),
+            Command::Resume => self.step(Step::Resume),
+            Command::StepOver => self.step(Step::Over),
+            Command::StepInto => self.step(Step::Into),
+            Command::StepOut => self.step(Step::Out),
+            Command::Hold => self.debugs.hold(),
+            Command::ShowPaused => self.show_paused(),
+            Command::Breakpoint => self.toggle_breakpoint(),
             Command::StartFile => self.start_run(&runs::Target::Current, ctx),
-            Command::Rerun => self.rerun(ctx),
-            Command::Stop => self.runs.stop(),
+            Command::Rerun => self.rerun(self.on_debug(), ctx),
+            Command::Stop => self.stop_run(),
             Command::EditSetups => self.edit_setups(),
             Command::Terminal => self.toggle_terminal(),
             Command::NewTerminal => {
@@ -1225,6 +1258,7 @@ impl App {
     }
 
     fn close_now(&mut self, index: usize) {
+        self.keep_breakpoints();
         if index >= self.tabs.len() {
             return;
         }
@@ -1610,8 +1644,12 @@ impl App {
         self.keep_session();
         self.terminals = terminal::Terminals::default();
         self.runs = runs::Runs::default();
+        self.keep_breakpoints();
+        self.debugs = runs::Runs::for_debug();
+        self.breakpoints = breakpoints::Breakpoints::load(self.store.dir(), &root);
         self.setups = setups::Setups::load(self.store.dir(), &root);
         self.setup_editor = None;
+        self.new = None;
         self.fresh = true;
         self.search = search::Search::default();
         self.index = index::Index::new(&root, self.store.dir().map(|d| d.join("index")), ctx);
@@ -1657,7 +1695,9 @@ impl App {
             || self.git.is_asking()
             || self.terminals.asking().is_some()
             || self.runs.asking().is_some()
+            || self.debugs.asking().is_some()
             || self.setup_editor.is_some()
+            || self.new.is_some()
             || self.changes.is_asking()
             || self.rename.as_ref().is_some_and(rename::Rename::is_open)
             || self.pending_close.is_some()
@@ -1744,12 +1784,16 @@ impl App {
         let find_now = std::mem::take(&mut self.find_now);
         let dialog = self.dialog_open();
         // What is typed goes to a shell or program.
-        let terminal = self.terminals.console.focused || self.runs.typing();
+        let terminal = self.terminals.console.focused || self.runs.typing() || self.debugs.typing();
+        let paused = self.debugs.is_paused();
         self.fixes_keys(ctx);
         let mut commands = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|event| {
                 let command = match event {
+                    Event::Key {
+                        key, pressed: true, modifiers, ..
+                    } if paused && *key == egui::Key::F7 && modifiers.is_none() => Some(Command::StepInto),
                     Event::Key {
                         key, pressed: true, modifiers, ..
                     } => commands::on_key(*key, *modifiers),
@@ -1786,6 +1830,7 @@ impl App {
             && !self.results.focused
             && !terminal
             && !self.runs.focused()
+            && !self.debugs.focused()
             && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
             && !doc.picker_open()
             && !self.complete.is_open()
@@ -1963,7 +2008,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.keep_breakpoints();
         self.runs.end();
+        self.debugs.end();
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -2029,6 +2076,7 @@ impl eframe::App for App {
         }
         self.tick_terminals(ui.ctx());
         self.tick_runs(ui.ctx());
+        self.tick_debug(ui.ctx());
         self.shortcuts(ui.ctx());
         self.tick_answer();
 
@@ -2064,6 +2112,7 @@ impl eframe::App for App {
         self.show_rename(ui.ctx());
         self.find_anything(ui.ctx());
         self.setups_dialog(ui.ctx());
+        self.new_dialog(ui.ctx());
         self.changes_dialog(ui.ctx());
         self.git_dialog(ui.ctx());
         self.running_dialog(ui.ctx());
@@ -2411,7 +2460,7 @@ impl App {
             });
             return;
         }
-        let mut open = None;
+        let mut act = None;
         let selected = self.active.and_then(|i| self.tabs.get(i)).and_then(|t| t.buffer.path().map(Path::to_path_buf));
         let hint = home_relative(&self.root);
         let look = tree::Look {
@@ -2421,15 +2470,20 @@ impl App {
             pill: self.look.corners.pills(),
             root_hint: &hint,
         };
+        // The room below the rows stands for the project folder.
+        let below = ui.interact(ui.available_rect_before_wrap(), ui.scope_id().with("below"), egui::Sense::click());
+        below.context_menu(|ui| act = new::menu(ui, &p, &self.root, true));
         egui::ScrollArea::both().id_salt("project").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(2.0);
-            self.tree.show(ui, &look, 0, &mut open);
+            self.tree.show(ui, &look, 0, &mut act);
             // Keeps the last row clear of the scroll bar.
-            ui.add_space(14.0);
+            ui.add_space(32.0);
         });
-        if let Some(path) = open {
-            self.open(&path);
+        match act {
+            Some(new::Act::Open(path)) => self.open(&path),
+            Some(new::Act::New(new)) => self.new = Some(new),
+            None => {}
         }
     }
 
@@ -2694,7 +2748,14 @@ impl App {
 
     fn languages_page(&mut self, ui: &mut Ui) {
         let folder = start::folder_name(&self.root);
-        if let Some((kind, answer)) = languages::show(ui, &self.palette, &self.servers, &folder, self.radii().control) {
+        let had = self.debugger_installed();
+        let mut has = had;
+        let picked = languages::show(ui, &self.palette, &self.servers, &folder, self.radii().control, &mut has);
+        if had && !has {
+            self.remove_debugger();
+            ui.ctx().request_repaint();
+        }
+        if let Some((kind, answer)) = picked {
             let saved = self.servers.answer(kind, answer, ui.ctx());
             self.languages_saved(saved);
             ui.ctx().request_repaint();
@@ -2798,7 +2859,7 @@ impl App {
             let id = editor::view_id(side);
             let wanted = tab.focus;
             let focused = editor::take_keyboard(ui, tab, id, blocked, main);
-            if blocked && (self.terminals.console.had_focus || self.runs.console.had_focus) {
+            if blocked && (self.terminals.console.had_focus || self.runs.console.had_focus || self.debugs.console.had_focus) {
                 tab.focus = wanted;
             }
             media.show(ui, &p, tab.path().unwrap_or(Path::new("")), small, id, focused && !blocked, blocked);
@@ -2858,7 +2919,7 @@ impl App {
             tab.focus = main;
         }
         // After a dialog, the keyboard goes back to the terminal or program when it was there.
-        if blocked && (self.terminals.console.had_focus || self.runs.console.had_focus) {
+        if blocked && (self.terminals.console.had_focus || self.runs.console.had_focus || self.debugs.console.had_focus) {
             tab.focus = wanted;
         }
         let test = outcome.test.and_then(|i| Some((tab.path()?.to_path_buf(), tab.tests.get(i)?.names.clone())));

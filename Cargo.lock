@@ -639,6 +639,7 @@ dependencies = [
 name = "codecraft"
 version = "0.2.1"
 dependencies = [
+ "codecraft-dap",
  "codecraft-lsp",
  "codecraft-model",
  "codecraft-syntax",
@@ -660,6 +661,14 @@ dependencies = [
  "skrifa",
  "trash",
  "winresource",
+]
+
+[[package]]
+name = "codecraft-dap"
+version = "0.2.1"
+dependencies = [
+ "codecraft-text",
+ "serde_json",
 ]
 
 [[package]]

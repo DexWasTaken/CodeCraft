@@ -27,7 +27,7 @@ impl App {
         let had = self.tools.is_open(Tool::Terminal);
         change(&mut self.tools);
         let terminal = had && self.tools.shown(slot).is_none() && !self.tools.is_open(Tool::Terminal);
-        let run = self.runs.console.had_focus && !self.tools.is_open(Tool::Run);
+        let run = (self.runs.console.had_focus && !self.tools.is_open(Tool::Run)) || (self.debugs.console.had_focus && !self.tools.is_open(Tool::Debug));
         if (terminal || run)
             && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
         {
@@ -163,7 +163,8 @@ impl App {
             Tool::Project => self.project(ui),
             Tool::Outline => self.outline(ui),
             Tool::Find => self.find_body(ui),
-            Tool::Run => self.run_body(ui),
+            Tool::Run => self.run_body(ui, false),
+            Tool::Debug => self.run_body(ui, true),
             Tool::Terminal => self.terminal_body(ui),
             Tool::Problems => self.problems_body(ui),
             Tool::Git => self.git_body(ui),
@@ -312,6 +313,7 @@ impl App {
                 Tool::Terminal => commands::tip(tool.name(), Command::Terminal),
                 Tool::Outline => commands::tip(tool.name(), Command::Outline),
                 Tool::Run => commands::tip(tool.name(), Command::Run),
+                Tool::Debug => commands::tip(tool.name(), Command::Debug),
                 Tool::Project => commands::tip(tool.name(), Command::Project),
                 Tool::Git => commands::tip(tool.name(), Command::Git),
                 _ => tool.name().to_owned(),
@@ -321,7 +323,12 @@ impl App {
                 icons::icon_button(ui, &self.palette, self.pill(), 30.0, tool.icon(), &tip, tone)
             });
             let button = button.inner.interact(Sense::click_and_drag());
-            if tool == Tool::Run && !self.runs.running().is_empty() {
+            let busy = match tool {
+                Tool::Run => !self.runs.running().is_empty(),
+                Tool::Debug => !self.debugs.running().is_empty(),
+                _ => false,
+            };
+            if busy {
                 ui.painter().circle_filled(button.rect.right_top() + vec2(-6.0, 6.0), 3.5, self.palette.ok);
             }
             self.dock.icons.push((tool, button.rect));

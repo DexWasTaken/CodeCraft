@@ -1,6 +1,6 @@
 # Debugger plan (M7)
 
-**Nothing of this is built yet.**
+**Part 1 is built:** Python files pause at breakpoints. The rest isn't there yet.
 
 Goal: pause Python, JavaScript and TypeScript on any line, see every value, and step through the code, with JetBrains' keys and layout. After this, no other IDE is needed on a normal day.
 
@@ -29,7 +29,7 @@ CodeCraft doesn't debug anything itself. It talks to a debug adapter, which does
 
 Checked in their source code: both can ask the editor to start the program in its own terminal (`runInTerminal`), and both can report child processes with the same message (`startDebugging`). So one client can do for both.
 
-**Installing** goes the way language servers do. The first time you press Debug, CodeCraft asks before it downloads anything. The version is fixed and the checksum is built in. `curl.exe` and `tar.exe` come with Windows 10 1809 and newer, so it also works for Python environments without pip. It goes into CodeCraft's own folder, never into your project, and the Languages page can remove it.
+**Installing** goes the way language servers do. The first time you press Debug, CodeCraft asks before it downloads anything. The version is fixed and the checksum is built in. `curl.exe` comes with Windows 10 1803 and newer, and the project's own Python checks and unpacks the file, so it also works for environments without pip. It goes into CodeCraft's own folder, never into your project, and the Languages page can remove it.
 
 ### In the code
 
@@ -43,6 +43,20 @@ Checked in their source code: both can ask the editor to start the program in it
 | `launch.rs` | Turns a prepared run into a debug request, so Run and Debug start things in the same way |
 | `editor.rs` | The paused line, values at line ends, values on hover, breakpoint marks |
 | `terminal`, `console.rs` | The program runs in a real terminal, so it can ask for input, as in the Run window |
+
+### What is there already
+
+Checked in the code on 8 December 2026:
+
+- **The Run window does most of the Debug window's work:** tabs, a real terminal, stopping the whole process tree, running again, and the question before closing. The Debug window is a second `Runs` with its own tabs, so Run and Debug don't get in each other's way.
+- **`launch::prepare`** already finds the right Python or Node, the environment and the folder. Debug asks it for the same thing, hands that to the adapter, and starts what the adapter asks for in our terminal, with the same variables.
+- **Breakpoints** can be set in the gutter and move along while you type. They only have to be kept.
+- **`codecraft-lsp`** reads messages in the same form (`Content-Length`). That bit is copied, as it is 20 lines.
+
+Two things need care:
+
+- **Stop:** Run stops a program with Ctrl+C, but a paused program doesn't react to that. Debug asks the adapter first, then ends the process tree.
+- **Checksums:** there is no library for them in CodeCraft, but every Python has one.
 
 ### Rules it keeps
 
@@ -93,11 +107,21 @@ F7 goes to the next Git change now. It keeps doing that, except while a program 
 
 Each part ends with something that works in the real app, with tests, shown before it is committed.
 
-### Part 1: Python pauses
+### Part 1: Python pauses (done)
 
 The `codecraft-dap` crate, installing `debugpy`, breakpoints that are saved, the Debug button, the paused line, resume, stepping and stop. A simple list of frames and variables.
 
 *Done when:* a Python file with a breakpoint pauses, you can step through it and answer an `input()`, and Stop leaves nothing running.
+
+*Steps:*
+
+1. **Protocol.** `codecraft-dap`: requests with a time limit, events, and questions from the adapter (`runInTerminal`). Over input and output, and over a port, so part 3 needs no second client. Tested with a fake adapter.
+2. **Breakpoints that stay.** `breakpoints.rs` keeps them per project, also for closed files and after a restart. Ctrl+F8 sets one.
+3. **Getting `debugpy`.** The file for your Python version, with its checksum, after a question. On the Languages page it can be removed.
+4. **Starting.** The Debug button and Shift+F9 save everything, start the adapter, hand it the breakpoints and run the program in the Debug window's terminal.
+5. **Pausing.** The file opens at the paused line, which gets a coloured bar. F8, F7, Shift+F8 and F9 work, and buttons do the same.
+6. **Looking.** A list of frames, and the variables of the one that is picked.
+7. **Ending.** Stop, running again, the program ending by itself, a crashed adapter, and closing the window while paused. Then 100 sessions in a row, and nothing may be left running.
 
 ### Part 2: the Debug window
 
@@ -105,11 +129,29 @@ The variable tree, watches, Evaluate, changing values, values at line ends and o
 
 *Done when:* finding a wrong value in a nested dictionary takes no `print`, and a list of 100,000 items opens without a hitch.
 
+*Steps:*
+
+1. The variable tree, which loads what you open, 100 items at a time.
+2. Evaluate and watches in one field above it.
+3. Changing a value, and copying one.
+4. Values at line ends and on hover. New ones stand out.
+5. Threads, folded library frames, run to the caret, and the Console tab.
+6. Measuring the budgets with a program paused.
+
 ### Part 3: JavaScript and TypeScript
 
 `js-debug`, child sessions, source maps, files through tsx, ts-node or Node itself, and `package.json` scripts with npm, pnpm and yarn.
 
 *Done when:* breakpoints in `.ts` files hit for a plain file, for an Express server started with `npm run dev`, and again after it reloads itself.
+
+*Steps:*
+
+1. Getting and starting `js-debug`, over a port.
+2. Child sessions: every process `js-debug` reports gets its own connection, under the same tab.
+3. JavaScript files, then TypeScript files through tsx, ts-node and Node itself.
+4. `package.json` scripts with npm, pnpm and yarn, and servers that reload.
+5. Hollow marks with the reason for breakpoints that aren't set yet.
+6. Trying it on real projects: Express, Vite, Next.js and a monorepo.
 
 ### Part 4: breakpoints that think
 
@@ -125,7 +167,7 @@ Debug a page in Chrome or Edge, in a browser profile of its own. A new kind of r
 
 ### Part 6: tests
 
-"Debug" next to "Run" for a test, for pytest, Vitest and Jest. This needs the test runner (M4 part 4). The other parts don't.
+"Debug" next to "Run" for a test, for pytest, Vitest and Jest. The test runner it needs is there (M4 part 4).
 
 *Done when:* a failing test pauses at a breakpoint in the code it tests, for all three.
 

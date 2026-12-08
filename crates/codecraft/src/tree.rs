@@ -8,6 +8,7 @@ use egui::{Sense, Ui, pos2, vec2};
 
 use crate::git::{Change, Repo};
 use crate::icons::{self, Icon};
+use crate::new::{self, Act};
 
 /// Folders that are never worth listing in the tree.
 pub const SKIP: [&str; 4] = [".git", "target", "node_modules", "__pycache__"];
@@ -62,6 +63,20 @@ impl Node {
         self.children = Some(list);
     }
 
+    /// Open the folders that `path` is in.
+    pub fn reveal(&mut self, path: &Path) {
+        if !self.dir || self.path == path || !path.starts_with(&self.path) {
+            return;
+        }
+        self.open = true;
+        if self.children.is_none() {
+            self.children = Some(self.read());
+        }
+        for child in self.children.iter_mut().flatten() {
+            child.reveal(path);
+        }
+    }
+
     fn read(&self) -> Vec<Node> {
         let mut list: Vec<Node> = std::fs::read_dir(&self.path)
             .into_iter()
@@ -86,8 +101,8 @@ impl Node {
         list
     }
 
-    /// Draw this node and its open descendants. A clicked file is written to `open`.
-    pub fn show(&mut self, ui: &mut Ui, look: &Look, depth: usize, open: &mut Option<PathBuf>) {
+    /// Draw this node and its open descendants. What was clicked is written to `act`.
+    pub fn show(&mut self, ui: &mut Ui, look: &Look, depth: usize, act: &mut Option<Act>) {
         let p = look.p;
         let is_selected = look.selected == Some(self.path.as_path());
         let change = look.repo.and_then(|r| r.change(&self.path));
@@ -113,7 +128,7 @@ impl Node {
         let radius = if look.pill { 255 } else { 0 };
         if is_selected {
             ui.painter().rect_filled(plate, radius, p.select_soft);
-        } else if resp.hovered() {
+        } else if resp.hovered() || resp.context_menu_opened() {
             ui.painter().rect_filled(plate, radius, p.hover);
         }
         let mut x = place.left() + start;
@@ -147,15 +162,20 @@ impl Node {
             if self.dir {
                 self.open = !self.open;
             } else {
-                *open = Some(self.path.clone());
+                *act = Some(Act::Open(self.path.clone()));
             }
         }
+        resp.context_menu(|ui| {
+            if let Some(new) = new::menu(ui, p, &self.path, self.dir) {
+                *act = Some(new);
+            }
+        });
         if self.dir && self.open {
             if self.children.is_none() {
                 self.children = Some(self.read());
             }
             for child in self.children.iter_mut().flatten() {
-                child.show(ui, look, depth + 1, open);
+                child.show(ui, look, depth + 1, act);
             }
         }
     }
@@ -188,6 +208,18 @@ mod tests {
         assert!(names(folder).is_empty());
         node.refresh(None);
         assert_eq!(names(&node.children.as_ref().unwrap()[0]), ["inner.txt"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn revealing_a_file_opens_only_its_folders() {
+        let root = std::env::temp_dir().join(format!("codecraft-reveal-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        std::fs::create_dir_all(root.join("c")).unwrap();
+        let mut node = Node::root(&root);
+        node.reveal(&root.join("a").join("b").join("x.txt"));
+        let [a, c] = node.children.as_deref().unwrap() else { unreachable!() };
+        assert!(a.open && a.children.as_ref().unwrap()[0].open && !c.open);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

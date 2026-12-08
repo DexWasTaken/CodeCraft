@@ -23,6 +23,7 @@ pub enum Tool {
     Outline,
     Find,
     Run,
+    Debug,
     Terminal,
     Problems,
     Git,
@@ -30,11 +31,12 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] = [
+    pub const ALL: [Tool; 9] = [
         Tool::Project,
         Tool::Outline,
         Tool::Find,
         Tool::Run,
+        Tool::Debug,
         Tool::Terminal,
         Tool::Problems,
         Tool::Git,
@@ -47,6 +49,7 @@ impl Tool {
             Tool::Outline => "Outline",
             Tool::Find => "Find",
             Tool::Run => "Run",
+            Tool::Debug => "Debug",
             Tool::Terminal => "Terminal",
             Tool::Problems => "Problems",
             Tool::Git => "Git",
@@ -64,6 +67,7 @@ impl Tool {
             Tool::Outline => Icon::Struct,
             Tool::Find => Icon::Search,
             Tool::Run => Icon::Play,
+            Tool::Debug => Icon::Bug,
             Tool::Terminal => Icon::Term,
             Tool::Problems => Icon::Alert,
             Tool::Git => Icon::Git,
@@ -562,7 +566,7 @@ mod tests {
         assert_eq!(again.sizes, [300.0, 232.0, 240.0]);
         // Nonsense, and a window this version doesn't have.
         let odd = Tools::read("size 1 NaN 2\nwindow 9 icon Git\nwindow 0 icon Moon\nwindow 4 icon Git\nwindow 1 icon Git");
-        assert_eq!((odd.places.len(), odd.slot(Tool::Git), odd.sizes), (8, Slot::RightTop, SIZES));
+        assert_eq!((odd.places.len(), odd.slot(Tool::Git), odd.sizes), (Tool::ALL.len(), Slot::RightTop, SIZES));
     }
 
     #[test]

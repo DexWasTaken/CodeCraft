@@ -10,6 +10,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+codecraft-dap = { path = "crates/codecraft-dap" }
 codecraft-lsp = { path = "crates/codecraft-lsp" }
 codecraft-model = { path = "crates/codecraft-model" }
 codecraft-syntax = { path = "crates/codecraft-syntax" }

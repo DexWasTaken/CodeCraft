@@ -8,8 +8,9 @@ use crate::icons;
 use crate::servers::{Answer, Servers, Status};
 use crate::setup::Kind;
 
-/// Draw the page. Returns what was picked, and for which language.
-pub fn show(ui: &mut Ui, p: &Palette, servers: &Servers, folder: &str, radius: u8) -> Option<(Kind, Answer)> {
+/// Draw the page. Returns what was picked, and for which language. `debugger` says whether that is installed,
+/// and becomes false when it has to go.
+pub fn show(ui: &mut Ui, p: &Palette, servers: &Servers, folder: &str, radius: u8, debugger: &mut bool) -> Option<(Kind, Answer)> {
     let mut picked = None;
     egui::ScrollArea::vertical().id_salt("languages").auto_shrink(false).show(ui, |ui| {
         Frame::new().inner_margin(Margin::symmetric(20, 18)).show(ui, |ui| {
@@ -63,6 +64,27 @@ pub fn show(ui: &mut Ui, p: &Palette, servers: &Servers, folder: &str, radius: u
                     }
                 });
             }
+            section(
+                ui,
+                p,
+                "Debugging",
+                "Pauses Python programs at breakpoints. CodeCraft asks before it installs anything for that.",
+            );
+            card(ui, p, radius, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Python").font(icons::semibold(14.0)).color(p.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let status = if *debugger { "Installed" } else { "Not installed" };
+                        if *debugger && button(ui, p, "Remove").clicked() {
+                            *debugger = false;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(status).color(p.muted));
+                    });
+                });
+                let about = "debugpy, from PyPI. Press Debug in a Python file to install it.";
+                ui.add(egui::Label::new(RichText::new(about).color(p.muted)).wrap());
+            });
         });
     });
     picked

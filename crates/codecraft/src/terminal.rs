@@ -70,6 +70,9 @@ impl Terminals {
                 | Command::Run
                 | Command::Start
                 | Command::StartFile
+                | Command::Debug
+                | Command::StartDebug
+                | Command::DebugFile
                 | Command::Rerun
                 | Command::Stop
                 | Command::SaveAll

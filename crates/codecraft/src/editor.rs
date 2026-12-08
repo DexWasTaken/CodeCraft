@@ -190,7 +190,11 @@ pub struct Doc {
     /// The file at the last commit, for change bars.
     pub head: Option<Arc<Vec<String>>>,
     new_head: Later<Option<Vec<String>>>,
-    breakpoints: BTreeSet<usize>,
+    pub breakpoints: BTreeSet<usize>,
+    /// The user set or removed one.
+    pub toggled: bool,
+    /// The line where the program that is being debugged is paused.
+    pub paused: Option<usize>,
     /// By its name, the file has tests. Then there is room to run them in the gutter.
     testing: bool,
     pub tests: Vec<Test>,
@@ -291,6 +295,8 @@ impl Doc {
             head: None,
             new_head: Later::at(Some(Instant::now())),
             breakpoints: BTreeSet::new(),
+            toggled: false,
+            paused: None,
             testing: launch::has_tests(path),
             tests: Vec::new(),
             went: Vec::new(),
@@ -330,6 +336,16 @@ impl Doc {
         };
         doc.lex(LEX_OPEN);
         doc
+    }
+
+    pub fn toggle_breakpoint(&mut self, line: usize) {
+        if self.read_only {
+            return;
+        }
+        if !self.breakpoints.remove(&line) {
+            self.breakpoints.insert(line);
+        }
+        self.toggled = true;
     }
 
     /// A tab for a picture or sound.
@@ -1758,9 +1774,7 @@ pub fn show(
                 } else if pos.x >= gutter_x + mark_x && bulb {
                     out.fixes = true;
                 } else if pos.x >= gutter_x + num_w() {
-                    if !doc.read_only && !doc.breakpoints.remove(&line) {
-                        doc.breakpoints.insert(line);
-                    }
+                    doc.toggle_breakpoint(line);
                 } else {
                     let span = cursor::line_span(&doc.buffer, line, line);
                     doc.more.clear();
@@ -1855,6 +1869,9 @@ pub fn show(
             let current = index == caret_line;
             if current {
                 painter.rect_filled(Rect::from_x_y_ranges(clip_rect.x_range(), row.y_range()), 0.0, p.caret_line);
+            }
+            if doc.paused == Some(index) {
+                painter.rect_filled(Rect::from_x_y_ranges(clip_rect.x_range(), row.y_range()), 0.0, p.select);
             }
             for tint in doc.tints.iter().filter(|t| t.lines.contains(&index)) {
                 painter.rect_filled(Rect::from_x_y_ranges(clip_rect.x_range(), row.y_range()), 0.0, diff::color(p, tint.change));
