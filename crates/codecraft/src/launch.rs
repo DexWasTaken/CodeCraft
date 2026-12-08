@@ -11,11 +11,27 @@ use serde_json::Value;
 
 use crate::setup::{self, on_path};
 use crate::shells;
+use crate::testing::{Only, Scratch};
 
 const NODE: (&str, &str) = ("Get Node.js", "https://nodejs.org/en/download");
 const PYTHON: (&str, &str) = ("Get Python", "https://www.python.org/downloads/");
 /// Folders that aren't searched for a `package.json`.
 const SKIP: [&str; 8] = ["node_modules", "bower_components", "target", "dist", "build", "venv", "env", "__pycache__"];
+/// What is in the folder that Python tests run from.
+const PYTHON_PROJECT: [&str; 10] = [
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+    "setup.py",
+    "manage.py",
+    "Pipfile",
+    ".venv/pyvenv.cfg",
+    "venv/pyvenv.cfg",
+];
+/// Longer lists of files may not fit in a command.
+const MAX_ARGS: usize = 8000;
 /// How many folders to search for one at most.
 const MAX_FOLDERS: usize = 400;
 
@@ -27,6 +43,28 @@ pub enum What {
     Script { folder: String, name: String },
     /// A program, with or without arguments.
     Command(String),
+    /// Tests, and the only ones of them to run when those are known.
+    Tests(Tests, Vec<Only>),
+}
+
+/// Which tests to run: all in a folder, all in a file, or a class or test in there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tests {
+    /// From the project folder on, and empty for that itself. Only for all tests in there.
+    pub folder: String,
+    pub file: String,
+    pub names: Vec<String>,
+}
+
+impl Tests {
+    pub fn title(&self) -> String {
+        match (self.names.last(), self.file.as_str(), self.folder.as_str()) {
+            (Some(name), ..) => name.clone(),
+            (_, "", "") => "All tests".to_owned(),
+            (_, "", folder) => format!("All tests in {folder}"),
+            (_, file, _) => setup::name_of(Path::new(file)),
+        }
+    }
 }
 
 /// Everything there is to know to run something. Paths can start at the project folder.
@@ -83,6 +121,14 @@ pub struct Prepared {
     pub launch: Launch,
     /// What to say when it fails and the first text is in its output.
     pub hints: Vec<(&'static str, String)>,
+    /// Where tests tell how they go.
+    pub scratch: Option<Scratch>,
+}
+
+impl Prepared {
+    fn new(launch: Launch, hints: Vec<(&'static str, String)>) -> Prepared {
+        Prepared { launch, hints, scratch: None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +182,7 @@ pub fn prepare(what: &Setup, root: &Path, python: Option<&Path>) -> Result<Prepa
         }
         What::Script { folder, name } => script(&plain(root, folder), name, args, root)?,
         What::Command(text) => command(text, args, what, root, python)?,
+        What::Tests(which, only) => pytest(which, only, args, root, python)?,
     };
     if !what.folder.trim().is_empty() {
         ready.launch.folder = plain(root, &what.folder);
@@ -165,15 +212,110 @@ fn python_file(path: &Path, args: Vec<OsString>, root: &Path, python: Option<&Pa
     launch.args.push(path.into());
     launch.args.extend(args);
     shells::activate(&mut launch, environment.as_deref());
-    // So that a file in a folder finds the modules of the project, as the editor does.
+    python_path(&mut launch, &[root], None);
+    Ok(Prepared::new(launch, Vec::new()))
+}
+
+/// So that a file in a folder finds the modules of the project, as the editor does. `last` comes after all others.
+fn python_path(launch: &mut Launch, roots: &[&Path], last: Option<&Path>) {
     let old = std::env::var_os("PYTHONPATH").unwrap_or_default();
-    let own = [root.to_path_buf(), root.join("src")].into_iter().filter(|f| f.is_dir());
-    let all = own.chain(std::env::split_paths(&old).filter(|f| !f.as_os_str().is_empty()));
-    if let Ok(all) = std::env::join_paths(all) {
+    let own = roots.iter().flat_map(|r| [r.to_path_buf(), r.join("src")]).filter(|f| f.is_dir());
+    let old = std::env::split_paths(&old).filter(|f| !f.as_os_str().is_empty());
+    if let Ok(all) = std::env::join_paths(own.chain(old).chain(last.map(Path::to_path_buf))) {
         launch.set.push(("PYTHONPATH".to_owned(), all));
     }
     launch.set.push(("PYTHONUNBUFFERED".to_owned(), "1".into()));
-    Ok(Prepared { launch, hints: Vec::new() })
+}
+
+/// Whether a file has tests, going by its name.
+pub fn has_tests(path: &Path) -> bool {
+    let name = setup::name_of(path).to_lowercase();
+    let stem = name.strip_suffix(".py");
+    stem.is_some_and(|s| s.starts_with("test_") || s.ends_with("_test") || s == "tests")
+}
+
+/// The folder that the tests in a file run from: that of the closest Python project around it.
+fn tests_folder(file: &Path, root: &Path) -> PathBuf {
+    let mut around = file.ancestors().skip(1).take_while(|f| f.starts_with(root));
+    let found = around.find(|f| PYTHON_PROJECT.iter().any(|p| f.join(p).is_file()));
+    let outside = || file.parent().filter(|_| !file.starts_with(root)).unwrap_or(root);
+    found.unwrap_or_else(outside).to_path_buf()
+}
+
+/// The folders with tests to run all at once, out of the files in a project. This only looks.
+pub fn suites<'a>(files: impl Iterator<Item = &'a Path>, root: &Path) -> Vec<String> {
+    let mut near: Vec<&Path> = files.filter(|f| has_tests(f)).filter_map(Path::parent).collect();
+    near.sort_unstable();
+    near.dedup();
+    let folder = |near: &Path| tests_folder(&near.join("x"), root).strip_prefix(root).map(|f| f.display().to_string());
+    let mut all: Vec<String> = near.into_iter().filter_map(|n| folder(n).ok()).collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+fn pytest(which: &Tests, only: &[Only], args: Vec<OsString>, root: &Path, python: Option<&Path>) -> Result<Prepared, Failure> {
+    let file = (!which.file.is_empty()).then(|| plain(root, &which.file));
+    if let Some(file) = file.as_ref().filter(|f| !f.is_file()) {
+        return Err(format!("{} doesn't exist.", file.display()).into());
+    }
+    let folder = file.as_ref().map_or_else(|| plain(root, &which.folder), |f| tests_folder(f, root));
+    let near = file.clone().unwrap_or_else(|| folder.join("x"));
+    let environment = setup::environment_near(&near, root).or_else(|| setup::environment_to_use(root, python));
+    let mut launch = start(find_python(environment.as_deref(), python)?, &folder);
+    launch.args = vec!["-m".into(), "pytest".into()];
+    launch.args.extend(args);
+    launch.args.extend(to_test(which, only, file.as_deref(), &folder));
+    let line = Launch {
+        program: "python".into(),
+        ..launch.clone()
+    };
+    launch.once = Some(shown(&line));
+    let scratch = Scratch::new(only).map_err(|e| format!("CodeCraft couldn't make a folder for the results: {e}"))?;
+    launch.args.splice(2..2, ["-p".into(), "codecraft_pytest".into()]);
+    // First, as this starts with no variables at all.
+    shells::activate(&mut launch, environment.as_deref());
+    launch.set.push(("CODECRAFT_RESULTS".to_owned(), scratch.results().into()));
+    if !only.is_empty() {
+        launch.set.push(("CODECRAFT_ONLY".to_owned(), scratch.only().into()));
+    }
+    let roots = if folder == root { vec![root] } else { vec![&folder, root] };
+    python_path(&mut launch, &roots, Some(&scratch.0));
+    let hints = vec![("No module named pytest", no_pytest(&folder, &launch.program))];
+    Ok(Prepared {
+        scratch: Some(scratch),
+        ..Prepared::new(launch, hints)
+    })
+}
+
+/// What to test, for pytest: files, or a class or test in one.
+fn to_test(which: &Tests, only: &[Only], file: Option<&Path>, folder: &Path) -> Vec<OsString> {
+    let short = |path: &Path| path.strip_prefix(folder).unwrap_or(path).as_os_str().to_owned();
+    if !only.is_empty() {
+        let mut files: Vec<OsString> = only.iter().map(|o| short(&o.0)).collect();
+        files.sort();
+        files.dedup();
+        // Without them it looks through all tests, and still only runs the right ones.
+        let fits = files.iter().map(|f| f.len() + 3).sum::<usize>() < MAX_ARGS;
+        return if fits { files } else { Vec::new() };
+    }
+    let Some(mut test) = file.map(short) else { return Vec::new() };
+    for name in &which.names {
+        test.push(format!("::{name}"));
+    }
+    vec![test]
+}
+
+/// What to say when pytest isn't there.
+fn no_pytest(folder: &Path, python: &Path) -> String {
+    let has = |name: &str| folder.join(name).is_file();
+    let add = match () {
+        () if has("uv.lock") => "uv add --dev pytest".to_owned(),
+        () if has("poetry.lock") => "poetry add --group dev pytest".to_owned(),
+        () if has("Pipfile") => "pipenv install --dev pytest".to_owned(),
+        () => format!("& \"{}\" -m pip install pytest", python.display()),
+    };
+    format!("pytest isn't installed for this project. Run this in the Terminal window first: {add}")
 }
 
 /// The Python of an environment, or else the one of this computer. Never Windows' shortcut to the Store.
@@ -216,7 +358,7 @@ fn node_file(path: &Path, kind: Kind, args: Vec<OsString>, root: &Path) -> Resul
     if let Some(hint) = package.and_then(|p| not_installed(p, manager(p))) {
         hints.push(("Cannot find", hint));
     }
-    Ok(Prepared { launch, hints })
+    Ok(Prepared::new(launch, hints))
 }
 
 /// How to run TypeScript with Node.
@@ -362,7 +504,7 @@ fn script(folder: &Path, name: &str, args: Vec<OsString>, root: &Path) -> Result
     skip_batch(&mut launch);
     shells::activate(&mut launch, setup::environment(root).as_deref());
     let hints = not_installed(folder, manager).map(|h| ("", h)).into_iter().collect();
-    Ok(Prepared { launch, hints })
+    Ok(Prepared::new(launch, hints))
 }
 
 fn command(text: &str, args: Vec<OsString>, what: &Setup, root: &Path, python: Option<&Path>) -> Result<Prepared, Failure> {
@@ -416,7 +558,7 @@ fn command(text: &str, args: Vec<OsString>, what: &Setup, root: &Path, python: O
     };
     launch.once = Some(shown(&line));
     skip_batch(&mut launch);
-    Ok(Prepared { launch, hints: Vec::new() })
+    Ok(Prepared::new(launch, Vec::new()))
 }
 
 /// The program at a path, which may leave out how its name ends.
@@ -702,6 +844,48 @@ mod tests {
         let own = project.put("tools/go.bat", "@echo off");
         let launch = prepare(&Setup::new("x", What::Command("tools/go".into())), &project.0, None).unwrap().launch;
         assert_eq!(launch.program, own);
+    }
+
+    #[test]
+    fn tests_run_from_the_python_project_around_them() {
+        let project = Project::new("tests");
+        let python = if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" };
+        project.put("api/.venv/pyvenv.cfg", "");
+        project.put(&format!("api/.venv/{python}"), "");
+        let file = project.put("api/tests/unit/test_cart.py", "");
+        let files = [&file, &project.put("tools/check_test.py", ""), &project.put("api/cart.py", "")];
+        assert_eq!(suites(files.into_iter().map(PathBuf::as_path), &project.0), ["", "api"]);
+        let which = Tests {
+            file: file.display().to_string(),
+            names: vec!["TestCart".to_owned(), "test_add".to_owned()],
+            ..Tests::default()
+        };
+        assert_eq!(which.title(), "test_add");
+        let ready = |only: Vec<Only>| prepare(&Setup::new("x", What::Tests(which.clone(), only)), &project.0, None).unwrap();
+        let one = ready(Vec::new());
+        let test: PathBuf = ["tests", "unit", "test_cart.py::TestCart::test_add"].iter().collect();
+        assert_eq!(one.launch.folder, project.0.join("api"));
+        assert_eq!(
+            one.launch.args[1..],
+            ["pytest".as_ref(), "-p".as_ref(), "codecraft_pytest".as_ref(), test.as_os_str()]
+        );
+        assert_eq!(one.launch.once, Some(format!("python -m pytest {}", test.display())));
+        assert!(one.launch.set.iter().any(|s| s.0 == "CODECRAFT_RESULTS"));
+        let scratch = one.scratch.as_ref().unwrap().0.clone();
+        assert!(scratch.join("codecraft_pytest.py").is_file());
+        drop(one);
+        assert!(!scratch.exists());
+        // Only the failed ones, which the reporter picks out.
+        let some = ready(vec![(file.clone(), "test_a[1]".to_owned()), (file.clone(), "test_a[2]".to_owned())]);
+        assert_eq!(some.launch.args.len(), 5);
+        assert!(std::fs::read_to_string(some.scratch.as_ref().unwrap().only()).unwrap().contains("test_a[2]"));
+    }
+
+    #[test]
+    fn test_files_are_known_by_their_names() {
+        let is = |name: &str| has_tests(Path::new(name));
+        assert!(is("a/test_cart.py") && is("cart_test.py") && is("shop/tests.py"));
+        assert!(!is("tests/cart.py") && !is("latest.py") && !is("test_cart.txt") && !is("conftest.py"));
     }
 
     #[test]

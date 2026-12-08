@@ -4,10 +4,12 @@
 
 mod lexer;
 mod names;
+mod testing;
 mod tree;
 
 pub use lexer::{Kind, Lang, Quote, State, line};
 pub use names::{Facts, Import, NONE, Name, Role, bits, facts, style};
+pub use testing::{Test, tests};
 pub use tree::{Parsed, Snapshot, Structure, Symbol, SymbolKind};
 
 use std::collections::BTreeMap;

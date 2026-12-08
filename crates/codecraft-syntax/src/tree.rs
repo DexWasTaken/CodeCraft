@@ -733,7 +733,7 @@ pub(crate) fn nth<'t>(above: &[Node<'t>], n: usize) -> Option<Node<'t>> {
     above.iter().rev().nth(n).copied()
 }
 
-fn slice(text: &Rope, node: Node) -> String {
+pub(crate) fn slice(text: &Rope, node: Node) -> String {
     text.get_byte_slice(node.byte_range()).map(|s| s.to_string()).unwrap_or_default()
 }
 

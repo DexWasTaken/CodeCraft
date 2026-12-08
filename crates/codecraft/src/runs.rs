@@ -6,14 +6,15 @@ use std::time::{Duration, Instant};
 
 use codecraft_terminal::{Ended, Size, Terminal};
 use codecraft_theme::Palette;
-use egui::{Event, Popup, Rect, Sense, Ui, pos2, vec2};
+use egui::{Event, Popup, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::commands::{self, Command};
 use crate::console::{self, Clicked, Console, Place};
 use crate::icons::{self, ChipStyle, Icon, Part, Tone};
-use crate::launch::{self, Failure, Package, Prepared, Setup, What};
+use crate::launch::{self, Failure, Package, Prepared, Setup, Tests, What};
 use crate::links::{Links, To, mark};
 use crate::setups::{self, Done, Editor};
+use crate::testing::{self, Marks, Open, Results};
 use crate::tools::Tool;
 use crate::{App, Pick, setup};
 
@@ -22,6 +23,9 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// Finished runs past this many tabs close, the oldest first.
 const MAX_TABS: usize = 10;
 const MENU_W: f32 = 290.0;
+/// How much of the window the tree of tests gets. In a window narrower than the second one it goes on top.
+const TREE: f32 = 0.36;
+const NARROW: f32 = 480.0;
 
 /// Something that can be picked to run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,6 +40,7 @@ pub enum Target {
     },
     /// One of the user's own, by name.
     Setup(String),
+    Tests(Tests),
 }
 
 type Started = Result<(Terminal, Box<Prepared>), Failure>;
@@ -58,6 +63,10 @@ struct Tab {
     again: bool,
     /// How it ended. `None` while it runs.
     worked: Option<bool>,
+    /// The user ended it.
+    stopped: bool,
+    /// How the tests go, when it runs those.
+    tests: Option<Box<Results>>,
 }
 
 impl Tab {
@@ -116,6 +125,7 @@ impl Tab {
         if let Some(ended) = terminal.ended() {
             let code = if let Ended::Exit(code) | Ended::Failed(code) = ended { code } else { 0 };
             let stopped = self.stopping.take().is_some();
+            self.stopped = stopped;
             terminal.note(&ending(code, stopped, self.since.elapsed()));
             if code != 0 && !stopped {
                 for (text, hint) in &prepared.hints {
@@ -134,6 +144,28 @@ impl Tab {
             }
         }
         false
+    }
+
+    /// Read how the tests go. `ended` is for the moment the run ends.
+    fn read_tests(&mut self, ended: bool, marks: &mut Marks) {
+        let (Some(tests), State::There(_, prepared)) = (&mut self.tests, &self.state) else {
+            return;
+        };
+        if let Some(scratch) = &prepared.scratch {
+            tests.read(&scratch.results(), ended, marks);
+        }
+        if ended {
+            tests.end(self.stopped, marks);
+        }
+    }
+
+    /// The terminal to show, and whether something runs in it.
+    fn shown(&self) -> Option<(&Terminal, bool)> {
+        let State::There(terminal, _) = &self.state else { return None };
+        match self.tests.as_ref().and_then(|t| t.detail()) {
+            Some(detail) => Some((detail, false)),
+            None => Some((terminal, self.is_running())),
+        }
     }
 }
 
@@ -171,6 +203,10 @@ enum Go {
     Rerun,
     Stop,
     Editor,
+    /// A test, or where it failed.
+    Test(Open),
+    /// Run only the failed tests again.
+    Failed,
 }
 
 #[derive(Default)]
@@ -185,12 +221,27 @@ pub struct Runs {
     pub console: Console,
     /// The scripts of the project, from when the list was last opened.
     packages: Vec<Package>,
+    /// The folders with tests, from then too.
+    suites: Vec<String>,
+    pub marks: Marks,
+    tree: testing::View,
 }
 
 impl Runs {
     /// What is typed goes to a program.
     pub fn typing(&self) -> bool {
-        self.console.focused && self.tabs.get(self.active).is_some_and(|t| t.is_running())
+        self.console.focused && self.tabs.get(self.active).and_then(Tab::shown).is_some_and(|s| s.1)
+    }
+
+    /// The keyboard is somewhere in the window.
+    pub fn focused(&self) -> bool {
+        self.console.focused || self.tree.focused
+    }
+
+    /// The window isn't on screen.
+    fn hide(&mut self) {
+        self.console.hide();
+        self.tree.focused = false;
     }
 
     pub fn is_running(&self, target: &Target) -> bool {
@@ -215,6 +266,8 @@ impl Runs {
                 stopping: None,
                 again: false,
                 worked: Some(true),
+                stopped: false,
+                tests: None,
             });
             self.tabs.len() - 1
         });
@@ -231,6 +284,10 @@ impl Runs {
             tab.again = true;
             return;
         }
+        tab.tests = match &setup.what {
+            What::Tests(which, only) => Some(Box::new(Results::new(which, !only.is_empty(), &scope.root, &mut self.marks))),
+            _ => None,
+        };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         codecraft_text::background::run(move || {
@@ -344,8 +401,13 @@ impl Runs {
     fn tick(&mut self, ctx: &egui::Context) -> Vec<(Target, Setup)> {
         let mut again = Vec::new();
         for tab in &mut self.tabs {
+            let ran = tab.is_running();
             if tab.tick(ctx) {
                 ctx.request_repaint();
+            }
+            if ran && tab.tests.is_some() {
+                tab.read_tests(!tab.is_running(), &mut self.marks);
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
             if !tab.is_running() && std::mem::take(&mut tab.again) {
                 again.push((tab.target.clone(), tab.setup.clone()));
@@ -362,19 +424,52 @@ impl Runs {
         if !self.tabs.is_empty() {
             self.head(ui, p, radius, &mut go);
         }
+        let tab = self.tabs.get_mut(self.active).filter(|t| matches!(t.state, State::There(..)));
+        let running = tab.as_ref().is_some_and(|t| t.is_running());
+        let tests = tab.and_then(|t| t.tests.as_mut()).filter(|t| running || t.any());
+        let Some(tests) = tests else {
+            self.tree.focused = false;
+            return self.output(ui, p, root, blocked).or(go);
+        };
+        let area = ui.available_rect_before_wrap();
+        let (tree, rest, end) = if area.width() < NARROW {
+            let (tree, rest) = area.split_top_bottom_at_fraction(0.5);
+            (tree, rest, rest.right_top())
+        } else {
+            let (tree, rest) = area.split_left_right_at_fraction(TREE);
+            (tree, rest, rest.left_bottom())
+        };
+        let part = |ui: &mut Ui, id: &str, rect: Rect| {
+            let mut part = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect));
+            part.set_clip_rect(rect.intersect(ui.clip_rect()));
+            part
+        };
+        let clicked = tests.show(&mut part(ui, "test-tree", tree), p, radius, &mut self.tree, blocked);
+        let clicked = clicked.map(|c| match c {
+            testing::Go::Open(open) => Go::Test(open),
+            testing::Go::Failed => Go::Failed,
+            testing::Go::Editor => Go::Editor,
+        });
+        let output = self.output(&mut part(ui, "test-output", rest), p, root, blocked);
+        ui.painter().line_segment([rest.min, end], Stroke::new(1.0, p.line_soft));
+        ui.advance_cursor_after_rect(area);
+        clicked.or(output).or(go)
+    }
+
+    /// What the active run says, in the rest of `ui`.
+    fn output(&mut self, ui: &mut Ui, p: &Palette, root: &Path, blocked: bool) -> Option<Go> {
+        let mut go = None;
         let id = egui::Id::unique("run-output");
         let place = Place::new(ui, id, "Run output");
-        let terminal = match self.tabs.get(self.active).map(|t| &t.state) {
-            Some(State::There(terminal, _)) => Some(terminal),
-            _ => None,
-        };
+        let terminal = self.tabs.get(self.active).and_then(Tab::shown).map(|s| s.0);
         self.console.keyboard(ui, id, blocked, terminal);
         if self.console.focused && self.keys(ui) {
             go = Some(Go::Editor);
         }
         self.console.size = Some(place.size);
-        match self.tabs.get_mut(self.active).map(|t| &mut t.state) {
-            Some(State::There(terminal, prepared)) => {
+        match self.tabs.get_mut(self.active).map(|t| (&mut t.state, &mut t.tests)) {
+            Some((State::There(terminal, prepared), tests)) => {
+                let terminal = tests.as_mut().and_then(|t| t.detail_at(place.size)).unwrap_or(terminal);
                 terminal.resize(place.size);
                 self.console.mouse(ui, &place, terminal);
                 let (mut screen, lines) = terminal.screen_and_lines();
@@ -391,8 +486,8 @@ impl Runs {
                     }
                 }
             }
-            Some(State::Starting(_)) => crate::empty_state(ui, p, "Starting…"),
-            Some(State::Failed(failure)) => {
+            Some((State::Starting(_), _)) => crate::empty_state(ui, p, "Starting…"),
+            Some((State::Failed(failure), _)) => {
                 crate::empty_state(ui, p, &failure.why);
                 if let Some((label, url)) = failure.get {
                     ui.horizontal(|ui| {
@@ -464,14 +559,14 @@ impl Runs {
                 continue;
             }
             let escape = key.is_some_and(|k| k.0 == egui::Key::Escape);
-            match self.tabs.get(self.active).map(|t| (&t.state, t.is_running())) {
-                Some((State::There(terminal, _), true)) => match key {
+            match self.tabs.get(self.active).and_then(Tab::shown) {
+                Some((terminal, true)) => match key {
                     Some((key, m)) => self.console.press(ui, key, m, terminal),
                     None => console::write(ui, terminal, event, held),
                 },
                 _ if escape => return true,
-                Some((State::There(terminal, _), false)) => self.console.read(ui, &event, terminal),
-                _ => {}
+                Some((terminal, false)) => self.console.read(ui, &event, terminal),
+                None => {}
             }
         }
         false
@@ -483,11 +578,15 @@ impl App {
     fn setup_for(&self, target: &Target) -> Result<(Target, Setup), String> {
         let setup = match target {
             Target::Current => {
-                let path = self.active.and_then(|i| self.tabs.get(i)).and_then(|t| t.path());
+                let doc = self.active.and_then(|i| self.tabs.get(i));
+                let path = doc.and_then(|t| t.path());
                 let path = path.ok_or("Open a file to run it, or pick something else in the list next to Run.")?;
                 if !launch::can_run(path) {
                     let name = setup::name_of(path);
                     return Err(format!("{name} can't run by itself. Pick something else in the list next to Run."));
+                }
+                if doc.is_some_and(|d| !d.tests.is_empty()) {
+                    return self.setup_for(&Target::Tests(in_file(path, Vec::new())));
                 }
                 return Ok((Target::File(path.to_path_buf()), Setup::file(path)));
             }
@@ -500,6 +599,7 @@ impl App {
                 },
             ),
             Target::Setup(name) => self.setups.named(name).cloned().ok_or("This run setup is gone.")?,
+            Target::Tests(which) => Setup::new(which.title(), What::Tests(which.clone(), Vec::new())),
         };
         Ok((target.clone(), setup))
     }
@@ -526,7 +626,7 @@ impl App {
     fn run_scope(&self, setup: &Setup) -> Scope {
         // Without a folder, there can still be a file.
         let root = match &setup.what {
-            What::File(file) if !self.has_folder() => Path::new(file).parent().map(Path::to_path_buf).unwrap_or_default(),
+            What::File(file) | What::Tests(Tests { file, .. }, _) if !self.has_folder() => Path::new(file).parent().map(Path::to_path_buf).unwrap_or_default(),
             _ => self.root.clone(),
         };
         Scope {
@@ -547,6 +647,28 @@ impl App {
         self.start_setup(target, setup, ctx);
     }
 
+    /// Run a test from the gutter, or all tests in a class.
+    pub fn run_test(&mut self, path: &Path, names: Vec<String>, ctx: &egui::Context) {
+        self.start_run(&Target::Tests(in_file(path, names)), ctx);
+    }
+
+    /// Run only the tests that failed again, in the same tab.
+    fn rerun_failed(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.runs.tabs.get(self.runs.active) else { return };
+        if let (Some(tests), Target::Tests(which)) = (&tab.tests, &tab.target) {
+            let (target, what) = (tab.target.clone(), What::Tests(which.clone(), tests.failed()));
+            let setup = Setup { what, ..tab.setup.clone() };
+            self.start_setup(target, setup, ctx);
+        }
+    }
+
+    /// Go to a test, also when it moved since it ran.
+    fn open_test(&mut self, open: &Open) {
+        let doc = self.tabs.iter().find(|t| t.path() == Some(&open.path));
+        let line = open.find(doc.map(|d| d.buffer.rope().clone()));
+        self.jump(&open.path, line, 0);
+    }
+
     /// Keep the runs in step, also when they aren't on screen.
     pub fn tick_runs(&mut self, ctx: &egui::Context) {
         for (target, setup) in self.runs.tick(ctx) {
@@ -556,7 +678,7 @@ impl App {
             self.runs.active = active;
         }
         if !self.tools.is_open(Tool::Run) || self.at_welcome() {
-            self.runs.console.hide();
+            self.runs.hide();
         }
     }
 
@@ -567,6 +689,8 @@ impl App {
             Some(Go::Place(path, line, col)) => self.jump(&path, line, col),
             Some(Go::Rerun) => self.rerun(ui.ctx()),
             Some(Go::Stop) => self.runs.stop(),
+            Some(Go::Test(open)) => self.open_test(&open),
+            Some(Go::Failed) => self.rerun_failed(ui.ctx()),
             Some(Go::Editor) => {
                 if let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i)) {
                     doc.focus = true;
@@ -595,7 +719,10 @@ impl App {
         };
         let mut first = self
             .setup_for(picked)
-            .map_or_else(|_| Setup::new("New setup", What::Command(String::new())), |s| s.1);
+            .ok()
+            .map(|s| s.1)
+            .filter(|s| !matches!(s.what, What::Tests(..)))
+            .unwrap_or_else(|| Setup::new("New setup", What::Command(String::new())));
         if let What::File(file) = &mut first.what
             && let Ok(short) = Path::new(file).strip_prefix(&self.root)
         {
@@ -656,6 +783,8 @@ impl App {
                 What::File(file) => parts.push(Part::File(file.into())),
                 What::Script { .. } => parts.push(Part::Icon(Icon::FileBraces, 15.0, p.syntax.string)),
                 What::Command(_) => parts.push(Part::Icon(Icon::Term, 15.0, p.muted)),
+                What::Tests(tests, _) if !tests.file.is_empty() => parts.push(Part::File((&tests.file).into())),
+                What::Tests(..) => parts.push(Part::Icon(Icon::Check, 15.0, p.ok)),
             },
             Err(_) => {}
         }
@@ -674,6 +803,8 @@ impl App {
         let chip = icons::chip(ui, &p, &style, &format!("What to run: {name}"), parts).on_hover_text("What to run");
         if chip.clicked() {
             self.runs.packages = launch::packages(&self.root);
+            let project = self.index.project();
+            self.runs.suites = launch::suites(project.files.iter().map(|f| f.0.as_path()), &self.root);
         }
         Popup::menu(&chip).align(egui::RectAlign::BOTTOM_END).show(|ui| self.run_menu(ui));
     }
@@ -702,6 +833,11 @@ impl App {
         ui.set_width(MENU_W);
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut rows = vec![(None, Target::Current)];
+        let suites = self.runs.suites.iter().map(|folder| Tests {
+            folder: folder.clone(),
+            ..Tests::default()
+        });
+        rows.extend(suites.map(|s| (None, Target::Tests(s))));
         let own = self.setups.all.iter().map(|s| Target::Setup(s.name.clone()));
         rows.extend(own.enumerate().map(|(i, t)| ((i == 0).then(|| "Run setups".to_owned()), t)));
         for package in &self.runs.packages {
@@ -775,6 +911,15 @@ impl App {
             icons::paint(ui, Icon::Play, play.center(), 14.0, if on && !go.hovered() { p.text } else { p.ok });
         }
         (resp.clicked() || go.clicked()).then(|| go.clicked())
+    }
+}
+
+/// The tests in a file, or the one with these names.
+fn in_file(path: &Path, names: Vec<String>) -> Tests {
+    Tests {
+        folder: String::new(),
+        file: path.display().to_string(),
+        names,
     }
 }
 

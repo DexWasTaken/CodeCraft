@@ -28,7 +28,7 @@ The layout and keys of a JetBrains-style IDE, in one small program that opens in
 - **Run and Terminal windows:** start a file or a `package.json` script with one key
 - **Yours to style:** see below
 
-It also works with Rust, HTML, CSS and JSON, and colours SCSS, Less, TOML, XML and Markdown. There is no debugger or test runner yet.
+It also works with Rust, HTML, CSS and JSON, and colours SCSS, Less, TOML, XML and Markdown. Tests run with pytest; Vitest and Jest are still to come. There is no debugger yet.
 
 ## Make it yours
 
@@ -112,7 +112,7 @@ JetBrains-style defaults on Windows:
 | Ctrl+Alt+Up / Ctrl+Alt+Down, Alt+click | Add a caret above, below, or where you click (a second Alt+click removes it); Escape goes back to one |
 | Ctrl+\ / F6 | Split the editor in two or go back to one view / go to the next view |
 | Ctrl+- / Ctrl+= | Fold / unfold at the caret; with Shift, everything. Or click the arrow in the gutter |
-| Shift+F10 / Ctrl+Shift+F10 | Run what is picked in the toolbar / the current file |
+| Shift+F10 / Ctrl+Shift+F10 | Run what is picked in the toolbar / the current file, or its tests in a pytest file |
 | Ctrl+F5 / Ctrl+F2 | Run again / stop |
 | Ctrl+K | Commit: saves your files and opens the Git window at the message. There, Ctrl+Enter commits and Ctrl+Alt+K commits and pushes |
 | Ctrl+Shift+K / Ctrl+T | Push / pull |
@@ -137,7 +137,7 @@ JetBrains-style defaults on Windows:
 | Ctrl+Shift+N | New window without a folder |
 | Ctrl+F4 | Close tab (asks first if it has unsaved changes) |
 
-Click the gutter beside a line number to toggle a breakpoint; click a line number to select the line.
+Click the gutter beside a line number to toggle a breakpoint, or the run icon there to run a test; click a line number to select the line.
 
 Files changed by other programs reload by themselves, as one undo step. If the tab has unsaved changes, CodeCraft asks which version to keep, also when you save before it noticed. A deleted file keeps its tab with the name struck through; saving creates it again.
 
@@ -180,6 +180,8 @@ When a pull ends in a conflict, choose between the marked lines in the files and
 **Edit run setups…** in that list adds, changes and removes your own: a file, a script or a command, with arguments, a working folder and variables. They are kept per folder in `%APPDATA%\CodeCraft\runs`, not in the project, as variables can hold secrets.
 
 The **Run window** has a tab for each thing you ran, at most 10; running it again uses the same tab. Click in it to type into the program. File places in the output jump to the line, and web addresses open in the browser. Stop asks the program to end with Ctrl+C and after 2 seconds ends it with everything it started; a second Stop does that at once. Closing the tab, the folder or the window ends it too, and asks first. Listing scripts runs nothing, and pressing Run also works in a folder you haven't trusted.
+
+**Tests** run with the project's own pytest. Files named `test_*.py` or `*_test.py` get a run icon next to each test and class, which turns into a tick or a cross after a run. **All tests** in the run list runs everything. The results come in as the tests run, in a tree next to the output of the picked test. Double-click a test to go to it, or to the line where it failed. **Run failed** runs only those again. The icons come from reading the code, so showing them runs nothing, and CodeCraft adds no files of its own to the project.
 
 **The terminal** runs PowerShell in the project folder. The arrow next to **+** has the other shells it finds: PowerShell 7, Command Prompt and Git Bash. Colours come from the theme, and text that would be hard to read is made lighter or darker. The last 5,000 lines are kept. In a folder you trust, the Python environment of the project is on: `python` and `pip` are the project's own, and `deactivate` turns it off (in PowerShell). Terminals that were open before you trusted the folder don't have it. A shell only starts by itself in a trusted folder. Closing a terminal, the folder or the window ends what runs in it, and asks first; a terminal that waits for a command just closes.
 
@@ -236,7 +238,7 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 | `crates/codecraft-lsp` | Talks to a language server: starts it, tells it about open files, reads what it finds, and asks it to complete names (`items.rs`) and to change code (`edits.rs`) |
 | `crates/codecraft-terminal` | Runs a shell or a program and keeps what it shows (`alacritty_terminal`, `portable-pty`), and what keys and the mouse send to it (`keys.rs`) |
 | `crates/codecraft-theme` | Theme and corner tokens, egui style, the built-in themes and text colours (`presets.rs`) |
-| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), what you do with Git (`vcs.rs`), the Git window (`commit.rs`), the side-by-side diff (`diff.rs`), the list of branches (`branches.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), language servers (`servers.rs`), finding and installing them (`setup.rs`), the tool windows and where they go (`dock.rs` and `tools.rs`), the Terminal window (`terminal.rs`, with its shells in `shells.rs`), the Run window and the run list (`runs.rs`, with how things are started in `launch.rs`, your own setups in `setups.rs` and the links in `links.rs`), what those two windows share (`console.rs`, with the drawing in `cells.rs`), what was open last time (`session.rs`), the welcome screen (`welcome.rs`), making projects (`create.rs`, with its files in `templates`), the Problems window and install bar (`problems.rs`), code completion (`complete.rs`, with how letters fit a name in `fit.rs`, places to fill in in `snippet.rs` and names without a server in `words.rs`), the popups for names and parameters (`tips.rs`) and their documentation (`docs.rs`), quick fixes (`fixes.rs`), formatting (`format.rs`), rename (`rename.rs`), changes to several files with one undo (`changes.rs`) and the text work for them (`edits.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the start screen (`start.rs`) and recent folders (`recent.rs`), the indent lines (`guides.rs`), the Languages page (`languages.rs`), the Editor page (`options.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
+| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), what you do with Git (`vcs.rs`), the Git window (`commit.rs`), the side-by-side diff (`diff.rs`), the list of branches (`branches.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), language servers (`servers.rs`), finding and installing them (`setup.rs`), the tool windows and where they go (`dock.rs` and `tools.rs`), the Terminal window (`terminal.rs`, with its shells in `shells.rs`), the Run window and the run list (`runs.rs`, with how things are started in `launch.rs`, your own setups in `setups.rs`, the links in `links.rs`, and test results in `testing.rs` with the pytest plugin in `reporters`), what those two windows share (`console.rs`, with the drawing in `cells.rs`), what was open last time (`session.rs`), the welcome screen (`welcome.rs`), making projects (`create.rs`, with its files in `templates`), the Problems window and install bar (`problems.rs`), code completion (`complete.rs`, with how letters fit a name in `fit.rs`, places to fill in in `snippet.rs` and names without a server in `words.rs`), the popups for names and parameters (`tips.rs`) and their documentation (`docs.rs`), quick fixes (`fixes.rs`), formatting (`format.rs`), rename (`rename.rs`), changes to several files with one undo (`changes.rs`) and the text work for them (`edits.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the start screen (`start.rs`) and recent folders (`recent.rs`), the indent lines (`guides.rs`), the Languages page (`languages.rs`), the Editor page (`options.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
 | `crates/codecraft/servers` | The npm lock files of the language servers CodeCraft installs, and our own server for HTML, CSS and JSON (`web/server.js`; raise the version in its `package.json`, the lock file and `setup.rs` with every change). `tools/server.js` runs the ESLint and Prettier of a project; it is part of the app, so it has no version |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence) |
 | `assets/icon` | App icon (tile, full-bleed, transparent, and `icon.ico` for the exe) |

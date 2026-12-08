@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use codecraft_lsp::{Problem, Severity, Span};
-use codecraft_syntax::{self as syntax, Folds, Kind, Lang, Parsed, Structure, Symbol};
+use codecraft_syntax::{self as syntax, Folds, Kind, Lang, Parsed, Structure, Symbol, Test};
 use codecraft_text::{Buffer, DiskCheck, DiskVersion, EditKind, Selection, TextError, cursor, multi, ops};
 use codecraft_theme::Palette;
 use egui::text::{CCursor, LayoutJob};
@@ -23,14 +23,17 @@ use crate::edits;
 use crate::git::{self, LineMark};
 use crate::guides;
 use crate::icons::{self, Icon};
+use crate::launch;
 use crate::problems;
 use crate::session::Spot;
 use crate::snippet::Snippet;
+use crate::testing::How;
 use crate::tips::Tips;
 
 pub const LINE_H: f32 = 22.0;
-// Gutter columns, left to right: line number, breakpoint, fold, change bar.
+// Gutter columns, left to right: line number, running tests (only in files with tests), breakpoint, fold, change bar.
 const NUM_W: f32 = 52.0;
+const RUN_W: f32 = 18.0;
 const MARK_W: f32 = 18.0;
 const FOLD_W: f32 = 14.0;
 const VC_W: f32 = 6.0;
@@ -165,7 +168,7 @@ pub struct Doc {
     folded: BTreeSet<usize>,
     /// The lines out of sight, as sorted ranges with at least one visible line between them.
     hidden: Vec<Range<usize>>,
-    new_structure: Later<Structure>,
+    new_structure: Later<(Structure, Vec<Test>)>,
     /// The bracket at the caret and its partner, and the revision and caret they are for.
     pair: Option<[usize; 2]>,
     pair_for: Option<(u64, Selection, bool)>,
@@ -175,6 +178,12 @@ pub struct Doc {
     pub head: Option<Arc<Vec<String>>>,
     new_head: Later<Option<Vec<String>>>,
     breakpoints: BTreeSet<usize>,
+    /// By its name, the file has tests. Then there is room to run them in the gutter.
+    testing: bool,
+    pub tests: Vec<Test>,
+    /// How each of those went, and what that is from. `None` when it has to be looked up again.
+    pub went: Vec<Option<How>>,
+    pub went_for: Option<u64>,
     /// What is wrong, in order, and where that is by now.
     problems: Vec<(Range<usize>, Problem)>,
     /// The view the fields from `sel` to `picker` are for, and those of the other views the file was in.
@@ -267,6 +276,10 @@ impl Doc {
             head: None,
             new_head: Later::at(Some(Instant::now())),
             breakpoints: BTreeSet::new(),
+            testing: launch::has_tests(path),
+            tests: Vec::new(),
+            went: Vec::new(),
+            went_for: None,
             problems: Vec::new(),
             side: 0,
             away: Vec::new(),
@@ -547,10 +560,16 @@ impl Doc {
         }
         let structure = self.new_structure.tick(ctx, revision, || {
             let (tree, text, lang) = (self.tree.as_ref().map(Parsed::snapshot), self.buffer.rope().clone(), self.lang);
-            move || structure(tree, &text, lang)
+            let testing = self.testing;
+            move || {
+                let tests = tree.as_ref().filter(|_| testing).map(|t| t.tests(&text));
+                (structure(tree, &text, lang), tests.unwrap_or_default())
+            }
         });
-        if let Some(structure) = structure {
+        if let Some((structure, tests)) = structure {
             self.set_structure(structure);
+            self.tests = tests;
+            self.went_for = None;
         }
     }
 
@@ -562,6 +581,11 @@ impl Doc {
         }
         let text = self.buffer.line(line).unwrap_or_default();
         (line + 1, display_col(&text, col) + 1)
+    }
+
+    /// The room in the gutter for running tests.
+    fn run_w(&self) -> f32 {
+        if self.testing && !self.read_only { RUN_W } else { 0.0 }
     }
 
     /// Whether a line is drawn a piece at a time.
@@ -602,6 +626,8 @@ impl Doc {
         }
         for c in &changes {
             self.breakpoints = self.breakpoints.iter().filter_map(|&b| moved(b, c)).collect();
+            self.tests.retain_mut(|t| moved(t.line, c).map(|line| t.line = line).is_some());
+            self.went_for = None;
             if c.added != c.removed {
                 // Keeps folds in place until the next full pass.
                 self.folded = self.folded.iter().filter_map(|&f| moved(f, c)).collect();
@@ -1540,6 +1566,8 @@ pub struct Outcome {
     pub definition: bool,
     /// Show what can be done about the problem at the caret.
     pub fixes: bool,
+    /// Run one of the tests.
+    pub test: Option<usize>,
 }
 
 /// Draw `doc` in the rest of `ui` and apply this frame's input to it. With `blocked` a dialog is
@@ -1607,6 +1635,8 @@ pub fn show(
     let mono = egui::FontId::new(13.5, egui::FontFamily::Monospace);
     let area = ui.available_rect_before_wrap();
     let hovering = ui.rect_contains_pointer(area);
+    // Where the gutter ends, and where the breakpoints in it start.
+    let (gutter_w, mark_x) = (GUTTER_W + doc.run_w(), NUM_W + doc.run_w());
     doc.tick(ui.ctx());
     doc.unfold_caret();
     let lines = doc.buffer.len_lines();
@@ -1617,7 +1647,7 @@ pub fn show(
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut scroll = egui::ScrollArea::both()
         .id_salt((doc.path().map(Path::to_path_buf), doc.side))
-        .scroll_bar_rect(area.with_min_x((area.left() + GUTTER_W + TEXT_PAD).min(area.right())))
+        .scroll_bar_rect(area.with_min_x((area.left() + gutter_w + TEXT_PAD).min(area.right())))
         .auto_shrink(false);
     if std::mem::take(&mut doc.restore) {
         scroll = scroll.scroll_offset(doc.scroll);
@@ -1647,7 +1677,7 @@ pub fn show(
         let below = rows.with_max_y(rows.bottom().max(clip_rect.bottom()));
         let resp = ui.interact(below, id, Sense::click_and_drag());
         let gutter_x = clip_rect.left();
-        let text_left = rows.left() + TEXT_X;
+        let text_left = rows.left() + gutter_w + TEXT_PAD;
         let visible = clip_rect.left() - text_left..clip_rect.right() - text_left;
 
         // Mouse: pointer position to a buffer position, and the colour box under it (as a picker for
@@ -1675,9 +1705,9 @@ pub fn show(
             (line, cursor::pos(&doc.buffer, line, view.col(pos.x - text_left)), picker, dots)
         };
         if let Some(pos) = resp.interact_pointer_pos() {
-            let in_gutter = pos.x < gutter_x + GUTTER_W && pos.y < rows.bottom();
+            let in_gutter = pos.x < gutter_x + gutter_w && pos.y < rows.bottom();
             let (line, at, swatch, dots) = hit(doc, pos);
-            let in_fold = in_gutter && pos.x >= gutter_x + NUM_W + MARK_W;
+            let in_fold = in_gutter && pos.x >= gutter_x + mark_x + MARK_W;
             let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt && !i.modifiers.ctrl));
             let link = !in_gutter && ui.input(|i| i.modifiers.matches_exact(Modifiers::COMMAND)) && doc.name_at(at).is_some();
             if resp.drag_started() || resp.clicked() {
@@ -1694,7 +1724,11 @@ pub fn show(
                 doc.picker = swatch;
             } else if in_gutter && resp.clicked() {
                 let bulb = main && doc.bulb == Some(line) && !doc.breakpoints.contains(&line);
-                if pos.x >= gutter_x + NUM_W && bulb {
+                let in_run = (gutter_x + NUM_W..gutter_x + mark_x).contains(&pos.x);
+                let test = doc.tests.iter().position(|t| in_run && t.line == line);
+                if test.is_some() {
+                    out.test = test;
+                } else if pos.x >= gutter_x + mark_x && bulb {
                     out.fixes = true;
                 } else if pos.x >= gutter_x + NUM_W {
                     if !doc.read_only && !doc.breakpoints.remove(&line) {
@@ -1738,7 +1772,7 @@ pub fn show(
         if resp.hovered()
             && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
         {
-            let icon = if pos.x < gutter_x + GUTTER_W {
+            let icon = if pos.x < gutter_x + gutter_w {
                 egui::CursorIcon::Default
             } else {
                 let (line, at, swatch, dots) = hit(doc, pos);
@@ -1774,6 +1808,7 @@ pub fn show(
         doc.update_pair();
         let pointer = ui.input(|i| i.pointer.hover_pos());
         let mut under_pointer: Vec<&Problem> = Vec::new();
+        let mut over_test = None;
         let guides = if guides {
             guides::columns(doc.buffer.rope(), &shown_lines, TAB_COLUMNS)
         } else {
@@ -1859,7 +1894,7 @@ pub fn show(
                 if problem.severity != Severity::Hint {
                     waves.push((place, problems::mark(p, problem.severity).1));
                 }
-                if over.is_none() && resp.hovered() && pointer.is_some_and(|pos| place.contains(pos) && pos.x > gutter_x + GUTTER_W) {
+                if over.is_none() && resp.hovered() && pointer.is_some_and(|pos| place.contains(pos) && pos.x > gutter_x + gutter_w) {
                     over = Some(at.clone());
                 }
             }
@@ -1921,7 +1956,7 @@ pub fn show(
             }
 
             // The gutter stays put while the text scrolls sideways under it.
-            let gutter = Rect::from_x_y_ranges(gutter_x..=gutter_x + GUTTER_W + TEXT_PAD - 4.0, row.y_range());
+            let gutter = Rect::from_x_y_ranges(gutter_x..=gutter_x + gutter_w + TEXT_PAD - 4.0, row.y_range());
             painter.rect_filled(gutter, 0.0, if current { p.caret_line } else { p.editor });
             painter.text(
                 pos2(gutter_x + NUM_W - 4.0, y),
@@ -1952,7 +1987,22 @@ pub fn show(
                 };
                 painter.hline(clip_rect.x_range(), y, Stroke::new(1.0, diff::color(p, tint.change).gamma_multiply(3.0)));
             }
-            let mark = Rect::from_min_size(pos2(gutter_x + NUM_W, row.top()), vec2(MARK_W, LINE_H));
+            if let Some(at) = doc.tests.iter().position(|t| doc.run_w() > 0.0 && t.line == index) {
+                let place = Rect::from_min_size(pos2(gutter_x + NUM_W, row.top()), vec2(RUN_W, LINE_H));
+                let hover = pointer.is_some_and(|pos| place.contains(pos)) && resp.hovered();
+                if hover {
+                    painter.rect_filled(place.shrink2(vec2(0.0, 2.0)), 4.0, p.hover);
+                    over_test = Some(at);
+                }
+                let (icon, color) = match doc.went.get(at).copied().flatten() {
+                    Some(How::Passed) if !hover => (Icon::Check, p.ok),
+                    Some(How::Failed) if !hover => (Icon::Xc, p.error),
+                    Some(How::Running) if !hover => (Icon::More, p.muted),
+                    _ => (Icon::Play, p.ok),
+                };
+                icons::paint(ui, icon, place.center(), 15.0, color);
+            }
+            let mark = Rect::from_min_size(pos2(gutter_x + mark_x, row.top()), vec2(MARK_W, LINE_H));
             let mark_hover = pointer.is_some_and(|pos| row.y_range().contains(pos.y) && pos.x >= mark.left() && pos.x < mark.right());
             if doc.breakpoints.contains(&index) {
                 painter.circle_filled(mark.center(), 8.0, BREAKPOINT.gamma_multiply(0.18));
@@ -1986,13 +2036,15 @@ pub fn show(
             }
             // Room for the widest line so horizontal scrolling reaches it.
             doc.widest.1 = doc.widest.1.max(view.width);
-            ui.allocate_space(vec2(TEXT_X + doc.widest.1 + END_ROOM, LINE_H));
+            ui.allocate_space(vec2(gutter_w + TEXT_PAD + doc.widest.1 + END_ROOM, LINE_H));
         }
         // Between the numbers and the code.
-        let x = gutter_x + GUTTER_W + TEXT_PAD - 4.0;
+        let x = gutter_x + gutter_w + TEXT_PAD - 4.0;
         painter.vline(x, clip_rect.y_range(), Stroke::new(1.0, p.muted.gamma_multiply(0.45)));
         tips.over(ui, doc, over.filter(|_| window_focused && !blocked));
-        if !under_pointer.is_empty() {
+        if let Some(name) = over_test.and_then(|i| doc.tests.get(i)).and_then(|t| t.names.last()) {
+            resp.on_hover_text_at_pointer(format!("Run {name}"));
+        } else if !under_pointer.is_empty() {
             resp.on_hover_ui_at_pointer(|ui| problems::details(ui, p, &under_pointer));
         }
     });
@@ -2124,7 +2176,7 @@ fn reveal_offset(ui: &Ui, doc: &Doc, p: &Palette, mono: &egui::FontId) -> Vec2 {
         off.y = y + LINE_H + below - doc.view.y;
     }
     let x = TEXT_X + doc.view(ui.painter(), line, &(0.0..0.0), p, mono).x(col);
-    off.x = follow(x, off.x, doc.view.x, if doc.by_mouse { 2.0 } else { CARET_ROOM });
+    off.x = follow(x, off.x, doc.view.x - doc.run_w(), if doc.by_mouse { 2.0 } else { CARET_ROOM });
     off
 }
 

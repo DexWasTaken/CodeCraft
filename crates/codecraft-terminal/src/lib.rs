@@ -29,6 +29,8 @@ pub use programs::READY;
 const HISTORY: usize = 5000;
 /// A shell that fails this soon never worked, and its tab says so instead of closing.
 const TOO_SOON: Duration = Duration::from_secs(3);
+/// Programs that were stopped leave the screen the way they used it.
+const RESET: &str = "\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?2004l\x1b[?25l\x1b[r\x1b[0m";
 
 /// How to start a shell, or one program.
 #[derive(Clone, Debug, Default)]
@@ -237,7 +239,8 @@ pub struct Terminal {
     size: Size,
     input: mpsc::Sender<Vec<u8>>,
     master: Master,
-    killer: Box<dyn ChildKiller + Send + Sync>,
+    /// `None` when there is only text to read.
+    killer: Option<Box<dyn ChildKiller + Send + Sync>>,
     /// The program, when everything it started ends with it.
     tree: Option<u32>,
     /// The program, when it is a shell.
@@ -335,12 +338,40 @@ impl Terminal {
             size,
             input,
             master,
-            killer,
+            killer: Some(killer),
             tree,
             shell,
             prompt,
             ended,
         })
+    }
+
+    /// Text to read, with nothing that runs. It starts at the top.
+    pub fn reading(text: &str, size: Size) -> Terminal {
+        let (input, _) = mpsc::channel();
+        let config = Config {
+            scrolling_history: HISTORY,
+            osc52: Osc52::Disabled,
+            ..Config::default()
+        };
+        let mut term = Term::new(config, &size, Listener(input.clone()));
+        let text = text.lines().collect::<Vec<_>>().join("\r\n");
+        let mut parser = Parser::new();
+        parser.advance(&mut term, text.as_bytes());
+        parser.stop_sync(&mut term);
+        parser.advance(&mut term, RESET.as_bytes());
+        term.scroll_display(Scroll::Top);
+        Terminal {
+            term: Arc::new(FairMutex::new(term)),
+            size,
+            input,
+            master: Master::default(),
+            killer: None,
+            tree: None,
+            shell: None,
+            prompt: Arc::default(),
+            ended: Arc::new(Mutex::new(Some(Ended::Exit(0)))),
+        }
     }
 
     pub fn ended(&self) -> Option<Ended> {
@@ -378,8 +409,8 @@ impl Terminal {
             return None;
         }
         let child = self.tree.and_then(end_tree);
-        if child.is_none() {
-            let _ = self.killer.kill();
+        if let Some(killer) = self.killer.as_mut().filter(|_| child.is_none()) {
+            let _ = killer.kill();
         }
         child
     }
@@ -388,9 +419,7 @@ impl Terminal {
     pub fn note(&self, text: &str) {
         let mut term = self.term.lock();
         let mut parser = Parser::new();
-        // Programs that were stopped leave the screen the way they used it.
-        let reset = "\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?2004l\x1b[?25l\x1b[r\x1b[0m";
-        parser.advance(&mut *term, reset.as_bytes());
+        parser.advance(&mut *term, RESET.as_bytes());
         let rows = lines(&term, 0, term.screen_lines() as i32 - 1);
         let last = rows.iter().rev().find(|l| !l.text.is_empty()).and_then(|l| l.cells.last());
         let row = last.map_or(1, |c| c.0 + 1);
@@ -788,6 +817,14 @@ mod tests {
         });
         terminal.text("exit\r");
         wait(&|| terminal.ended() == Some(Ended::Done));
+    }
+
+    #[test]
+    fn text_to_read_starts_at_the_top() {
+        let terminal = Terminal::reading("one\ntwo\nthree\n\x1b[?1049h\x1b[?1000h", Size { columns: 10, rows: 2 });
+        let shown = terminal.screen();
+        assert_eq!(rows(&shown), [(0, "one".to_owned()), (1, "two".to_owned())]);
+        assert_eq!((shown.cursor, terminal.wants_mouse(), terminal.ended()), (None, false, Some(Ended::Exit(0))));
     }
 
     #[test]

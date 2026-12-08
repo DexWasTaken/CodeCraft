@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::console::free_name;
 use crate::icons::{self, Icon, Tone};
-use crate::launch::{self, Package, Setup, What};
+use crate::launch::{self, Package, Setup, Tests, What};
 use crate::runs::Target;
 use crate::session;
 
@@ -44,7 +44,12 @@ impl Setups {
                 folder: picked["folder"].as_str().unwrap_or_default().to_owned(),
                 name: name.to_owned(),
             },
-            _ => Target::Current,
+            _ => picked["tests"].as_str().map_or(Target::Current, |folder| {
+                Target::Tests(Tests {
+                    folder: folder.to_owned(),
+                    ..Tests::default()
+                })
+            }),
         };
         Setups { file: None, picked, all }
     }
@@ -53,6 +58,7 @@ impl Setups {
         let picked = match &self.picked {
             Target::Setup(name) => json!({ "setup": name }),
             Target::Script { folder, name } => json!({ "script": name, "folder": folder }),
+            Target::Tests(tests) => json!({ "tests": tests.folder }),
             Target::Current | Target::File(_) => json!({}),
         };
         json!({ "picked": picked, "setups": self.all.iter().map(write_setup).collect::<Vec<_>>() })
@@ -75,6 +81,8 @@ fn write_setup(setup: &Setup) -> Value {
         What::File(file) => ("file", file, ""),
         What::Script { folder, name } => ("script", name, folder.as_str()),
         What::Command(text) => ("command", text, ""),
+        // The dialog doesn't make these.
+        What::Tests(tests, _) => ("tests", &tests.file, tests.folder.as_str()),
     };
     json!({
         "name": setup.name, "kind": kind, "run": run, "package": package,
@@ -178,6 +186,7 @@ impl Editor {
             let name = setup.name.trim().to_owned();
             let run = match &setup.what {
                 What::File(run) | What::Command(run) | What::Script { name: run, .. } => run.trim(),
+                What::Tests(tests, _) => tests.file.trim(),
             };
             let wrong = match launch::variables(&setup.env).1 {
                 _ if name.is_empty() => Some("Every setup needs a name.".to_owned()),
@@ -352,6 +361,7 @@ impl Editor {
                         .desired_width(f32::INFINITY),
                 );
             }),
+            What::Tests(..) => {}
         }
         row(ui, p, "Arguments", |ui| {
             ui.add(field(&mut setup.args, "").id_salt(("args", at)).desired_width(f32::INFINITY));
@@ -360,7 +370,7 @@ impl Editor {
             let usual = match &setup.what {
                 What::File(file) if file.trim().to_ascii_lowercase().ends_with(".py") => "The folder of the file",
                 What::File(_) | What::Script { .. } => "The folder of package.json",
-                What::Command(_) => "The project folder",
+                What::Command(_) | What::Tests(..) => "The project folder",
             };
             if browse(ui, p, field(&mut setup.folder, usual).id_salt(("folder", at))) {
                 done = Some(Done::Browse(false));
@@ -438,6 +448,8 @@ pub fn badge(ui: &Ui, p: &Palette, what: &What, center: egui::Pos2) {
         What::File(file) => icons::file_badge(ui, p, Path::new(file), center),
         What::Script { .. } => icons::paint(ui, Icon::FileBraces, center, 15.0, p.syntax.string),
         What::Command(_) => icons::paint(ui, Icon::Term, center, 15.0, p.muted),
+        What::Tests(tests, _) if !tests.file.is_empty() => icons::file_badge(ui, p, Path::new(&tests.file), center),
+        What::Tests(..) => icons::paint(ui, Icon::Check, center, 15.0, p.ok),
     }
 }
 
@@ -476,6 +488,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         for picked in [
             Target::Current,
+            Target::Tests(Tests {
+                folder: "api".into(),
+                ..Tests::default()
+            }),
             Target::Script {
                 folder: "web".into(),
                 name: "dev".into(),

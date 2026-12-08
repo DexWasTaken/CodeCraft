@@ -48,6 +48,7 @@ mod shells;
 mod snippet;
 mod start;
 mod terminal;
+mod testing;
 mod timings;
 mod tips;
 mod tools;
@@ -958,7 +959,7 @@ impl App {
             Command::Fixes => self.quick_fixes(ctx),
             Command::Format => self.format(ctx),
             Command::Rename => self.start_rename(ctx),
-            Command::CloseTab if self.runs.console.focused => self.runs.close_active(),
+            Command::CloseTab if self.runs.focused() => self.runs.close_active(),
             Command::CloseTab if self.terminals.console.focused => {
                 if self.terminals.close_active() {
                     self.change_tools(|t| t.hide(Tool::Terminal));
@@ -1769,7 +1770,7 @@ impl App {
         if self.find.open
             && !self.results.focused
             && !terminal
-            && !self.runs.console.focused
+            && !self.runs.focused()
             && let Some(doc) = self.active.and_then(|i| self.tabs.get_mut(i))
             && !doc.picker_open()
             && !self.complete.is_open()
@@ -2784,6 +2785,7 @@ impl App {
                 self.error = Some(error);
             }
         }
+        self.runs.marks.update(tab);
         let matches = if main { self.find.shown() } else { &[] };
         let wanted = tab.focus;
         let mut diff = tab.diff.take();
@@ -2818,6 +2820,7 @@ impl App {
         if blocked && (self.terminals.console.had_focus || self.runs.console.had_focus) {
             tab.focus = wanted;
         }
+        let test = outcome.test.and_then(|i| Some((tab.path()?.to_path_buf(), tab.tests.get(i)?.names.clone())));
         if outcome.error.is_some() {
             self.error = outcome.error;
         }
@@ -2833,6 +2836,9 @@ impl App {
         }
         if outcome.fixes {
             self.quick_fixes(ui.ctx());
+        }
+        if let Some((path, names)) = test {
+            self.run_test(&path, names, ui.ctx());
         }
         self.languages_saved(saved);
     }
