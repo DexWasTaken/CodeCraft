@@ -24,6 +24,7 @@ function licenceFiles(folder, depth = 0) {
 const ours = (file) => fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8').replace(/\r\n/g, '\n').trim();
 add(ours('LICENSE'), 'CodeCraft (MIT)');
 add(ours('crates/codecraft/icons/LICENSE'), 'Most line icons: Lucide (ISC) https://lucide.dev');
+add('MP3 files play with Symphonia, used unchanged.\nIts source: https://github.com/pdeljanov/Symphonia\nThe text of its licence: https://mozilla.org/MPL/2.0/', 'Symphonia (MPL-2.0)');
 
 const without = [];
 for (const p of all.filter((p) => p.source && used.has(`${p.name} v${p.version}`))) {

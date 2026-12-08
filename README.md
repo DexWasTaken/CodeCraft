@@ -28,7 +28,7 @@ The layout and keys of a JetBrains-style IDE, in one small program that opens in
 - **Run and Terminal windows:** start a file or a `package.json` script with one key
 - **Yours to style:** see below
 
-It also works with Rust, HTML, CSS and JSON, and colours SCSS, Less, TOML, XML and Markdown. Tests run with pytest, Vitest and Jest. There is no debugger yet.
+It also works with Rust, HTML, CSS and JSON, and colours SCSS, Less, TOML, XML and Markdown. Tests run with pytest, Vitest and Jest. The debugger is new and basic, and only for Python so far.
 
 ## Make it yours
 
@@ -255,6 +255,6 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 
 ## Licence
 
-CodeCraft is under the [MIT licence](LICENSE). Most line icons are from Lucide, under [their own licence](crates/codecraft/icons/LICENSE).
+CodeCraft is under the [MIT licence](LICENSE). Most line icons are from Lucide, under [their own licence](crates/codecraft/icons/LICENSE). MP3 files play with [Symphonia](https://github.com/pdeljanov/Symphonia), used unchanged under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/). The installer puts the licences of everything else in `LICENCES.txt` next to the program.
 
 CodeCraft is not connected to or endorsed by JetBrains. JetBrains and the names of its products are trademarks of JetBrains s.r.o.
