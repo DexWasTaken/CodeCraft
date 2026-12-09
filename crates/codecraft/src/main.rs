@@ -2094,6 +2094,7 @@ impl eframe::App for App {
         self.tick_runs(ui.ctx());
         self.tick_debug(ui.ctx());
         self.shortcuts(ui.ctx());
+        self.resize_edges(ui.ctx());
         self.tick_answer();
 
         let p = self.palette;
@@ -2286,6 +2287,35 @@ impl App {
                 self.run_widgets(ui);
             });
         });
+    }
+
+    /// Without the system's frame there is nothing at the window's edges to grab, so the edges and corners
+    /// show the resize cursor and start a resize on a press.
+    fn resize_edges(&self, ctx: &egui::Context) {
+        use egui::{CursorIcon as C, ResizeDirection as D};
+        let (maximized, full) = ctx.input(|i| (i.viewport().maximized, i.viewport().fullscreen));
+        if maximized.unwrap_or(false) || full.unwrap_or(false) {
+            return;
+        }
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+        let (rect, m) = (ctx.content_rect(), 5.0);
+        let (l, r) = (pos.x < rect.left() + m, pos.x > rect.right() - m);
+        let (t, b) = (pos.y < rect.top() + m, pos.y > rect.bottom() - m);
+        let (dir, cursor) = match (l, r, t, b) {
+            (true, _, true, _) => (D::NorthWest, C::ResizeNwSe),
+            (_, true, true, _) => (D::NorthEast, C::ResizeNeSw),
+            (true, _, _, true) => (D::SouthWest, C::ResizeNeSw),
+            (_, true, _, true) => (D::SouthEast, C::ResizeNwSe),
+            (true, ..) => (D::West, C::ResizeHorizontal),
+            (_, true, ..) => (D::East, C::ResizeHorizontal),
+            (_, _, true, _) => (D::North, C::ResizeVertical),
+            (_, _, _, true) => (D::South, C::ResizeVertical),
+            _ => return,
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
     }
 
     /// Drag the bar to move the window; a double click maximizes it or puts it back.
