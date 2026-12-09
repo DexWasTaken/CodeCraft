@@ -448,7 +448,7 @@ fn scripts(ui: &mut Ui, p: &Palette, packages: &[Package], folder: &mut String, 
 pub fn badge(ui: &Ui, p: &Palette, what: &What, center: egui::Pos2) {
     match what {
         What::File(file) => icons::file_badge(ui, p, Path::new(file), center),
-        What::Script { .. } => icons::paint(ui, Icon::FileBraces, center, 15.0, p.syntax.string),
+        What::Script { .. } => icons::file_badge(ui, p, Path::new("package.json"), center),
         What::Command(_) => icons::paint(ui, Icon::Term, center, 15.0, p.muted),
         What::Tests(tests, _) if !tests.file.is_empty() => icons::file_badge(ui, p, Path::new(&tests.file), center),
         What::Tests(..) => icons::paint(ui, Icon::Check, center, 15.0, p.ok),

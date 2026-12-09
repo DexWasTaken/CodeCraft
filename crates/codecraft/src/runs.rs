@@ -1063,7 +1063,7 @@ impl App {
             Ok((Target::File(path), _)) => parts.push(Part::File(path.clone())),
             Ok((_, setup)) => match &setup.what {
                 What::File(file) => parts.push(Part::File(file.into())),
-                What::Script { .. } => parts.push(Part::Icon(Icon::FileBraces, 15.0, p.syntax.string)),
+                What::Script { .. } => parts.push(Part::File("package.json".into())),
                 What::Command(_) => parts.push(Part::Icon(Icon::Term, 15.0, p.muted)),
                 What::Tests(tests, _) if !tests.file.is_empty() => parts.push(Part::File((&tests.file).into())),
                 What::Tests(..) => parts.push(Part::Icon(Icon::Check, 15.0, p.ok)),

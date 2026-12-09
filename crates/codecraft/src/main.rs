@@ -21,6 +21,7 @@ mod dock;
 mod docs;
 mod editor;
 mod edits;
+mod fileicons;
 mod files;
 mod find;
 mod fit;

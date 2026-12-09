@@ -1,10 +1,12 @@
-//! Line icons (the sketch's SVGs, tinted per theme), file-type badges and the small painted parts
+//! Line icons (the sketch's SVGs, tinted per theme), file and folder icons and the small painted parts
 //! that toolbar widgets, tabs and status segments are built from.
 
 use std::path::Path;
 
 use codecraft_syntax::SymbolKind;
 use codecraft_theme::Palette;
+
+use crate::fileicons::{self, Kind};
 use egui::{Color32, CornerRadius, FontFamily, FontId, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,11 +56,7 @@ pub enum Icon {
     Diff,
     File,
     FileText,
-    FileBraces,
-    FileConfig,
     FileCode,
-    FileImage,
-    FileMusic,
     Split,
     History,
 }
@@ -111,13 +109,9 @@ impl Icon {
             Icon::Diff => egui::include_image!("../icons/diff.svg"),
             Icon::File => egui::include_image!("../icons/file.svg"),
             Icon::FileText => egui::include_image!("../icons/file-text.svg"),
-            Icon::FileBraces => egui::include_image!("../icons/file-braces.svg"),
-            Icon::FileConfig => egui::include_image!("../icons/file-config.svg"),
             Icon::FileCode => egui::include_image!("../icons/file-code.svg"),
             Icon::Split => egui::include_image!("../icons/split.svg"),
             Icon::History => egui::include_image!("../icons/history.svg"),
-            Icon::FileImage => egui::include_image!("../icons/file-image.svg"),
-            Icon::FileMusic => egui::include_image!("../icons/file-music.svg"),
         }
     }
 }
@@ -191,38 +185,20 @@ pub fn count_badge(ui: &Ui, p: &Palette, anchor: Rect, count: usize) {
     ui.painter().galley(rect.center() - text.size() / 2.0, text, p.editor);
 }
 
-/// What kind of file a path is: a filled letter badge for code languages, a tinted line icon for
-/// everything else.
+/// The icon of the file at `path`, in its own colours: by its name, then by its extension.
 pub fn file_badge(ui: &Ui, p: &Palette, path: &Path, center: egui::Pos2) {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-    // (label, fill, ink) for the code languages.
-    let badge = match ext.as_str() {
-        "ts" | "tsx" | "mts" | "cts" => Some(("TS", Color32::from_rgb(0x2F, 0x74, 0xC0), Color32::WHITE)),
-        "js" | "jsx" | "mjs" | "cjs" => Some(("JS", Color32::from_rgb(0xE9, 0xCF, 0x4B), Color32::from_rgb(0x2B, 0x25, 0x00))),
-        "py" | "pyi" => Some(("PY", Color32::from_rgb(0x3B, 0x6F, 0xA3), Color32::from_rgb(0xFF, 0xE8, 0x73))),
-        "rs" => Some(("RS", Color32::from_rgb(0xB8, 0x55, 0x2E), Color32::WHITE)),
-        _ => None,
-    };
-    if let Some((label, fill, ink)) = badge {
-        let rect = Rect::from_center_size(center, Vec2::splat(15.0));
-        ui.painter().rect_filled(rect, 3.0, fill);
-        let galley = ui.painter().layout_no_wrap(label.to_owned(), semibold(8.5), ink);
-        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
-        return;
-    }
-    let (icon, color) = match ext.as_str() {
-        "md" | "markdown" | "txt" | "rst" => (Icon::FileText, p.syntax.type_name),
-        "json" | "jsonc" => (Icon::FileBraces, p.syntax.string),
-        "toml" | "yaml" | "yml" | "lock" | "ini" | "cfg" | "env" => (Icon::FileConfig, p.syntax.number),
-        "html" | "htm" | "svg" | "xml" => (Icon::FileCode, p.syntax.keyword),
-        "css" | "scss" | "less" => (Icon::FileCode, p.syntax.constant),
-        "png" | "jpg" | "jpeg" | "gif" | "ico" | "webp" => (Icon::FileImage, p.ok),
-        "mp3" => (Icon::FileMusic, p.syntax.constant),
-        _ if name.starts_with('.') => (Icon::FileConfig, p.faint),
-        _ => (Icon::File, p.faint),
-    };
-    paint(ui, icon, center, 17.0, color);
+    paint_kind(ui, p, path, Kind::File, center);
+}
+
+/// The icon of the folder at `path`, open or closed.
+pub fn folder_badge(ui: &Ui, p: &Palette, path: &Path, open: bool, center: egui::Pos2) {
+    paint_kind(ui, p, path, if open { Kind::OpenFolder } else { Kind::Folder }, center);
+}
+
+fn paint_kind(ui: &Ui, p: &Palette, path: &Path, kind: Kind, center: egui::Pos2) {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let light = !codecraft_theme::is_dark(p.panel);
+    fileicons::paint(ui, fileicons::lookup(name, kind, light), center, 16.0);
 }
 
 /// What an outline entry is: its first letter in an outlined box, tinted like the name in code.

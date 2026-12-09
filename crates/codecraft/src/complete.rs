@@ -2,7 +2,7 @@
 //! can't. It belongs to the view with the keyboard, and closes when the caret leaves the name.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use egui::{Key, Modifiers, Rect, Sense, Stroke, Ui, pos2, vec2};
 use crate::docs::{self, paragraphs};
 use crate::editor::Doc;
 use crate::fit::{Fit, fit};
-use crate::icons::{self, Icon};
+use crate::icons;
 use crate::index::{self, Index};
 use crate::servers::Servers;
 use crate::setup::Kind;
@@ -749,7 +749,7 @@ fn row(ui: &mut Ui, p: &Palette, item: &Item, marks: &[usize], on: bool) -> (egu
     }
     // Muted text doesn't clear the selection colour.
     let quiet = if on { p.text } else { p.muted };
-    badge(ui, p, item.kind, rect.left_center() + vec2(13.0, 0.0), quiet);
+    badge(ui, p, item, rect.left_center() + vec2(13.0, 0.0));
     let y = rect.center().y;
     let layout = |mut job: LayoutJob, width: f32| {
         job.wrap = TextWrapping::truncate_at_width(width.max(0.0));
@@ -795,8 +795,8 @@ fn label(item: &Item, marks: &[usize], p: &Palette, on: bool) -> LayoutJob {
     job
 }
 
-fn badge(ui: &Ui, p: &Palette, kind: ItemKind, at: egui::Pos2, quiet: egui::Color32) {
-    let (letter, color) = match kind {
+fn badge(ui: &Ui, p: &Palette, item: &Item, at: egui::Pos2) {
+    let (letter, color) = match item.kind {
         ItemKind::Method => ("M", p.syntax.keyword),
         ItemKind::Function => ("F", p.syntax.keyword),
         ItemKind::Field => ("P", p.syntax.constant),
@@ -810,8 +810,8 @@ fn badge(ui: &Ui, p: &Palette, kind: ItemKind, at: egui::Pos2, quiet: egui::Colo
         ItemKind::Module => ("N", p.syntax.type_name),
         ItemKind::Value => ("#", p.syntax.function),
         ItemKind::Snippet => ("…", p.syntax.function),
-        ItemKind::File => return icons::paint(ui, Icon::File, at, 15.0, quiet),
-        ItemKind::Folder => return icons::paint(ui, Icon::Folder, at, 15.0, quiet),
+        ItemKind::File => return icons::file_badge(ui, p, Path::new(&item.label), at),
+        ItemKind::Folder => return icons::folder_badge(ui, p, Path::new(&item.label), false, at),
         ItemKind::Keyword | ItemKind::Text | ItemKind::Other => return,
     };
     icons::letter_badge(ui, letter, color, at);

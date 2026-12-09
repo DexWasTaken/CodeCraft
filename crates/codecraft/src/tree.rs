@@ -352,7 +352,7 @@ impl Node {
         }
         x += 14.0 + 5.0;
         if self.dir {
-            icons::paint(ui, Icon::Folder, pos2(x + 8.0, y), 15.0, p.muted);
+            icons::folder_badge(ui, p, &self.path, self.open, pos2(x + 8.0, y));
         } else {
             icons::file_badge(ui, p, &self.path, pos2(x + 8.0, y));
         }
