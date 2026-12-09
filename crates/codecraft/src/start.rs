@@ -5,6 +5,7 @@ use std::path::Path;
 use codecraft_theme::Palette;
 use egui::{Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
+use crate::brand;
 use crate::commands::{self, Command};
 use crate::icons::{self, Icon};
 
@@ -78,14 +79,11 @@ fn row(ui: &mut Ui, p: &Palette, radius: u8, icon: Icon, label: &str, keys: &str
     resp.clicked()
 }
 
-/// CodeCraft's mark, as a faint shape.
+/// CodeCraft's mark, as a faint shape: the fox cut out of a rounded tile.
 fn paint_mark(ui: &Ui, p: &Palette, rect: Rect) {
-    let painter = ui.painter();
-    painter.rect_filled(rect, MARK * 0.27, p.line_soft);
-    let window = Rect::from_center_size(rect.center(), vec2(MARK * 0.62, MARK * 0.5));
-    painter.rect_filled(window, MARK * 0.115, p.editor);
-    for i in 0..3 {
-        let x = window.left() + MARK * (0.173 + i as f32 * 0.154);
-        painter.circle_filled(pos2(x - MARK * 0.018, window.top() + MARK * 0.173), MARK * 0.05, p.line_soft);
-    }
+    ui.painter().rect_filled(rect, MARK * 0.27, p.line_soft);
+    let fox = brand::texture(ui.ctx(), brand::Mark::Fox);
+    egui::Image::from_texture(egui::load::SizedTexture::from_handle(&fox))
+        .tint(p.editor)
+        .paint_at(ui, rect);
 }

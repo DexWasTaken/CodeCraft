@@ -35,12 +35,12 @@ Long coding sessions at a desk. Mixed TS frontend/backend and Python services in
 
 ## Brand Commitments
 
-- App icon (user-supplied): a dark green window (#0F3D30) on a green gradient tile (#5BE0B0 to #0E8C60), with three window dots (yellow #FFD54A, mint #A8EAD3, grey #D0D7D5) and a `</>` mark in white, yellow and mint. The UI palette derives from it.
+- App icon (user-supplied): a fox head with `<` and `>` for eyes, white on a flat green tile (#12A875). The UI palette comes from the first icon, a dark green window (#0F3D30) on a green gradient tile (#5BE0B0 to #0E8C60) with three dots (yellow #FFD54A, mint #A8EAD3, grey #D0D7D5), and stays as it is.
 - Layout and working style follow the JetBrains IDE family (user's explicit request); visuals are original.
 
 ## Evidence on Hand
 
-- The icon, in three variants (tile, full-bleed, transparent). No screenshots, users, or benchmarks exist; demo code and project names in mocks are synthetic.
+- The icon, in three variants (white fox on a tile, dark fox on a tile, transparent). No screenshots, users, or benchmarks exist; demo code and project names in mocks are synthetic.
 
 ## Product Principles
 

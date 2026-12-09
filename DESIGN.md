@@ -120,14 +120,14 @@ components:
 
 **Creative North Star: "The Lit Window"** (provisional; rename freely)
 
-CodeCraft is a working tool first. Anyone fluent in a JetBrains IDE should find every tool window where they expect it before they notice the colours. The brand comes from the app icon, a dark green window with three coloured dots, and it shows up in precise places: selection, the active tab, the run button, and the three-colour change marks. It never adds decoration. The layout is dense, flat and calm, with 1px dividers and no ornament.
+CodeCraft is a working tool first. Anyone fluent in a JetBrains IDE should find every tool window where they expect it before they notice the colours. The brand colours come from the first app icon, a dark green window with three coloured dots (the icon is now a fox head on the same green), and they show up in precise places: selection, the active tab, the run button, and the three-colour change marks. It never adds decoration. The layout is dense, flat and calm, with 1px dividers and no ornament.
 
 The reference implementation is [design/editor-sketch.html](design/editor-sketch.html); screenshots of every theme and corner style are in [design/screenshots/](design/screenshots/). The Rust tokens live in `crates/codecraft-theme`.
 
 **Key Characteristics:**
 - Three main themes on one token set: Dark (charcoal, default), Light (pale mint), Forest (the icon's green). Nine more (Black, Midnight, Ocean, Ember, Slate, Frosted, Violet, Paper, Contrast) and the user's own use the same tokens, some with their own accent colour.
 - Three corner styles that change layout, not just radii: Square (flat, joined panels), Standard (floating panels), Rounded (large radii, pill selections).
-- One change-colour code everywhere, taken from the icon's window dots.
+- One change-colour code everywhere, taken from the window dots of the first icon.
 
 ## Colors
 
@@ -211,7 +211,7 @@ Corner radius is a user setting with three presets, and sliders for panels (0 to
 - **Tool-window stripes:** 30px icon buttons, with a short line between the windows for the top and the lower half of a side, and those for the bottom side at the end; active ones use the `raised` fill, or `hover` where `raised` would not show; badge counts in the error colour. The Run icon has a small green dot while something runs.
 - **Theme menu:** "Theme" and "Corners" groups of radio items, with swatches or a corner preview on each row, then **More…**.
 - **Welcome screen:** fills the window when nothing is open, and for New project and Clone over an open project (Back or Escape returns). A 230px list on the shell with 30px rows, next to one island. Projects are 50px rows with a 30px initials badge; without any there are 56px tiles in the middle. Forms are at most 760px wide, with 80px labels, and fields and checkboxes get a `line` border.
-- **Start screen:** shown in a project without an open file. The mark as a faint `line_soft` shape, then rows with an icon, a name and its keys in boxes. The mark goes when there is little room.
+- **Start screen:** shown in a project without an open file. The fox head as a faint `line_soft` tile with the fox cut out, then rows with an icon, a name and its keys in boxes. The mark goes when there is little room.
 - **Settings tab:** a tab in the editor area with three pages, picked with the buttons at its top.
 - **Editor page:** checkboxes with a `muted` line under each that says what it does. Switches for how the editor shows code, and for what saving does to a file, go here.
 - **Languages page:** one `panel` card per language with what it finds, its state and one button. Only Install is filled with `select`.

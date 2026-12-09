@@ -6,6 +6,7 @@
 mod adapters;
 mod appearance;
 mod branches;
+mod brand;
 mod breakpoints;
 mod cells;
 mod changes;
@@ -316,7 +317,6 @@ struct App {
     git_due: Option<Instant>,
     git_last: Instant,
     focused: bool,
-    mark: egui::TextureHandle,
     error: Option<String>,
     /// Something to know that isn't an error, and since when it shows.
     note: Option<(String, Instant)>,
@@ -368,12 +368,6 @@ impl App {
         // Ctrl+- and Ctrl+= fold code; zoom is on Ctrl+Alt (see `shortcuts`).
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let tree = tree::Node::root(&root);
-        // The mark's 135° gradient, from a 2×2 texture stretched with linear filtering.
-        let (a, m, b) = ([0x5B, 0xE0, 0xB0, 0xFF], [0x34, 0xB6, 0x88, 0xFF], [0x0E, 0x8C, 0x60, 0xFF]);
-        let pixels: Vec<u8> = [a, m, m, b].concat();
-        let mark = cc
-            .egui_ctx
-            .load_texture("mark", egui::ColorImage::from_rgba_unmultiplied([2, 2], &pixels), egui::TextureOptions::LINEAR);
         let watch = watch::Watch::new(&root, &cc.egui_ctx);
         let mut app = App {
             tools: tools::Tools::load(store.dir().map(Path::to_path_buf)),
@@ -448,7 +442,6 @@ impl App {
             git_due: None,
             git_last: Instant::now(),
             focused: true,
-            mark,
             error: None,
             capture: None,
             script: None,
@@ -2438,24 +2431,8 @@ impl App {
     fn app_mark(&self, ui: &mut Ui) {
         let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
         resp.on_hover_text("CodeCraft");
-        let uv = Rect::from_min_max(pos2(0.25, 0.25), pos2(0.75, 0.75));
-        egui::Image::from_texture(egui::load::SizedTexture::from_handle(&self.mark))
-            .uv(uv)
-            .corner_radius(7)
-            .paint_at(ui, rect);
-        let painter = ui.painter();
-        let window = Rect::from_center_size(rect.center(), vec2(16.0, 13.0));
-        painter.rect_filled(window, 3.0, Color32::from_rgb(0x0F, 0x3D, 0x30));
-        for (i, color) in [
-            Color32::from_rgb(0xFF, 0xD5, 0x4A),
-            Color32::from_rgb(0xA8, 0xEA, 0xD3),
-            Color32::from_rgb(0xD0, 0xD7, 0xD5),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            painter.circle_filled(pos2(window.left() + 4.5 + i as f32 * 4.0, window.top() + 4.5), 1.5, color);
-        }
+        let tile = brand::texture(ui.ctx(), brand::Mark::Tile);
+        egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tile)).paint_at(ui, rect);
     }
 
     fn project(&mut self, ui: &mut Ui) {
