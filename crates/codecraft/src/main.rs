@@ -147,6 +147,8 @@ fn main() -> eframe::Result {
     let start = Start::from_args();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("CodeCraft")
+        // The toolbar is the title bar: it has the window's buttons and drags the window.
+        .with_decorations(false)
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([800.0, 500.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon/icon-tile.png")) {
@@ -1523,6 +1525,14 @@ impl App {
         use welcome::{Go, Section};
         let (p, radius) = (self.palette, self.radii().control);
         let mut go = None;
+        egui::Panel::top("welcome-bar")
+            .exact_size(32.0)
+            .frame(Frame::new().fill(p.shell))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                self.drag_bar(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.window_buttons(ui));
+            });
         egui::Panel::left("welcome-side")
             .exact_size(230.0)
             .frame(Frame::new().fill(p.shell).inner_margin(Margin::symmetric(10, 14)))
@@ -2101,7 +2111,7 @@ impl eframe::App for App {
             .exact_size(TOOLBAR_H)
             .frame(Frame::new().fill(p.shell).inner_margin(Margin {
                 left: 6,
-                right: 8,
+                right: 0,
                 top: 0,
                 bottom: 0,
             }))
@@ -2180,6 +2190,7 @@ impl App {
     fn toolbar(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let r = self.pill();
+        self.drag_bar(ui);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             self.app_mark(ui);
@@ -2259,6 +2270,8 @@ impl App {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                self.window_buttons(ui);
+                ui.add_space(4.0);
                 if icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings", Tone::Normal).clicked() {
                     self.open_page(self.page_at);
                 }
@@ -2273,6 +2286,75 @@ impl App {
                 self.run_widgets(ui);
             });
         });
+    }
+
+    /// Drag the bar to move the window; a double click maximizes it or puts it back.
+    /// Call it before the bar's widgets, so they sit on top and keep their own clicks.
+    fn drag_bar(&self, ui: &Ui) {
+        let resp = ui.interact(ui.max_rect(), ui.scope_id(), Sense::click_and_drag());
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if resp.double_clicked() {
+            let maximized = ui.input(|i| i.viewport().maximized).unwrap_or(false);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+    }
+
+    /// Minimize, maximize and close, at the right edge of a bar. Added first in a right-to-left row,
+    /// so close is outermost. Each is as tall as the bar.
+    fn window_buttons(&self, ui: &mut Ui) {
+        use egui::ViewportCommand as Cmd;
+        let p = self.palette;
+        let height = ui.max_rect().height();
+        let maximized = ui.input(|i| i.viewport().maximized).unwrap_or(false);
+        let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 0.0);
+        for (label, danger) in [("Close", true), (if maximized { "Restore" } else { "Maximize" }, false), ("Minimize", false)] {
+            let (rect, resp) = ui.allocate_exact_size(vec2(46.0, height), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            let hot = resp.hovered() || resp.has_focus();
+            let red = Color32::from_rgb(0xC4, 0x2B, 0x1C);
+            if hot {
+                ui.painter().rect_filled(rect, 0.0, if danger { red } else { p.hover });
+            }
+            let color = if danger && hot {
+                Color32::WHITE
+            } else if hot {
+                p.text
+            } else {
+                p.muted
+            };
+            let stroke = Stroke::new(1.0, color);
+            let (c, h) = (rect.center(), 5.0);
+            let painter = ui.painter();
+            match label {
+                "Close" => {
+                    painter.line_segment([c + vec2(-h, -h), c + vec2(h, h)], stroke);
+                    painter.line_segment([c + vec2(-h, h), c + vec2(h, -h)], stroke);
+                }
+                "Maximize" => {
+                    painter.rect_stroke(Rect::from_center_size(c, vec2(h * 2.0, h * 2.0)), 0.0, stroke, egui::StrokeKind::Middle);
+                }
+                "Restore" => {
+                    let back = [(-3.0, -2.0), (-3.0, -5.0), (5.0, -5.0), (5.0, 3.0), (3.0, 3.0)].map(|(x, y)| c + vec2(x, y));
+                    painter.add(egui::Shape::line(back.to_vec(), stroke));
+                    let front = Rect::from_min_max(c + vec2(-5.0, -2.0), c + vec2(3.0, 6.0));
+                    painter.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Middle);
+                }
+                _ => {
+                    painter.hline(c.x - h..=c.x + h, c.y, stroke);
+                }
+            }
+            if resp.clicked() {
+                let cmd = match label {
+                    "Close" => Cmd::Close,
+                    "Minimize" => Cmd::Minimized(true),
+                    _ => Cmd::Maximized(!maximized),
+                };
+                ui.ctx().send_viewport_cmd(cmd);
+            }
+        }
+        ui.spacing_mut().item_spacing.x = spacing;
     }
 
     /// The theme and corner menu under the paint roller: the first three themes (also on keys 1–3),
