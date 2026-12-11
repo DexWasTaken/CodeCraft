@@ -54,6 +54,8 @@ It also works with Rust, HTML, CSS and JSON, and colours SCSS, Less, TOML, XML a
 
 ## Run
 
+Building needs Rust 1.95 or newer and [CMake](https://cmake.org/download/), which the WebAssembly runtime for grammars needs.
+
 ```powershell
 cargo run -p codecraft -- C:\path\to\a\project
 ```
@@ -213,6 +215,77 @@ When tabs don't fit, the tab bar scrolls to the active one; the mouse wheel over
 
 Colour values (`#5BE0B0`, `#fff8`, `rgb(…)`, `rgba(…)`) get a small colour box in front of them: in CSS and HTML anywhere outside comments, in code only inside strings. Click the box to open a colour picker; the value is rewritten in its own format as you pick (hex keeps its case and length unless the colour needs more digits), and everything picked in one go is one undo step. Escape or a click elsewhere closes it.
 
+## Language packs
+
+A pack adds a language: colours, comments and, if it names them, a grammar, language servers, a formatter and a linter. It is a folder in `%APPDATA%\CodeCraft\languages` with a `pack.json` and, if you like, an `icon.svg`. Packs are read as CodeCraft starts, and again with **Reload language packs** from Find anything.
+
+These come with CodeCraft in the same format. A pack of your own that claims the same file types takes their place.
+
+| Pack | Server | Formatter | Linter |
+|---|---|---|---|
+| [YAML](crates/codecraft/packs/yaml/pack.json) | [yaml-language-server](https://github.com/redhat-developer/yaml-language-server), installed in one click (Node.js 22.13 or newer) | | |
+| [Go](crates/codecraft/packs/go/pack.json), with its grammar | [gopls](https://pkg.go.dev/golang.org/x/tools/gopls), installed in one click | gofmt, installed in one click | |
+| [C and C++](crates/codecraft/packs/c/pack.json) | [clangd](https://clangd.llvm.org), installed in one click | [clang-format](https://clang.llvm.org/docs/ClangFormat.html), installed in one click | |
+| [Shell](crates/codecraft/packs/shell/pack.json) | [bash-language-server](https://github.com/bash-lsp/bash-language-server), installed in one click (Node.js 20 or newer) | [shfmt](https://github.com/mvdan/sh), installed in one click | [shellcheck](https://www.shellcheck.net), installed in one click |
+
+Each language is one row on the Languages page, and its one Install button installs its server, formatter and linter together. **Install all** next to the heading presses all of them. The servers of YAML and Shell come from npm, from a lock file with checksums. Go's is built by Go at a fixed version that Go checks against its own checksum database, which takes a minute. If you have no Go, the Install of Go or gofmt downloads Go 1.27.5 first (79 MB, from go.dev), and gofmt comes with it. clangd, shfmt, shellcheck, clang-format and Go are downloaded over `https` from the project's own release (GitHub, go.dev or PyPI), as one fixed version whose size and SHA-256 are in CodeCraft, and are put in `%APPDATA%\CodeCraft\servers`. A file that doesn't match is thrown away. They are separate programs with their own licences and aren't part of CodeCraft. That works on Windows for now. A program that you installed on `PATH` yourself is used if CodeCraft's own isn't there. A pack for Lua could look like this:
+
+```json
+{
+  "format": 1,
+  "name": "Lua",
+  "extensions": ["lua"],
+  "comment": "--",
+  "block_comment": ["--[[", "]]"],
+  "keywords": ["and", "break", "do", "else", "elseif", "end", "for", "function", "goto", "if", "in", "local", "not", "or", "repeat", "return", "then", "until", "while"],
+  "constants": ["true", "false", "nil"],
+  "server": { "program": "lua-language-server", "get": "https://luals.github.io/" },
+  "formatter": { "program": "stylua", "args": ["--stdin-filepath", "{file}", "-"], "get": "https://github.com/JohnnyMorganz/StyLua" },
+  "linter": { "program": "luacheck", "args": ["--formatter=plain", "--codes", "-"], "get": "https://github.com/mpeterv/luacheck" }
+}
+```
+
+| Name | What it is |
+|---|---|
+| `format` | `1` |
+| `name` | What the language is called |
+| `extensions`, `files` | Endings, and whole file names. At least one of the two |
+| `comment`, `block_comment` | The mark of a line comment, and the two around a longer one |
+| `keys` | For files of settings: what stands after a name, such as `:` or `=` |
+| `keywords`, `constants` | Words to colour |
+| `grammar` | A grammar in WebAssembly, for colours, folds and an outline that follow the code: `file`, and if needed `name`, `highlights` and `outline` |
+| `server`, or a list in `servers` | Language servers. The first one also does completion, definitions and rename; the others add their mistakes and fixes |
+| `formatter` | A program that gets a file's text and writes it back formatted |
+| `linter` | A program that gets the text and writes a line such as `file:3:5: warning: …` for each mistake |
+
+Each server, formatter and linter has:
+
+| Name | What it is |
+|---|---|
+| `program` | A program on `PATH`. A server talks the Language Server Protocol over its input and output |
+| `args` | What to start it with. For a formatter or linter, `{file}` stands for the path of the file |
+| `get` | Where to get it, an `https://` address |
+| `note` | A sentence for the Languages page |
+| `language`, `settings`, `options` | Servers only: what it calls the language (the name in lower case if left out), what it asks for as settings, and gets when it starts |
+| `on_save` | Linters only: `true` for one that reads the saved file. Otherwise it runs a moment after you stop typing |
+
+### Grammars
+
+A pack can bring a grammar built for [tree-sitter](https://tree-sitter.github.io) as a `.wasm` file (the tree-sitter project publishes them for many languages). It runs in a box, a Wasmtime that comes with CodeCraft, and can't reach your files. Colours, folds and the outline then follow the structure of the code instead of the words of the line lexer.
+
+```json
+"grammar": { "file": "grammar.wasm", "name": "go" }
+```
+
+- `file` is next to `pack.json`. `name` is what the grammar calls itself, as in `tree_sitter_go`. If it is left out it is the name of the pack in lower case.
+- **`highlights.scm`** says which parts get which colour, as a [tree-sitter query](https://tree-sitter.github.io/tree-sitter/using-parsers/queries): `(comment) @comment`. The captures are `comment`, `string` (`string.escape` for escapes), `number`, `keyword`, `function`, `type`, `constant`, `operator` and `punctuation`, and a dot goes on with a more exact name. When two patterns name the same text, the later one wins.
+- **`outline.scm`** says what is in the outline: `@name` is the name, and `@definition.function` (also `method`, `class`, `struct`, `interface`, `enum`, `type`, `module`, `variable` and `constant`) is all of the definition. If two patterns name the same definition, the first one counts. Folds come from the brackets and need no query.
+- Name the files with `"highlights"` and `"outline"` in `grammar`, or leave them out for these names.
+
+The grammar is tried when the first file for it opens. If it or a query is wrong, the file keeps the colours of the line lexer, and the Languages page says why. Each open file has a box of its own, about 1 MB. A parse that takes long goes on over several frames, so typing stays smooth, but a grammar that never ends can still hold the editor up, so use grammars you trust, as with a server.
+
+All of them only run in a trusted folder. Packs are never read from a project, and one can't take over a file type CodeCraft already knows. The Languages page says why a pack was skipped.
+
 ## Speed and long runs
 
 ```powershell
@@ -246,7 +319,7 @@ $env:CODECRAFT_THEME="Dark"; $env:CODECRAFT_CORNERS="Rounded"; $env:CODECRAFT_OP
 | `crates/codecraft-lsp` | Talks to a language server: starts it, tells it about open files, reads what it finds, and asks it to complete names (`items.rs`) and to change code (`edits.rs`) |
 | `crates/codecraft-terminal` | Runs a shell or a program and keeps what it shows (`alacritty_terminal`, `portable-pty`), and what keys and the mouse send to it (`keys.rs`) |
 | `crates/codecraft-theme` | Theme and corner tokens, egui style, the built-in themes and text colours (`presets.rs`) |
-| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), what you do with Git (`vcs.rs`), the Git window (`commit.rs`), the side-by-side diff (`diff.rs`), the list of branches (`branches.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), language servers (`servers.rs`), finding and installing them (`setup.rs`), debugging (`debug.rs`, `adapters.rs`, `breakpoints.rs`), tabs for pictures and sound (`media.rs`), the code font (`fonts.rs`), the tool windows and where they go (`dock.rs` and `tools.rs`), the Terminal window (`terminal.rs`, with its shells in `shells.rs`), the Run window and the run list (`runs.rs`, with how things are started in `launch.rs`, your own setups in `setups.rs`, the links in `links.rs`, and test results in `testing.rs` with what reports them from pytest, Vitest and Jest in `reporters`), what those two windows share (`console.rs`, with the drawing in `cells.rs`), what was open last time (`session.rs`), the welcome screen (`welcome.rs`), new files and folders and the tree's right-click menu (`new.rs`), renaming, deleting and moving from the tree (`manage.rs`, with the work on disk in `files.rs`), making projects (`create.rs`, with its files in `templates`), the Problems window and install bar (`problems.rs`), code completion (`complete.rs`, with how letters fit a name in `fit.rs`, places to fill in in `snippet.rs` and names without a server in `words.rs`), the popups for names and parameters (`tips.rs`) and their documentation (`docs.rs`), quick fixes (`fixes.rs`), formatting (`format.rs`), rename (`rename.rs`), changes to several files with one undo (`changes.rs`) and the text work for them (`edits.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the start screen (`start.rs`) and recent folders (`recent.rs`), the indent lines (`guides.rs`), the Languages page (`languages.rs`), the Editor page (`options.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
+| `crates/codecraft` | The desktop app: window layout, project tree, the editor view (`editor.rs`), Git status (`git.rs`), what you do with Git (`vcs.rs`), the Git window (`commit.rs`), the side-by-side diff (`diff.rs`), the list of branches (`branches.rs`), the folder watcher (`watch.rs`), find and replace in file (`find.rs`), Find anything (`search.rs`), the background index (`index.rs`), the Find window (`results.rs`), language servers (`servers.rs`), finding and installing them (`setup.rs`), debugging (`debug.rs`, `adapters.rs`, `breakpoints.rs`), tabs for pictures and sound (`media.rs`), the code font (`fonts.rs`), the tool windows and where they go (`dock.rs` and `tools.rs`), the Terminal window (`terminal.rs`, with its shells in `shells.rs`), the Run window and the run list (`runs.rs`, with how things are started in `launch.rs`, your own setups in `setups.rs`, the links in `links.rs`, and test results in `testing.rs` with what reports them from pytest, Vitest and Jest in `reporters`), what those two windows share (`console.rs`, with the drawing in `cells.rs`), what was open last time (`session.rs`), the welcome screen (`welcome.rs`), new files and folders and the tree's right-click menu (`new.rs`), renaming, deleting and moving from the tree (`manage.rs`, with the work on disk in `files.rs`), making projects (`create.rs`, with its files in `templates`), the Problems window and install bar (`problems.rs`), code completion (`complete.rs`, with how letters fit a name in `fit.rs`, places to fill in in `snippet.rs` and names without a server in `words.rs`), the popups for names and parameters (`tips.rs`) and their documentation (`docs.rs`), quick fixes (`fixes.rs`), formatting (`format.rs`), rename (`rename.rs`), changes to several files with one undo (`changes.rs`) and the text work for them (`edits.rs`), every command and its keys (`commands.rs`), local history (`history.rs`), the split layouts (`layout.rs`), the start screen (`start.rs`) and recent folders (`recent.rs`), the indent lines (`guides.rs`), the Languages page (`languages.rs`), language packs (`packs.rs`, with those that come with CodeCraft in `packs`, and their formatters and linters in `external.rs`), the Editor page (`options.rs`), the Appearance page (`appearance.rs`) and its saved settings (`look.rs`) |
 | `crates/codecraft/servers` | The npm lock files of the language servers CodeCraft installs, and our own server for HTML, CSS and JSON (`web/server.js`; raise the version in its `package.json`, the lock file and `setup.rs` with every change). `tools/server.js` runs the ESLint and Prettier of a project; it is part of the app, so it has no version |
 | `crates/codecraft/icons` | Line icons shared with the sketch (mostly Lucide, ISC licence). `files` has the icons of file types and folders, from Material Icon Theme (MIT); `node tools/fileicons.mjs` picks them and writes the table that finds them (`fileicons.rs`) |
 | `assets/icon` | App icon, a fox head: on a green tile (and a dark one), transparent, `icon.ico` for the exe, and the small `icon-mark.png` and white `icon-silhouette.png` that the toolbar and the start screen draw (`brand.rs`) |

@@ -1,14 +1,18 @@
 //! Syntax for the editor: colours, foldable lines and the outline.
 //! TypeScript, TSX, JavaScript, Python, Rust, HTML, CSS and JSON are parsed with tree-sitter ([`Parsed`]); other languages
-//! use the line lexer ([`line`]) and fold by indentation ([`indent_folds`]).
+//! use the line lexer ([`line`]) and fold by indentation ([`indent_folds`]). Packs add more of those ([`set_packs`]).
 
+mod grammars;
 mod lexer;
 mod names;
+mod packs;
 mod testing;
 mod tree;
 
+pub use grammars::problems as grammar_problems;
 pub use lexer::{Kind, Lang, Quote, State, line};
 pub use names::{Facts, Import, NONE, Name, Role, bits, facts, style};
+pub use packs::{Grammar, PackLang, set as set_packs};
 pub use testing::{ANY, Test, begins, tests};
 pub use tree::{Parsed, Snapshot, Structure, Symbol, SymbolKind};
 

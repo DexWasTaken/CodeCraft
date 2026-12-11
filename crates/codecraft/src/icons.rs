@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use codecraft_syntax::SymbolKind;
+use codecraft_syntax::{Lang, SymbolKind};
 use codecraft_theme::Palette;
 
 use crate::fileicons::{self, Kind};
@@ -198,6 +198,11 @@ pub fn folder_badge(ui: &Ui, p: &Palette, path: &Path, open: bool, center: egui:
 fn paint_kind(ui: &Ui, p: &Palette, path: &Path, kind: Kind, center: egui::Pos2) {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let light = !codecraft_theme::is_dark(p.panel);
+    // A pack's own picture comes before ours.
+    let own = (kind == Kind::File).then(|| crate::packs::icon(Lang::from_path(path))).flatten();
+    if let Some((uri, svg)) = own {
+        return fileicons::paint_svg(ui, uri, svg, center, 16.0);
+    }
     fileicons::paint(ui, fileicons::lookup(name, kind, light), center, 16.0);
 }
 

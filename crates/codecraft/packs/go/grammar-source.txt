@@ -1,0 +1,5 @@
+grammar.wasm is the Go grammar of tree-sitter, version 0.25.0, as the tree-sitter project built it.
+Source and licence (MIT): https://github.com/tree-sitter/tree-sitter-go
+File: https://github.com/tree-sitter/tree-sitter-go/releases/download/v0.25.0/tree-sitter-go.wasm
+SHA-256: 9504573f352b20be7f2f1911754d710622aedc15afff16d5ed8fb5645681aee7
+highlights.scm and outline.scm are written for CodeCraft.

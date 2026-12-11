@@ -67,6 +67,15 @@ fn source(icon: &str) -> Option<egui::ImageSource<'static>> {
     })
 }
 
+/// Paint a picture that isn't one of ours, known as `uri`.
+pub fn paint_svg(ui: &Ui, uri: &'static str, svg: &'static [u8], center: Pos2, size: f32) {
+    let source = egui::ImageSource::Bytes {
+        uri: uri.into(),
+        bytes: svg.into(),
+    };
+    egui::Image::new(source).paint_at(ui, Rect::from_center_size(center, Vec2::splat(size)));
+}
+
 /// Paint `icon` (a name from [`lookup`]) centred on `center`, `size` points wide, in its own colours.
 pub fn paint(ui: &Ui, icon: &str, center: Pos2, size: f32) {
     if let Some(source) = source(icon) {

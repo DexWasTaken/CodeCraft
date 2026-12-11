@@ -173,7 +173,7 @@ pub fn facts(lang: Lang, text: &str) -> Option<Facts> {
     let mut facts = w.finish();
     // Every key in every JSON file would be too much to search in, and so would every `<section>`.
     if lang != Lang::Json {
-        let snapshot = Snapshot { tree: Some(tree), lang };
+        let snapshot = Snapshot::of(tree, lang);
         facts.symbols = snapshot.structure(&Rope::from_str(text)).symbols;
         facts.symbols.retain(|s| match s.kind {
             SymbolKind::Element => s.name.contains('#'),

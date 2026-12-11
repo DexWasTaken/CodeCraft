@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "name": "Go",
+  "extensions": ["go"],
+  "comment": "//",
+  "block_comment": ["/*", "*/"],
+  "keywords": ["break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch", "type", "var"],
+  "constants": ["true", "false", "nil", "iota"],
+  "grammar": { "file": "grammar.wasm", "name": "go" },
+  "server": { "program": "gopls", "get": "https://go.dev/gopls/" },
+  "formatter": { "program": "gofmt", "get": "https://go.dev/dl/" }
+}

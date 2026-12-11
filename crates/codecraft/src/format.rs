@@ -131,7 +131,7 @@ impl App {
                 }
                 let all = 0..doc.buffer.len_chars();
                 job.waiting = if format {
-                    self.servers.format(kind, doc, job.part)
+                    self.servers.format(kind, doc, job.part, ctx)
                 } else {
                     self.servers.fixes(kind, doc, &all, None, Some("source.fixAll"))
                 };
@@ -225,13 +225,18 @@ impl App {
     }
 
     /// Why nothing formatted a file.
-    fn no_format(&self, index: usize) -> &'static str {
-        match self.tabs[index].lang {
+    fn no_format(&self, index: usize) -> String {
+        let lang = self.tabs[index].lang;
+        if let Some(program) = self.servers.missing_formatter(lang).filter(|_| self.servers.is_trusted()) {
+            return format!("It needs {program}, which wasn't found. Restart CodeCraft after installing it.");
+        }
+        let why = match lang {
             Lang::Python => "Python is formatted with Ruff, which this project doesn't use. Add it with: pip install ruff",
             Lang::Markdown => "Markdown is formatted with Prettier, which this project doesn't use.",
             lang if Kind::of(lang).is_none() => "This kind of file can't be formatted.",
             _ if !self.servers.is_trusted() => "Trust this folder first to format its code.",
             _ => "Nothing here can format this file. Languages in the settings shows what is installed.",
-        }
+        };
+        why.to_owned()
     }
 }

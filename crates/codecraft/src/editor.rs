@@ -361,6 +361,14 @@ impl Doc {
         }
     }
 
+    /// The language packs were read again, which may change what this file is.
+    pub fn repack(&mut self) {
+        let Some(lang) = self.path().map(Lang::from_path) else { return };
+        if matches!(lang, Lang::Pack(_)) || matches!(self.lang, Lang::Pack(_)) {
+            self.relearn(lang);
+        }
+    }
+
     /// Start over with the colours and folds of another language.
     fn relearn(&mut self, lang: Lang) {
         let lines = self.buffer.len_lines();
@@ -1419,7 +1427,7 @@ impl Doc {
         let lang = self.tree.as_ref().map_or(self.lang, |t| t.lang_at(rope, rope.char_to_byte(start)));
         let options = ops::Options {
             indent: &indent,
-            colon_opens_block: self.lang == Lang::Python,
+            colon_opens_block: self.lang.colon_opens_block(),
             line_comment: lang.line_comment(),
             block_comment: lang.block_comment(),
         };
@@ -1560,7 +1568,7 @@ impl Doc {
         }
     }
 
-    /// The name around `at`, in languages where its definition can be looked up.
+    /// The name around `at`, in languages where its definition can be looked up: by CodeCraft, or by the server of a pack.
     pub fn name_at(&self, at: usize) -> Option<Range<usize>> {
         let mut word = cursor::word_at(&self.buffer, at);
         if matches!(self.lang, Lang::Html | Lang::Css) {
@@ -1575,7 +1583,8 @@ impl Doc {
         }
         let name = self.buffer.slice(word.clone());
         let named = name.trim_start_matches('-').starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'));
-        (named && codecraft_model::File::is_code(self.lang)).then_some(word)
+        let known = codecraft_model::File::is_code(self.lang) || crate::packs::has_server(self.lang);
+        (named && known).then_some(word)
     }
 
     /// Undo or redo. A step that is part of a change to several files is left to the app.

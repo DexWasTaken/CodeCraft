@@ -12,6 +12,8 @@ use codecraft_text::Rope;
 use serde_json::{Value, json};
 
 use crate::editor::Doc;
+use crate::external::Programs;
+use crate::packs::Role;
 use crate::setup::{self, Kind, Launch, Missing, Python};
 
 /// A server without open files stops after this long.
@@ -63,6 +65,8 @@ struct Server {
     failed: Option<String>,
     /// Since when no file needs it.
     unused: Option<Instant>,
+    /// What it is doing, for a formatter or linter.
+    programs: Programs,
 }
 
 /// What the bar above the code says.
@@ -108,7 +112,7 @@ pub struct Servers {
     root: PathBuf,
     /// The settings folder. `None` keeps everything in memory.
     dir: Option<PathBuf>,
-    list: [Server; 6],
+    list: Vec<Server>,
     /// Whether the files in a folder use a tool, as far as was looked.
     used: HashMap<(Kind, PathBuf), bool>,
     /// Files without a tab that a server has to know for a while.
@@ -139,19 +143,7 @@ impl Servers {
         crate::git::set_trusted(&trusted);
         Servers {
             root: root.to_path_buf(),
-            list: Kind::ALL.map(|kind| Server {
-                kind,
-                python: None,
-                environment: None,
-                state: State::New,
-                open: HashMap::new(),
-                problems: BTreeMap::new(),
-                busy: None,
-                can: None,
-                crashes: Vec::new(),
-                failed: None,
-                unused: None,
-            }),
+            list: fresh(),
             used: HashMap::new(),
             extra: None,
             trusted,
@@ -219,9 +211,12 @@ impl Servers {
     /// What to ask or say above a file, and what that is about.
     pub fn notice(&self, lang: Lang, path: &Path) -> Option<(Kind, Bar)> {
         let of = |kind: Kind| Some((kind, self.bar(kind, path)?));
-        // Tools only need to know whether the folder is trusted.
-        let tool = || Kind::tool(lang).filter(|k| self.uses(*k, path)).and_then(of);
-        Kind::of(lang).and_then(of).or_else(|| tool().filter(|b| b.1 == Bar::Trust))
+        // Tools, formatters and linters only say here that the folder has to be trusted.
+        let trust = || {
+            let all = Kind::for_lang(lang).into_iter().filter(|k| !k.is_tool() || self.uses(*k, path));
+            all.filter_map(of).find(|b| b.1 == Bar::Trust)
+        };
+        Kind::of(lang).and_then(of).or_else(trust)
     }
 
     /// Whether the project uses a tool for a file.
@@ -267,14 +262,44 @@ impl Servers {
         }
     }
 
-    /// Do what was picked in the bar of a file in `kind`.
+    /// Do what was picked in the bar of a file in `kind`. Installing and removing take the formatter and linter of
+    /// its language along.
     pub fn answer(&mut self, kind: Kind, answer: Answer, ctx: &egui::Context) -> std::io::Result<()> {
+        let together = |servers: &Servers, wanted: fn(&State) -> bool| -> Vec<Kind> {
+            let same = |k: Kind| kind.group().is_some() && k.group() == kind.group() && k != kind;
+            servers.list.iter().filter(|s| same(s.kind) && wanted(&s.state)).map(|s| s.kind).collect()
+        };
+        let mut result = self.answer_one(kind, answer, ctx);
+        let more = match answer {
+            Answer::Install(_) => together(self, |state| matches!(state, State::Missing(Missing::Server)))
+                .into_iter()
+                .map(Answer::Install)
+                .collect(),
+            Answer::Remove(_) => together(self, |state| matches!(state, State::Found(l) | State::Running(l, ..) if l.own))
+                .into_iter()
+                .map(Answer::Remove)
+                .collect(),
+            _ => Vec::new(),
+        };
+        for other in more {
+            let kind = match other {
+                Answer::Install(k) | Answer::Remove(k) => k,
+                _ => continue,
+            };
+            result = result.and(self.answer_one(kind, other, ctx));
+        }
+        result
+    }
+
+    fn answer_one(&mut self, kind: Kind, answer: Answer, ctx: &egui::Context) -> std::io::Result<()> {
         let folder = self.folder();
         let trust = matches!(self.bar(kind, &self.root), Some(Bar::Trust));
         let Some(server) = self.list.iter_mut().find(|s| s.kind == kind) else {
             return Ok(());
         };
         match answer {
+            // Pressed again while it goes on, as Install all can.
+            Answer::Install(_) if matches!(server.state, State::Installing(_)) => {}
             Answer::Install(kind) => {
                 server.failed = None;
                 server.state = State::Installing(later(ctx, move || kind.install(folder.as_deref())));
@@ -307,6 +332,15 @@ impl Servers {
             }
         }
         Ok(())
+    }
+
+    /// The packs were read again, so start over with what they name now.
+    pub fn reload(&mut self) {
+        self.list = fresh();
+        self.used.clear();
+        self.later.clear();
+        self.extra = None;
+        self.answers.clear();
     }
 
     /// Ask everything again and start over.
@@ -348,6 +382,9 @@ impl Servers {
             server.step(&folder, &self.root, trusted && worked, !ours.is_empty(), &mut changed, ctx);
             server.hear(&self.root, &mut changed, &mut note, &mut self.answers);
             server.tell(&ours);
+            if trusted && worked {
+                server.run_programs(&self.root, &ours, &mut changed, &mut note, &mut self.answers, ctx);
+            }
             // The languages have a bar for this.
             if let Some(why) = server.failed.as_ref().filter(|_| worked && kind.is_tool()) {
                 note = Some(format!("What runs {} {why}", kind.name()));
@@ -360,14 +397,14 @@ impl Servers {
         if kind.is_tool() {
             Kind::tool(lang) == Some(kind) && self.uses(kind, path)
         } else {
-            Kind::of(lang) == Some(kind)
+            Kind::of(lang) == Some(kind) || kind.serves(lang)
         }
     }
 
-    /// The servers for a file, the project's own tools first.
+    /// The servers, formatter and linter for a file, the project's own tools first.
     pub fn kinds(&self, doc: &Doc) -> Vec<Kind> {
         let Some(path) = doc.path() else { return Vec::new() };
-        let all = [Kind::tool(doc.lang), Kind::of(doc.lang)].into_iter().flatten();
+        let all = Kind::for_lang(doc.lang).into_iter();
         all.filter(|k| self.is_for(*k, doc.lang, path)).collect()
     }
 
@@ -377,7 +414,9 @@ impl Servers {
             return false;
         };
         let soon = match &server.state {
-            State::New | State::Looking(_) | State::Found(_) | State::Preparing(..) => true,
+            // A formatter is ready once it is found.
+            State::Found(_) => kind.is_server(),
+            State::New | State::Looking(_) | State::Preparing(..) => true,
             State::Running(..) => server.can.is_none(),
             _ => false,
         };
@@ -428,8 +467,34 @@ impl Servers {
         }
     }
 
+    /// The formatter of a pack that wasn't found for a language, and its name.
+    pub fn missing_formatter(&self, lang: Lang) -> Option<&'static str> {
+        let missing = |s: &Server| match s.state {
+            State::Missing(Missing::Tool(name, _)) if s.kind.role() == Some(Role::Formatter) && s.kind.serves(lang) => Some(name),
+            _ => None,
+        };
+        self.list.iter().find_map(missing)
+    }
+
+    /// Run the formatter of a pack on a whole file.
+    fn run_formatter(&mut self, kind: Kind, doc: &Doc, ctx: &egui::Context) -> Option<u64> {
+        if !self.is_trusted() {
+            return None;
+        }
+        let path = doc.path().filter(|p| covers(&self.root, p))?;
+        let server = self.list.iter_mut().find(|s| s.kind == kind && s.failed.is_none())?;
+        let State::Found(launch) = &server.state else { return None };
+        let command = launch.command_for(&self.root, path);
+        let end = doc.server_place(doc.buffer.len_chars());
+        Some(server.programs.format(command, doc.buffer.rope().to_string(), end, ctx))
+    }
+
     /// Ask for a file to be formatted, or a part of it.
-    pub fn format(&self, kind: Kind, doc: &Doc, part: Option<Span>) -> Option<u64> {
+    pub fn format(&mut self, kind: Kind, doc: &Doc, part: Option<Span>, ctx: &egui::Context) -> Option<u64> {
+        if kind.role() == Some(Role::Formatter) {
+            // A program only does a whole file.
+            return part.is_none().then(|| self.run_formatter(kind, doc, ctx))?;
+        }
         self.can_in(kind, doc).filter(|c| if part.is_some() { c.format_part } else { c.format })?;
         let (tab, spaces) = doc.indent();
         Some(self.running(kind)?.1.format(doc.path()?, part, tab, spaces))
@@ -544,8 +609,9 @@ impl Servers {
     }
 
     /// A file was written by the app.
-    pub fn saved(&self, path: &Path) {
-        for server in &self.list {
+    pub fn saved(&mut self, path: &Path) {
+        for server in &mut self.list {
+            server.programs.saved(path);
             if let State::Running(_, client, _) = &server.state
                 && server.open.contains_key(path)
             {
@@ -606,6 +672,25 @@ impl Servers {
         let busy = self.list.iter().find_map(|s| Some((s.kind, s.busy.as_ref()?)));
         busy.map(|(kind, text)| format!("{}: {text}", kind.name()))
     }
+}
+
+/// Nothing looked for yet.
+fn fresh() -> Vec<Server> {
+    let server = |kind| Server {
+        kind,
+        python: None,
+        environment: None,
+        state: State::New,
+        open: HashMap::new(),
+        problems: BTreeMap::new(),
+        busy: None,
+        can: None,
+        crashes: Vec::new(),
+        failed: None,
+        unused: None,
+        programs: Programs::default(),
+    };
+    Kind::all().into_iter().map(server).collect()
 }
 
 /// Whether a file is in the project. Without a folder none is.
@@ -682,7 +767,7 @@ impl Server {
                 let (root, other) = (root.to_path_buf(), launch.python.clone());
                 State::Preparing(launch, later(ctx, move || Python::find(&root, other)))
             }
-            State::Found(launch) if needed && allowed => self.start(launch, root, ctx),
+            State::Found(launch) if needed && allowed && self.kind.is_server() => self.start(launch, root, ctx),
             State::Preparing(launch, rx) => match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => State::Preparing(launch, rx),
                 found => {
@@ -692,7 +777,10 @@ impl Server {
             },
             state => state,
         };
-        if !matches!(self.state, State::Running(..)) {
+        // A formatter or linter does its work without running.
+        let ready = !self.kind.is_server() && matches!(self.state, State::Found(_));
+        if !ready && !matches!(self.state, State::Running(..)) {
+            self.programs.clear();
             changed.extend(std::mem::take(&mut self.problems).into_keys());
             self.open.clear();
             self.busy = None;
@@ -785,6 +873,33 @@ impl Server {
         }
     }
 
+    /// Run the linter of a pack on what changed, and hear from its formatter.
+    fn run_programs(
+        &mut self,
+        root: &Path,
+        files: &[Known],
+        changed: &mut BTreeSet<PathBuf>,
+        note: &mut Option<String>,
+        answers: &mut Vec<(Kind, Event)>,
+        ctx: &egui::Context,
+    ) {
+        let kind = self.kind;
+        answers.extend(self.programs.hear().into_iter().map(|event| (kind, event)));
+        let Some(tool) = (match kind {
+            Kind::Pack(n) => crate::packs::tool(n).filter(|t| t.role == Role::Linter),
+            _ => None,
+        }) else {
+            return;
+        };
+        let State::Found(launch) = &self.state else { return };
+        let command = |path: &Path| launch.command_for(root, path);
+        let why = self.programs.lint(files, command, tool, &mut self.problems, changed, ctx);
+        if let Some(why) = why {
+            *note = Some(format!("{} didn't work. {why}", tool.program));
+            self.failed = Some(format!("didn't work. {why}"));
+        }
+    }
+
     fn tell(&mut self, files: &[Known]) {
         let State::Running(_, client, _) = &self.state else { return };
         for &(path, revision, text) in files {
@@ -839,6 +954,28 @@ fn under(root: &Path, path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installing_a_language_takes_its_formatter_and_linter_along() {
+        crate::packs::load(None);
+        let ctx = egui::Context::default();
+        let mut servers = Servers::new(Path::new("project"), None);
+        let all = Kind::for_lang(codecraft_syntax::Lang::from_path(Path::new("run.sh")));
+        for server in servers.list.iter_mut().filter(|s| all.contains(&s.kind)) {
+            server.state = State::Missing(Missing::Server);
+        }
+        let installing = |servers: &Servers| {
+            servers
+                .list
+                .iter()
+                .filter(|s| all.contains(&s.kind) && matches!(s.state, State::Installing(_)))
+                .count()
+        };
+        servers.answer(all[1], Answer::Install(all[1]), &ctx).unwrap();
+        assert_eq!(installing(&servers), 3, "the formatter, the server and the linter");
+        servers.answer(all[0], Answer::Install(all[0]), &ctx).unwrap();
+        assert_eq!(installing(&servers), 3, "pressed again, it goes on as it was");
+    }
 
     #[test]
     fn answers_are_remembered() {

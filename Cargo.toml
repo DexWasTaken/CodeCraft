@@ -38,6 +38,13 @@ vte.opt-level = 3
 codecraft-model.opt-level = 3
 codecraft-syntax.opt-level = 3
 
+# Compiling a grammar in WebAssembly takes long without these.
+wasmtime.opt-level = 3
+wasmtime-internal-cranelift.opt-level = 3
+cranelift-codegen.opt-level = 3
+cranelift-frontend.opt-level = 3
+regalloc2.opt-level = 3
+
 tree-sitter.opt-level = 3
 tree-sitter-javascript.opt-level = 3
 tree-sitter-python.opt-level = 3

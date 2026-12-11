@@ -1,0 +1,18 @@
+{
+  "format": 1,
+  "name": "Shell",
+  "extensions": ["sh", "bash"],
+  "files": [".bashrc", ".bash_profile"],
+  "comment": "#",
+  "keywords": ["case", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function", "if", "in", "local", "return", "select", "then", "until", "while"],
+  "constants": ["true", "false"],
+  "server": {
+    "program": "bash-language-server",
+    "args": ["start"],
+    "language": "shellscript",
+    "get": "https://github.com/bash-lsp/bash-language-server",
+    "settings": { "bashIde": { "shellcheckPath": "" } }
+  },
+  "formatter": { "program": "shfmt", "args": ["--filename", "{file}"], "get": "https://github.com/mvdan/sh" },
+  "linter": { "program": "shellcheck", "args": ["--format=gcc", "-"], "get": "https://www.shellcheck.net/" }
+}

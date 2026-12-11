@@ -20,8 +20,10 @@ mod debug;
 mod diff;
 mod dock;
 mod docs;
+mod download;
 mod editor;
 mod edits;
+mod external;
 mod fileicons;
 mod files;
 mod find;
@@ -43,6 +45,7 @@ mod manage;
 mod media;
 mod new;
 mod options;
+mod packs;
 mod problems;
 mod recent;
 mod rename;
@@ -342,6 +345,8 @@ impl App {
     fn start(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
         timings::note("window", 0.0);
         let (store, look) = look::Store::open();
+        // Before anything looks at what language a file is in.
+        packs::load(store.dir());
         let folders = recent::Recent::load(store.dir().map(Path::to_path_buf));
         let (root, file) = match start {
             Start::Last => (folders.last.clone().filter(|f| f.is_dir()).unwrap_or_default(), None),
@@ -557,13 +562,43 @@ impl App {
         self.tabs.iter().filter_map(text).collect()
     }
 
+    /// Read the language packs again, and start over with what they say now.
+    fn reload_packs(&mut self) {
+        // These remember servers by their places, which may have changed.
+        self.complete = complete::Complete::default();
+        self.tips = tips::Tips::default();
+        self.fixes = fixes::Fixes::default();
+        self.format = format::Format::default();
+        self.rename = None;
+        self.exact = None;
+        packs::reload(self.store.dir());
+        self.servers.reload();
+        for tab in &mut self.tabs {
+            tab.repack();
+            tab.set_problems(Vec::new());
+        }
+        let skipped = packs::broken().len();
+        let skipped = if skipped == 0 {
+            String::new()
+        } else {
+            format!(" {skipped} skipped: see Languages in the settings.")
+        };
+        self.say(format!("Read {} language packs.{skipped}", packs::count()));
+    }
+
     /// Look up where the name at the caret is defined, or used.
     fn ask(&mut self, usages: bool, ctx: &egui::Context) {
         let Some(((path, line, col), doc)) = self.here().zip(self.active.and_then(|i| self.tabs.get(i))) else {
             return;
         };
-        if !codecraft_model::File::is_code(doc.lang) {
-            return self.say("Definitions and usages work for TypeScript, JavaScript, Python, Rust, HTML, CSS and JSON.");
+        // Languages from packs aren't indexed. Only their server can tell.
+        let indexed = codecraft_model::File::is_code(doc.lang);
+        if !indexed && doc.name_at(doc.sel.head).is_none() {
+            return self.say(if packs::has_server(doc.lang) {
+                "There is no name at the caret."
+            } else {
+                "Definitions and usages work for TypeScript, JavaScript, Python, Rust, HTML, CSS and JSON."
+            });
         }
         let place = (path.clone(), doc.buffer.revision(), doc.sel.head);
         let name = doc.name_at(doc.sel.head).map(|n| doc.buffer.slice(n)).unwrap_or_default();
@@ -593,6 +628,9 @@ impl App {
                 at,
             });
             return;
+        }
+        if !indexed {
+            return self.say("This needs the language support for this file. Languages in the settings shows what is installed.");
         }
         self.asked = Some((self.index.ask(question, ctx), place));
         if usages && !self.index.project().ready {
@@ -635,6 +673,11 @@ impl App {
             if exact.question.usages {
                 found.clear();
             }
+        }
+        // The index has nothing to add for the language of a pack.
+        if found.is_empty() && !codecraft_model::File::is_code(codecraft_syntax::Lang::from_path(&exact.question.path)) {
+            let name = &exact.question.name;
+            return self.say(format!("The language server found nothing for “{name}”."));
         }
         exact.question.exact = found;
         self.asked = Some((self.index.ask(exact.question, ctx), exact.place));
@@ -966,6 +1009,7 @@ impl App {
                 | Command::Appearance
                 | Command::EditorPage
                 | Command::Languages
+                | Command::ReloadPacks
                 | Command::ZoomIn
                 | Command::ZoomOut
                 | Command::ZoomReset
@@ -1112,6 +1156,7 @@ impl App {
             Command::Appearance => self.open_page(welcome::Section::Appearance),
             Command::EditorPage => self.open_page(welcome::Section::Editor),
             Command::Languages => self.open_page(welcome::Section::Languages),
+            Command::ReloadPacks => self.reload_packs(),
             Command::ZoomIn => egui::gui_zoom::zoom_in(ctx),
             Command::ZoomOut => egui::gui_zoom::zoom_out(ctx),
             Command::ZoomReset => ctx.set_zoom_factor(1.0),
@@ -2835,7 +2880,7 @@ impl App {
             self.remove_debugger();
             ui.ctx().request_repaint();
         }
-        if let Some((kind, answer)) = picked {
+        for (kind, answer) in picked {
             let saved = self.servers.answer(kind, answer, ui.ctx());
             self.languages_saved(saved);
             ui.ctx().request_repaint();

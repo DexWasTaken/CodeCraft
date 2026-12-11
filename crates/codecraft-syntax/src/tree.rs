@@ -2,13 +2,14 @@
 
 use std::cell::RefCell;
 use std::ops::{ControlFlow, Range};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use codecraft_text::TextEdit;
 use ropey::Rope;
 use tree_sitter::{InputEdit, Language, Node, ParseOptions, Parser, Point, Tree};
 
+use crate::grammars::{self, Queries};
 use crate::{Folds, Kind, Lang};
 
 /// Larger files are left to the line lexer: a tree takes many times the memory of its text.
@@ -19,6 +20,10 @@ const OPEN_LIMIT: Duration = Duration::from_millis(30);
 const EDIT_LIMIT: Duration = Duration::from_millis(3);
 /// Larger scripts in an HTML file have no colours.
 const MAX_INNER: usize = 512 * 1024;
+/// How long one frame spends on a grammar in WebAssembly that has not finished a file yet.
+const RESUME_LIMIT: Duration = Duration::from_millis(6);
+/// A parse that doesn't finish after this many frames is dropped.
+const MAX_RESUMES: usize = 4000;
 
 pub struct Parsed {
     parser: Parser,
@@ -29,6 +34,11 @@ pub struct Parsed {
     lang: Lang,
     /// The scripts and styles of an HTML file that were looked at.
     inner: RefCell<Vec<Inner>>,
+    /// For a grammar from a pack: its queries. That parser belongs to this thread, so a parse that takes long goes on
+    /// a bit in every frame, in place of another thread.
+    queries: Option<Arc<Queries>>,
+    /// A parse for `queries` that stopped at its time limit and goes on in `poll`, and how often it has.
+    resuming: Option<usize>,
 }
 
 /// A script or style in an HTML file.
@@ -50,6 +60,7 @@ struct Job {
 pub struct Snapshot {
     pub(crate) tree: Option<Tree>,
     pub(crate) lang: Lang,
+    queries: Option<Arc<Queries>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,12 +108,20 @@ pub struct Structure {
 impl Parsed {
     /// Parse a file, or `None` when its language has no grammar here or it is too large.
     pub fn new(lang: Lang, text: &Rope) -> Option<Parsed> {
-        let language = grammar(lang)?;
         if text.len_bytes() > MAX_BYTES {
             return None;
         }
-        let mut parser = Parser::new();
-        parser.set_language(&language).ok()?;
+        let (parser, language, queries) = match grammar(lang) {
+            Some(language) => {
+                let mut parser = Parser::new();
+                parser.set_language(&language).ok()?;
+                (parser, language, None)
+            }
+            None => {
+                let loaded = grammars::load(lang)?;
+                (loaded.parser, loaded.language, Some(loaded.queries))
+            }
+        };
         let mut parsed = Parsed {
             parser,
             language,
@@ -110,6 +129,8 @@ impl Parsed {
             job: None,
             lang,
             inner: RefCell::default(),
+            queries,
+            resuming: None,
         };
         parsed.parse(text, OPEN_LIMIT);
         Some(parsed)
@@ -137,6 +158,10 @@ impl Parsed {
 
     /// Take a finished background parse. Returns whether the tree changed.
     pub fn poll(&mut self, text: &Rope) -> bool {
+        if let Some(times) = self.resuming {
+            self.resume(text, times);
+            return self.resuming.is_none();
+        }
         let Some(job) = &self.job else { return false };
         let result = match job.result.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return false,
@@ -156,11 +181,16 @@ impl Parsed {
 
     /// Whether the tree has caught up with every edit.
     pub fn is_current(&self) -> bool {
-        self.job.is_none()
+        self.job.is_none() && self.resuming.is_none()
     }
 
     /// Parse `text`, on another thread when it takes longer than `limit`.
     fn parse(&mut self, text: &Rope, limit: Duration) {
+        if self.queries.is_some() {
+            // Forget where an earlier parse stopped: this one starts from the tree there is.
+            self.parser.reset();
+            return self.resume(text, 0);
+        }
         if let Some(tree) = parse(&mut self.parser, text, self.tree.as_ref(), Some(Instant::now() + limit)) {
             self.tree = Some(tree);
             return;
@@ -175,6 +205,22 @@ impl Parsed {
             let _ = tx.send(tree);
         });
         self.job = Some(Job { result, later: Vec::new() });
+    }
+
+    /// Parse for a grammar from a pack, for a moment, and go on in the next frame if it is not done.
+    fn resume(&mut self, text: &Rope, times: usize) {
+        let limit = if times == 0 { EDIT_LIMIT } else { RESUME_LIMIT };
+        match parse(&mut self.parser, text, self.tree.as_ref(), Some(Instant::now() + limit)) {
+            Some(tree) => {
+                self.tree = Some(tree);
+                self.resuming = None;
+            }
+            None if times < MAX_RESUMES => self.resuming = Some(times + 1),
+            None => {
+                self.parser.reset();
+                self.resuming = None;
+            }
+        }
     }
 
     /// The bracket that pairs with the one at `byte`, by its position.
@@ -235,10 +281,7 @@ impl Parsed {
         }
         let mut all = self.inner.borrow_mut();
         let known = all.iter().position(|i| i.bytes == bytes && i.lang == lang);
-        let snapshot = |tree: &Tree| Snapshot {
-            tree: Some(tree.clone()),
-            lang,
-        };
+        let snapshot = |tree: &Tree| Snapshot::of(tree.clone(), lang);
         if let Some(inner) = known.and_then(|i| all.get(i)).filter(|i| !i.stale) {
             return Some(snapshot(&inner.tree));
         }
@@ -275,13 +318,25 @@ impl Parsed {
         Snapshot {
             tree: self.tree.clone(),
             lang: self.lang,
+            queries: self.queries.clone(),
         }
     }
 }
 
 impl Snapshot {
+    pub(crate) fn of(tree: Tree, lang: Lang) -> Snapshot {
+        Snapshot {
+            tree: Some(tree),
+            lang,
+            queries: None,
+        }
+    }
+
     /// Set the colour of every byte in `range`. `part` gives the scripts and styles of an HTML file.
     fn paint(&self, text: &Rope, range: &Range<usize>, kinds: &mut [Kind], part: &dyn Fn(Node, &[Node]) -> Option<Snapshot>) {
+        if let Some(queries) = &self.queries {
+            return queries.paint(self.tree.as_ref(), text, range, kinds);
+        }
         // Outer nodes paint first and inner ones over them, so `${…}` shows as code inside its string.
         walk(self.tree.as_ref(), range.clone(), |node, above| {
             if node.end_byte() <= range.start || node.start_byte() >= range.end {
@@ -428,6 +483,9 @@ impl Snapshot {
     /// Foldable lines and the outline; `text` is what the tree was parsed from. Takes tens of
     /// milliseconds on very long files.
     pub fn structure(&self, text: &Rope) -> Structure {
+        if let Some(queries) = &self.queries {
+            return queries.structure(self.tree.as_ref(), text);
+        }
         let mut out = Structure::default();
         self.collect(text, 0, &mut out);
         out
@@ -454,7 +512,7 @@ impl Snapshot {
                 if let Some(lang) = parent.and_then(|p| embedded(node, p, |n| slice(text, n)))
                     && let Some(tree) = inner_parser(lang, node).and_then(|mut p| parse(&mut p, text, None, None))
                 {
-                    Snapshot { tree: Some(tree), lang }.collect(text, outer + around.len(), out);
+                    Snapshot::of(tree, lang).collect(text, outer + around.len(), out);
                 }
                 return false;
             }

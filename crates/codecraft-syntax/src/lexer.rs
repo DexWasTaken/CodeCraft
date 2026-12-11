@@ -2,6 +2,9 @@
 //! Knows comments, strings, numbers, keywords, constants, types and calls for a handful of languages.
 
 use std::ops::Range;
+use std::path::Path;
+
+use crate::packs::{self, PackLang};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -19,11 +22,21 @@ pub enum Lang {
     Scss,
     Less,
     Xml,
+    /// One from a pack, by its number.
+    Pack(u8),
     Plain,
 }
 
 impl Lang {
-    pub fn from_path(path: &std::path::Path) -> Lang {
+    pub fn from_path(path: &Path) -> Lang {
+        match Lang::built_in(path) {
+            Lang::Plain => packs::find(path).unwrap_or(Lang::Plain),
+            lang => lang,
+        }
+    }
+
+    /// The language of a file, leaving packs aside.
+    pub fn built_in(path: &Path) -> Lang {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             "ts" | "mts" | "cts" => Lang::TypeScript,
@@ -58,12 +71,31 @@ impl Lang {
             Lang::Scss => "SCSS",
             Lang::Less => "Less",
             Lang::Xml => "XML",
+            Lang::Pack(_) => self.pack().map_or("Plain text", |p| p.name),
             Lang::Plain => "Plain text",
         }
     }
 
+    fn pack(self) -> Option<&'static PackLang> {
+        match self {
+            Lang::Pack(n) => packs::get(n),
+            _ => None,
+        }
+    }
+
+    /// What stands after the name of a setting, in languages from packs that are about settings.
+    pub fn keys(self) -> Option<&'static str> {
+        self.pack()?.keys
+    }
+
+    /// Whether a line ending in `:` opens a block.
+    pub fn colon_opens_block(self) -> bool {
+        self == Lang::Python || self.keys() == Some(":")
+    }
+
     pub fn line_comment(self) -> Option<&'static str> {
         match self {
+            Lang::Pack(_) => self.pack()?.line_comment,
             Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::Json | Lang::Scss | Lang::Less => Some("//"),
             Lang::Python | Lang::Toml => Some("#"),
             _ => None,
@@ -73,6 +105,7 @@ impl Lang {
     /// What goes around a comment, for languages without line comments.
     pub fn block_comment(self) -> Option<(&'static str, &'static str)> {
         match self {
+            Lang::Pack(_) => self.pack()?.block_comment,
             Lang::Css => Some(("/*", "*/")),
             Lang::Html | Lang::Xml | Lang::Markdown => Some(("<!--", "-->")),
             _ => None,
@@ -86,6 +119,7 @@ impl Lang {
 
     fn keywords(self) -> &'static [&'static str] {
         match self {
+            Lang::Pack(_) => self.pack().map_or(&[], |p| &p.keywords),
             Lang::TypeScript | Lang::Tsx | Lang::JavaScript => &[
                 "abstract",
                 "as",
@@ -153,6 +187,7 @@ impl Lang {
 
     fn constants(self) -> &'static [&'static str] {
         match self {
+            Lang::Pack(_) => self.pack().map_or(&[], |p| &p.constants),
             Lang::TypeScript | Lang::Tsx | Lang::JavaScript => &["true", "false", "null", "undefined", "this", "super", "NaN", "Infinity"],
             Lang::Python => &["True", "False", "None", "self", "cls"],
             Lang::Rust => &["true", "false", "self", "Self", "None", "Some", "Ok", "Err"],
@@ -278,15 +313,29 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
         return (out, State::Normal);
     }
 
+    let packed = lang.pack().is_some();
+    let keys = lang.keys();
+    let key = keys.filter(|_| i == 0).and_then(|mark| key_at(text, mark));
     let comment = lang.line_comment();
     let css = matches!(lang, Lang::Css | Lang::Scss | Lang::Less);
-    let block = css || matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::Json);
+    let slashed = lang.pack().is_some_and(|p| p.block_comment == Some(("/*", "*/")));
+    let block = css || slashed || matches!(lang, Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Rust | Lang::Json);
+    // Names there may hold dashes.
+    let dashed = css || keys.is_some();
     let mut prev_word: &str = "";
     while i < b.len() {
         let rest = &text[i..];
         let c = b[i];
+        if let Some(key) = key.as_ref().filter(|k| k.start == i) {
+            push(key.clone(), Kind::Keyword);
+            i = key.end;
+            continue;
+        }
+        // In a pack's language, a `#` right after something else is part of it, as in a web address.
+        let apart = || text[..i].chars().next_back().is_none_or(char::is_whitespace);
         if let Some(lc) = comment
             && rest.starts_with(lc)
+            && (!packed || lc != "#" || apart())
         {
             push(i..b.len(), Kind::Comment);
             return (out, State::Normal);
@@ -308,6 +357,12 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
             let end = rest.find("-->").map_or(b.len(), |e| i + e + 3);
             push(i..end, Kind::Comment);
             i = end;
+            continue;
+        }
+        // In a pack's language, a `'` right after a letter is an apostrophe.
+        if packed && c == b'\'' && text[..i].chars().next_back().is_some_and(char::is_alphanumeric) {
+            push(i..i + 1, Kind::Punct);
+            i += 1;
             continue;
         }
         if c == b'"' || c == b'\'' || c == b'`' {
@@ -361,7 +416,7 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
         if first.is_alphabetic() || first == '_' || first == '$' || css_word {
             let len: usize = rest
                 .char_indices()
-                .find(|(_, ch)| !(ch.is_alphanumeric() || *ch == '_' || *ch == '$' || (css && *ch == '-')))
+                .find(|(_, ch)| !(ch.is_alphanumeric() || *ch == '_' || *ch == '$' || (dashed && *ch == '-')))
                 .map_or(rest.len(), |(n, _)| n);
             let word = &rest[..len];
             let after = rest[len..].trim_start();
@@ -377,6 +432,15 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
                 if after.starts_with('(') {
                     Kind::Function
                 } else if after.starts_with(':') && !after.starts_with("::") && prev_word != ":" {
+                    Kind::Keyword
+                } else {
+                    Kind::Text
+                }
+            } else if keys.is_some() {
+                // Settings: only the pack's own words stand out.
+                if lang.constants().contains(&word) {
+                    Kind::Constant
+                } else if lang.keywords().contains(&word) {
                     Kind::Keyword
                 } else {
                     Kind::Text
@@ -410,6 +474,22 @@ pub fn line(lang: Lang, text: &str, state: State) -> (Vec<(Range<usize>, Kind)>,
         i += len;
     }
     (out, State::Normal)
+}
+
+/// The name of the setting that a line starts with, in a language with `mark` after those.
+fn key_at(text: &str, mark: &str) -> Option<Range<usize>> {
+    let mut start = text.len() - text.trim_start().len();
+    // Past the dashes of a list.
+    while let Some(rest) = text[start..].strip_prefix("- ") {
+        start = text.len() - rest.trim_start().len();
+    }
+    let rest = &text[start..];
+    // A `:` only ends a name with space or nothing after it, so a web address isn't one.
+    let ends = |(at, _): &(usize, &str)| mark != ":" || rest[at + 1..].chars().next().is_none_or(char::is_whitespace);
+    let (end, _) = rest.match_indices(mark).find(ends)?;
+    let name = rest[..end].trim_end();
+    let plain = !name.is_empty() && !name.starts_with(['[', '{', '&', '*', '|', '>']) && !name.contains(['"', '\'', '#']);
+    plain.then(|| start..start + name.len())
 }
 
 /// End (exclusive) of a string closed by `close`, skipping backslash escapes.
@@ -504,6 +584,53 @@ mod tests {
                 assert_eq!(at, text.len(), "{lang:?} stopped early in {text:?}");
             }
         }
+    }
+
+    /// A language of settings, as a pack for YAML has it.
+    fn settings() -> Lang {
+        crate::packs::add(PackLang {
+            name: "Settings",
+            extensions: vec!["settings-test", "ts"],
+            line_comment: Some("#"),
+            keys: Some(":"),
+            constants: vec!["true"],
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_pack_language_colours_names_comments_and_constants() {
+        let lang = settings();
+        assert_eq!(
+            kinds(lang, "  - runs-on: true # why"),
+            [
+                ("-", Kind::Punct),
+                ("runs-on", Kind::Keyword),
+                (":", Kind::Punct),
+                ("true", Kind::Constant),
+                ("# why", Kind::Comment)
+            ]
+        );
+        assert_eq!(kinds(lang, "url: http://x.dev/#part")[0], ("url", Kind::Keyword));
+        assert!(
+            !kinds(lang, "url: http://x.dev/#part").iter().any(|(_, k)| *k == Kind::Comment),
+            "no space before the #"
+        );
+        assert!(!kinds(lang, "name: Dex's list").iter().any(|(_, k)| *k == Kind::String), "an apostrophe");
+        assert!(kinds(lang, "name: 'a list'").contains(&("'a list'", Kind::String)));
+        assert!(kinds(lang, "http://x.dev").iter().all(|(_, k)| *k == Kind::Punct), "not a name");
+        let (runs, _) = line(lang, "- é: x › y", State::Normal);
+        assert_eq!(runs.iter().map(|r| r.0.len()).sum::<usize>(), "- é: x › y".len(), "no gaps");
+    }
+
+    #[test]
+    fn a_pack_cannot_take_over_a_built_in_language() {
+        let lang = settings();
+        assert_eq!(Lang::from_path(Path::new("a.ts")), Lang::TypeScript);
+        assert!(matches!(Lang::from_path(Path::new("a.SETTINGS-TEST")), Lang::Pack(_)));
+        assert_eq!(lang.name(), "Settings");
+        assert!(lang.colon_opens_block());
     }
 
     #[test]

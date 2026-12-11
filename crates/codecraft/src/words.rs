@@ -31,6 +31,7 @@ pub fn part(lang: Lang, c: char) -> bool {
     let more = match lang {
         Lang::JavaScript | Lang::TypeScript | Lang::Tsx => c == '$',
         Lang::Html | Lang::Xml | Lang::Css | Lang::Scss | Lang::Less | Lang::Toml => c == '-',
+        Lang::Pack(_) => c == '-' && lang.keys().is_some(),
         _ => false,
     };
     c.is_alphanumeric() || c == '_' || more

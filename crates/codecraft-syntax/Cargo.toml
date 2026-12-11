@@ -10,7 +10,8 @@ publish.workspace = true
 [dependencies]
 codecraft-text.workspace = true
 ropey.workspace = true
-tree-sitter = "0.27"
+# With the runtime for grammars that packs bring as WebAssembly. Building it needs CMake.
+tree-sitter = { version = "0.27", features = ["wasm"] }
 tree-sitter-css = "0.25"
 tree-sitter-html = "0.23"
 tree-sitter-javascript = "0.25"

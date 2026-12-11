@@ -1,0 +1,21 @@
+{
+  "format": 1,
+  "name": "YAML",
+  "extensions": ["yaml", "yml"],
+  "files": [],
+  "comment": "#",
+  "block_comment": null,
+  "keys": ":",
+  "keywords": [],
+  "constants": ["true", "false", "null"],
+  "server": {
+    "program": "yaml-language-server",
+    "args": ["--stdio"],
+    "language": "yaml",
+    "get": "https://github.com/redhat-developer/yaml-language-server",
+    "note": "What belongs in well-known files, such as GitHub workflows, is looked up online.",
+    "settings": {
+      "yaml": { "schemaStore": { "enable": true } }
+    }
+  }
+}
