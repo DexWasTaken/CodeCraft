@@ -20,6 +20,7 @@ pub enum Section {
     Appearance,
     Editor,
     Languages,
+    Updates,
     New,
     Clone,
 }
@@ -164,6 +165,7 @@ impl Welcome {
                 (Section::Appearance, "Appearance", Icon::Roller),
                 (Section::Editor, "Editor", Icon::FileText),
                 (Section::Languages, "Languages", Icon::FileCode),
+                (Section::Updates, "Updates", Icon::ArrowDown),
             ] {
                 if item(ui, p, radius, name, self.section == section, |ui, at| icons::paint(ui, icon, at, 16.0, p.muted)) {
                     self.section = section;

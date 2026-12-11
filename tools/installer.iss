@@ -27,11 +27,13 @@ UninstallDisplayIcon={app}\codecraft.exe
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
+; CodeCraft closes itself before its updater runs this silently. Whatever is still open gets closed.
 CloseApplications=yes
 RestartApplications=no
 
 [Tasks]
-Name: desktopicon; Description: "Put an icon on the desktop"; Flags: unchecked
+Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: languages; Description: "Install error checking for all languages when CodeCraft first starts"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\codecraft.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -48,9 +50,26 @@ Type: files; Name: "{app}\codecraft.old-*.exe"
 
 [UninstallDelete]
 Type: files; Name: "{app}\codecraft.old-*.exe"
+Type: files; Name: "{app}\install-languages"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Uninstall\CodeCraft"; Flags: deletekey dontcreatekey
 
 [Run]
 Filename: "{app}\codecraft.exe"; Description: "Start CodeCraft"; Flags: nowait postinstall skipifsilent
+; The updater in CodeCraft passes /START=1 to have the new version start once it is installed.
+Filename: "{app}\codecraft.exe"; Flags: nowait; Check: StartAgain
+
+[Code]
+function StartAgain: Boolean;
+begin
+  Result := ExpandConstant('{param:start|0}') = '1';
+end;
+
+// Tells CodeCraft to press Install all on the Languages page. Not on the updater's silent installs, which
+// would otherwise ask for it again with every update, as Setup remembers ticked boxes.
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('languages') and not WizardSilent then
+    SaveStringToFile(ExpandConstant('{app}\install-languages'), '', False);
+end;

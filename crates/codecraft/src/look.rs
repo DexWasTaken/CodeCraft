@@ -227,6 +227,10 @@ pub struct Look {
     pub format_on_save: bool,
     /// Let ESLint and Ruff fix what they can then.
     pub fix_on_save: bool,
+    /// Ask GitHub once a day whether there is a newer CodeCraft.
+    pub check_updates: bool,
+    /// Download a newer CodeCraft by itself and install it when the last window closes.
+    pub install_updates: bool,
 }
 
 impl Default for Look {
@@ -239,6 +243,8 @@ impl Default for Look {
             indent_lines: true,
             format_on_save: false,
             fix_on_save: false,
+            check_updates: true,
+            install_updates: false,
         }
     }
 }
@@ -311,6 +317,8 @@ impl Look {
         look.indent_lines = find(&values, "indent_lines") != Some("false");
         look.format_on_save = find(&values, "format_on_save") == Some("true");
         look.fix_on_save = find(&values, "fix_on_save") == Some("true");
+        look.check_updates = find(&values, "check_updates") != Some("false");
+        look.install_updates = find(&values, "install_updates") == Some("true");
         look
     }
 
@@ -333,6 +341,8 @@ impl Look {
         text += &line("indent_lines", &self.indent_lines.to_string());
         text += &line("format_on_save", &self.format_on_save.to_string());
         text += &line("fix_on_save", &self.fix_on_save.to_string());
+        text += &line("check_updates", &self.check_updates.to_string());
+        text += &line("install_updates", &self.install_updates.to_string());
         write(&dir.join(SETTINGS), &text)
     }
 }

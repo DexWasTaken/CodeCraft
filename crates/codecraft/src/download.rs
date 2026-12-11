@@ -120,7 +120,7 @@ fn gone(error: std::io::Error) -> std::io::Result<()> {
 }
 
 /// A program of Windows itself, not one that is found on `PATH` or in the folder we are in.
-fn system(name: &str) -> PathBuf {
+pub fn system(name: &str) -> PathBuf {
     let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     root.join("System32").join(name)
 }
@@ -157,7 +157,7 @@ fn check(program: &Program, file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn hash(file: &Path) -> std::io::Result<String> {
+pub fn hash(file: &Path) -> std::io::Result<String> {
     let mut reader = std::fs::File::open(file)?;
     let mut sha = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];

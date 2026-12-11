@@ -289,6 +289,19 @@ fn tool_lines(ui: &mut Ui, p: &Palette, kind: Kind, status: &Status, shared: boo
     }
 }
 
+/// The setup leaves this file next to CodeCraft when "Install error checking for all languages" was ticked.
+const SETUP_ASKED: &str = "install-languages";
+
+/// The setup asked for every language to be installed. Says so once: the file goes away.
+pub fn asked_by_setup() -> bool {
+    let exe = std::env::current_exe().ok();
+    exe.as_deref().and_then(std::path::Path::parent).is_some_and(|dir| took(&dir.join(SETUP_ASKED)))
+}
+
+fn took(file: &std::path::Path) -> bool {
+    file.is_file() && std::fs::remove_file(file).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +372,13 @@ mod tests {
         let alone = groups(vec![(Kind::Python, Status::Installed { own: false, running: true })]);
         assert_eq!(summary_text(&alone[0]), "Installed, running");
         assert_eq!(main_move(&alone[0]), None, "not CodeCraft's own, so nothing to remove");
+    }
+
+    #[test]
+    fn the_setups_request_is_taken_once() {
+        let file = std::env::temp_dir().join(format!("codecraft-install-languages-{}", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        assert!(took(&file));
+        assert!(!took(&file));
     }
 }

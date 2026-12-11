@@ -68,6 +68,8 @@ mod timings;
 mod tips;
 mod tools;
 mod tree;
+mod update;
+mod updates;
 mod vcs;
 mod vscode;
 mod watch;
@@ -333,6 +335,7 @@ struct App {
     capture: Option<Capture>,
     script: Option<script::Script>,
     frames: timings::Frames,
+    updates: updates::Updates,
 }
 
 /// Developer capture: `CODECRAFT_CAPTURE=out.png` saves the window once it has settled, then quits.
@@ -383,6 +386,7 @@ impl App {
         let tree = tree::Node::root(&root);
         let watch = watch::Watch::new(&root, &cc.egui_ctx);
         let mut app = App {
+            updates: updates::Updates::load(store.dir(), &look),
             tools: tools::Tools::load(store.dir().map(Path::to_path_buf)),
             dock: dock::Dock::default(),
             folders,
@@ -855,6 +859,7 @@ impl App {
             self.close_all(close, ctx);
         } else {
             self.next_root = None;
+            self.updates.restart = false;
         }
         ctx.request_repaint();
     }
@@ -1063,6 +1068,7 @@ impl App {
                 | Command::ReloadPacks
                 | Command::SnippetsFolder
                 | Command::ImportTheme
+                | Command::CheckUpdates
                 | Command::ZoomIn
                 | Command::ZoomOut
                 | Command::ZoomReset
@@ -1213,6 +1219,10 @@ impl App {
             }
             Command::EditorPage => self.open_page(welcome::Section::Editor),
             Command::Languages => self.open_page(welcome::Section::Languages),
+            Command::CheckUpdates => {
+                self.updates.check(true, ctx);
+                self.say("Checking for updates…");
+            }
             Command::ReloadPacks => self.reload_packs(),
             Command::ZoomIn => egui::gui_zoom::zoom_in(ctx),
             Command::ZoomOut => egui::gui_zoom::zoom_out(ctx),
@@ -1247,6 +1257,21 @@ impl App {
                 }
             }
         }
+    }
+
+    /// What Install all on the Languages page does, for the setup's "Install error checking for all languages".
+    fn install_all_languages(&mut self, ctx: &egui::Context) {
+        let missing: Vec<setup::Kind> = self
+            .servers
+            .status()
+            .filter(|(_, s)| matches!(s, servers::Status::Missing))
+            .map(|(k, _)| k)
+            .collect();
+        for kind in missing {
+            let saved = self.servers.answer(kind, servers::Answer::Install(kind), ctx);
+            self.languages_saved(saved);
+        }
+        self.pop("Installing error checking for all languages. Languages in the settings shows how far it is.");
     }
 
     fn languages_saved(&mut self, saved: std::io::Result<()>) {
@@ -1634,6 +1659,7 @@ impl App {
         use welcome::{Go, Section};
         let (p, radius) = (self.palette, self.radii().control);
         let mut go = None;
+        let mut update_now = false;
         egui::Panel::top("welcome-bar")
             .exact_size(32.0)
             .frame(Frame::new().fill(p.shell))
@@ -1654,6 +1680,7 @@ impl App {
                     ui.add_space(2.0);
                     ui.label(egui::RichText::new("CodeCraft").font(icons::semibold(14.0)).color(p.text));
                     ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION")).color(p.muted));
+                    update_now = self.updates.link(ui, &p);
                 });
                 ui.add_space(12.0);
                 egui::ScrollArea::vertical()
@@ -1678,6 +1705,7 @@ impl App {
             Section::Appearance => self.welcome.look.show(ui, &mut self.look, &p, self.store.dir()),
             Section::Editor => options::show(ui, &mut self.look, &p),
             Section::Languages => self.languages_page(ui),
+            Section::Updates => self.updates_page(ui),
             _ => {
                 Frame::new().inner_margin(Margin::symmetric(28, 22)).show(ui, |ui| {
                     // Fields and checkboxes are hard to see on this background without one.
@@ -1696,6 +1724,7 @@ impl App {
         if self.welcome.making() && !self.dialog_open() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             go = Some(Go::Back);
         }
+        self.updates.open |= update_now;
         match go {
             Some(Go::Command(command)) => self.run(command, ui.ctx()),
             Some(Go::Folder(folder)) => self.open_folder(folder, ui.ctx()),
@@ -1826,6 +1855,7 @@ impl App {
             || self.rename.as_ref().is_some_and(rename::Rename::is_open)
             || self.pending_close.is_some()
             || self.ending.is_some()
+            || self.updates.open
             || self.tabs.iter().any(|t| t.conflict.is_some())
     }
 
@@ -2040,6 +2070,28 @@ impl App {
             Close::Tab(i) => self.close_now(i),
             Close::Folder | Close::Window => self.end_all(pending, ctx),
         }
+        if !go {
+            self.updates.restart = false;
+        }
+    }
+
+    /// The dialog of an update. Restarting into it saves the files and closes the window, which starts the
+    /// installer.
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        let p = self.palette;
+        if !self.updates.dialog(ctx, &p, self.radii().popup) || !self.updates.begin_restart() {
+            return;
+        }
+        if !self.save_all(ctx) {
+            self.updates.restart = false;
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn updates_page(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        self.updates.page(ui, &mut self.look, &p);
     }
 
     fn change(&self, path: &Path) -> Option<Change> {
@@ -2136,6 +2188,8 @@ impl eframe::App for App {
         self.keep_breakpoints();
         self.runs.end();
         self.debugs.end();
+        // Last, as the installer closes what is left of CodeCraft.
+        self.updates.finish(&self.look);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -2196,6 +2250,12 @@ impl eframe::App for App {
         if !self.fresh {
             self.index.start();
             self.tick_servers(ui.ctx());
+            if let Some(say) = self.updates.tick(&self.look, ui.ctx()) {
+                self.pop(say);
+            }
+        }
+        if self.fresh && languages::asked_by_setup() {
+            self.install_all_languages(ui.ctx());
         }
         if std::mem::take(&mut self.fresh) {
             ui.ctx().request_repaint();
@@ -2211,11 +2271,13 @@ impl eframe::App for App {
         let square = self.look.corners.joined();
         ui.painter().rect_filled(ui.max_rect(), 0.0, p.shell);
 
+        self.updates.updated_note(ui, &p);
         if self.at_welcome() {
             self.welcome(ui);
             self.ending_dialog(ui.ctx());
             self.close_dialog(ui.ctx());
             self.conflict_dialog(ui.ctx());
+            self.update_dialog(ui.ctx());
             return;
         }
         egui::Panel::top("toolbar")
@@ -2247,6 +2309,7 @@ impl eframe::App for App {
         self.running_dialog(ui.ctx());
         self.close_dialog(ui.ctx());
         self.conflict_dialog(ui.ctx());
+        self.update_dialog(ui.ctx());
     }
 }
 
@@ -2385,6 +2448,11 @@ impl App {
                 ui.add_space(4.0);
                 if icons::icon_button(ui, &p, r, 30.0, Icon::Gear, "Settings", Tone::Normal).clicked() {
                     self.open_page(self.page_at);
+                }
+                if self.updates.offered() {
+                    let style = self.widget_style(28.0);
+                    self.updates.button(ui, &p, style);
+                    ui.add_space(2.0);
                 }
                 let tip = commands::tip("Find anything", Command::FindAnything);
                 if icons::icon_button(ui, &p, r, 30.0, Icon::Search, &tip, Tone::Normal).clicked() {
@@ -2915,6 +2983,7 @@ impl App {
                         ("Appearance", Section::Appearance),
                         ("Editor", Section::Editor),
                         ("Languages", Section::Languages),
+                        ("Updates", Section::Updates),
                     ] {
                         let fill = if self.page_at == at { p.select } else { p.panel };
                         let button = ui.add(appearance::plain_button(&p, name).fill(fill));
@@ -2927,6 +2996,7 @@ impl App {
             });
         match self.page_at {
             Section::Languages => self.languages_page(ui),
+            Section::Updates => self.updates_page(ui),
             Section::Editor => options::show(ui, &mut self.look, &p),
             _ => {
                 if let Some(page) = &mut self.page {
