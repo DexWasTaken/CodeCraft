@@ -1,17 +1,16 @@
-## New in 0.3.0
+## New in 0.3.1
 
-- **Project tree:** new files and folders, rename, delete to the Recycle Bin, cut, copy, paste and drag. Shift+click and Ctrl+click pick several. Open tabs follow a new name or place.
-- **Tests:** pytest, Vitest and Jest, with a run icon next to each test and results as they come in.
-- **Debugger for Python (early):** breakpoints, stepping, the calls, variables and a console.
-- **Pictures and sound** open in a tab: PNG, JPEG, GIF and MP3.
-- **Looks:** pick the code font, its size, line height and ligatures, and a new theme, Frosted.
-- **Safer:** a pull stops before it overwrites files that aren't in Git, and closing asks first when something still runs.
+- **Updates:** CodeCraft checks for a newer version once a day. **Update CodeCraft** in the top bar shows what is new, and installs it and starts again. **Updates** in the settings can also install them by themselves when you close CodeCraft.
+- **Language packs:** YAML, Go, C and C++ and Shell, each with its server, formatter and linter installed in one click. **Install all** installs every language at once, and the setup can do it for you.
+- **Your own snippets,** in the format of VS Code's snippet files. Ctrl+J lists them.
+- **Import a VS Code theme** from its `.json` file.
+- **Looks:** a new fox icon, icons for files and folders, and one top bar that is also the title bar.
 
 ## Install
 
 CodeCraft for Windows 10 (version 1809 or newer) and Windows 11, 64-bit.
 
-Download the setup file below and run it. It installs for your own user, without admin rights, and updates an older version. Uninstalling keeps your settings in `%APPDATA%\CodeCraft`.
+Download the setup file below and run it. It installs for your own user, without admin rights, and updates an older version. From 0.3.1 on, CodeCraft updates itself; 0.3.0 and older need this setup file once. Uninstalling keeps your settings in `%APPDATA%\CodeCraft`.
 
 The installer isn't signed, so Windows may warn about an unknown publisher: choose **More info**, then **Run anyway**.
 
