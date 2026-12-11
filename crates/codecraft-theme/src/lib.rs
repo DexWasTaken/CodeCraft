@@ -5,7 +5,7 @@ mod presets;
 
 use egui::{Color32, CornerRadius, Shadow, Stroke};
 
-pub use presets::{DARK, TEXT_COLORS, THEMES, TextColors};
+pub use presets::{DARK, LIGHT, TEXT_COLORS, THEMES, TextColors};
 
 /// How round things are, in points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

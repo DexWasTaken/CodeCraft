@@ -20,6 +20,7 @@ use crate::icons;
 use crate::index::{self, Index};
 use crate::servers::Servers;
 use crate::setup::Kind;
+use crate::snippets::{self, is_snippet};
 use crate::words::{self, part};
 
 /// A server that takes longer than this is helped out with the names we know ourselves.
@@ -91,6 +92,10 @@ struct Open {
     /// Items the server told more about, by place in the list, and the one it was asked about.
     more: HashMap<usize, Item>,
     asking: Option<(u64, usize)>,
+    /// The snippets that go in every list here.
+    snippets: Vec<Item>,
+    /// Only those: no server or index is asked.
+    only_snippets: bool,
 }
 
 #[derive(Default)]
@@ -166,6 +171,19 @@ impl Complete {
         }
     }
 
+    /// The user wants a list of only the snippets.
+    pub fn request_snippets(&mut self, doc: &Doc) {
+        self.close();
+        let Some(path) = doc.path().filter(|_| doc.sel.is_empty()) else { return };
+        let mut open = Open::new(doc, path.to_path_buf(), true);
+        open.only_snippets = true;
+        open.snippets = snippets::for_lang(doc.lang_at_caret());
+        let typed = open.typed.clone();
+        open.set(List { typed, ..List::default() });
+        open.sift(doc);
+        self.open = Some(open);
+    }
+
     /// A character was typed into `doc`.
     pub fn typed(&mut self, doc: &Doc, c: char) {
         self.refresh(doc);
@@ -201,7 +219,7 @@ impl Complete {
             if let Some(late) = open.late.take() {
                 open.set(late);
             }
-            if open.list.as_ref().is_some_and(|l| l.is_old(&open.typed)) {
+            if !open.only_snippets && open.list.as_ref().is_some_and(|l| l.is_old(&open.typed)) {
                 self.ask = Some(Ask(None));
             }
         }
@@ -400,6 +418,7 @@ impl Complete {
         }
         if known.is_none()
             && extra.is_empty()
+            && !is_snippet(item)
             && let Some(kind) = list.server
         {
             self.need = Some((kind, item.clone(), open.path, open.line));
@@ -470,6 +489,9 @@ impl List {
 impl Open {
     fn new(doc: &Doc, path: PathBuf, asked: bool) -> Open {
         let (line, col, before, typed) = name_start(doc);
+        // Not after a dot, where a member goes.
+        let member = before.ends_with('.') || before.ends_with("::") || before.ends_with("->");
+        let snippets = if member { Vec::new() } else { snippets::for_lang(doc.lang_at_caret()) };
         Open {
             path,
             line,
@@ -492,6 +514,8 @@ impl Open {
             width: MIN_W,
             more: HashMap::new(),
             asking: None,
+            snippets,
+            only_snippets: false,
         }
     }
 
@@ -530,7 +554,8 @@ impl Open {
     }
 
     /// Take a new list. A name the user went to stays picked.
-    fn set(&mut self, list: List) {
+    fn set(&mut self, mut list: List) {
+        list.items.extend(self.snippets.iter().cloned());
         let picked = self.picked_item().filter(|_| self.moved).map(|i| i.label.clone());
         let same = picked.and_then(|label| list.items.iter().position(|i| i.label == label));
         self.hits = same.map(|item| Hit { item, marks: Vec::new() }).into_iter().collect();
@@ -573,7 +598,8 @@ impl Open {
             return ctx.request_repaint_after(left);
         }
         let Some(item) = self.picked_item() else { return };
-        match servers.resolve(kind, item) {
+        let asked = if is_snippet(item) { None } else { servers.resolve(kind, item) };
+        match asked {
             Some(id) => self.asking = Some((id, at)),
             // This is all there is.
             None => {
@@ -596,6 +622,10 @@ impl Open {
         for (i, item) in list.items.iter().enumerate() {
             // Servers put every word of the file in there.
             if in_string && item.kind == ItemKind::Text && list.server.is_some() {
+                continue;
+            }
+            // A list that opened by itself, before a letter, has no snippets.
+            if is_snippet(item) && self.typed.is_empty() && !self.asked {
                 continue;
             }
             let typed = match &item.range {
@@ -974,5 +1004,72 @@ mod tests {
         let items = &open.list.as_ref().unwrap().items;
         let labels: Vec<&str> = open.hits.iter().map(|h| items[h.item].label.as_str()).collect();
         assert_eq!(labels, ["userA", "userB", "User", "getUser"]);
+    }
+
+    fn snippet(prefix: &str, body: &str) -> Item {
+        Item {
+            sort: format!("~{prefix}"),
+            text: body.into(),
+            snippet: true,
+            ..named(prefix, ItemKind::Snippet)
+        }
+    }
+
+    /// The list with `snippets` in it.
+    fn with_snippets(doc: &Doc, items: Vec<Item>, snippets: Vec<Item>, asked: bool) -> Open {
+        let mut open = Open::new(doc, PathBuf::new(), asked);
+        open.snippets = snippets;
+        open.set(List {
+            items,
+            typed: open.typed.clone(),
+            ..List::default()
+        });
+        open.sift(doc);
+        open
+    }
+
+    fn labels(open: &Open) -> Vec<&str> {
+        let items = open.list.as_ref().map_or(&[][..], |l| &l.items);
+        open.hits.iter().map(|h| items[h.item].label.as_str()).collect()
+    }
+
+    #[test]
+    fn snippets_come_after_names_that_fit_as_well() {
+        let doc = doc("a.ts", "fo|");
+        let open = with_snippets(&doc, vec![named("foo", ItemKind::Variable)], vec![snippet("fori", "for")], false);
+        assert_eq!(labels(&open), ["foo", "fori"]);
+    }
+
+    #[test]
+    fn a_list_that_opened_by_itself_has_no_snippets_before_a_letter() {
+        let doc = doc("a.ts", "x = |");
+        let items = || vec![named("foo", ItemKind::Variable)];
+        assert_eq!(labels(&with_snippets(&doc, items(), vec![snippet("fori", "for")], false)), ["foo"]);
+        assert_eq!(labels(&with_snippets(&doc, items(), vec![snippet("fori", "for")], true)), ["foo", "fori"]);
+    }
+
+    #[test]
+    fn a_snippet_goes_in_with_its_places_and_the_name_of_the_file() {
+        let mut doc = doc("a.ts", "  fo|");
+        doc.buffer.set_path("src/a.ts");
+        let item = snippet("fori", "if ${1:x} {\n// $TM_FILENAME_BASE$0\n}");
+        let mut list = Complete {
+            open: Some(with_snippets(&doc, Vec::new(), vec![item], false)),
+            ..Complete::default()
+        };
+        assert_eq!(list.accept(&mut doc, false, None), None);
+        assert_eq!(state(&doc), "  if x| {\n  // a\n  }");
+    }
+
+    #[test]
+    fn ctrl_j_lists_only_the_snippets_of_the_language() {
+        crate::packs::load(None);
+        let mut doc = doc("a.go", "|");
+        doc.buffer.set_path("a.go");
+        let mut list = Complete::default();
+        list.request_snippets(&doc);
+        let open = list.open.as_ref();
+        assert!(list.is_open());
+        assert_eq!(open.map(labels), Some(vec!["fori", "forr", "iferr", "main", "test"]));
     }
 }

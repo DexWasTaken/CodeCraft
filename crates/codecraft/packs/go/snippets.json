@@ -1,0 +1,27 @@
+{
+  "Check the error": {
+    "prefix": "iferr",
+    "body": ["if err != nil {", "\treturn ${1:err}", "}"],
+    "description": "Return the error when there is one"
+  },
+  "Main package": {
+    "prefix": "main",
+    "body": ["package main", "", "func main() {", "\t$0", "}"],
+    "description": "A program with a main function"
+  },
+  "Loop with a counter": {
+    "prefix": "fori",
+    "body": ["for ${1:i} := 0; $1 < ${2:n}; $1++ {", "\t$0", "}"],
+    "description": "A for loop that counts"
+  },
+  "Loop over a range": {
+    "prefix": "forr",
+    "body": ["for ${1:_}, ${2:v} := range ${3:list} {", "\t$0", "}"],
+    "description": "A for loop over a slice, map or channel"
+  },
+  "Test": {
+    "prefix": "test",
+    "body": ["func Test${1:Name}(t *testing.T) {", "\t$0", "}"],
+    "description": "A test function"
+  }
+}

@@ -96,7 +96,12 @@ impl<T: Colors> Choice<T> {
 
     /// Add a set of the user's own, named after `from`, and switch to it.
     pub fn add(&mut self, from: &str, colors: T) {
-        let name = self.free_name(&format!("My {}", from.trim_start_matches("My ")));
+        self.add_named(&format!("My {}", from.trim_start_matches("My ")), colors);
+    }
+
+    /// Add a set of the user's own called `name`, with a number after it when that is taken, and switch to it.
+    pub fn add_named(&mut self, name: &str, colors: T) {
+        let name = self.free_name(&tidy(name));
         let slug: String = name
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
@@ -114,7 +119,7 @@ impl<T: Colors> Choice<T> {
 
     /// Rename the one in use when it is the user's own.
     pub fn rename(&mut self, name: &str) {
-        let name: String = name.chars().filter(|c| !c.is_control() && !matches!(c, '"' | '\\')).take(40).collect();
+        let name = tidy(name);
         let name = name.trim();
         if name.is_empty() || name == self.name {
             return;
@@ -201,6 +206,12 @@ impl<T: Colors> Choice<T> {
         }
         Ok(())
     }
+}
+
+/// A name that fits in a settings file: no quotes, backslashes or control characters, at most 40 letters.
+fn tidy(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control() && !matches!(c, '"' | '\\')).take(40).collect();
+    name.trim().to_owned()
 }
 
 /// Everything that is saved.

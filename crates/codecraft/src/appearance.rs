@@ -12,7 +12,7 @@ use egui::{Color32, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Te
 use crate::fonts::{self, Code, List};
 use crate::icons::Icon;
 use crate::look::{Choice, Colors, Look, MATCH_THEME, hex, parse_hex};
-use crate::{editor, icons, options};
+use crate::{editor, icons, options, vscode};
 
 const PREVIEW_W: f32 = 400.0;
 /// Below this width the preview goes above the settings.
@@ -41,6 +41,8 @@ pub struct Page {
     theme: Editing,
     text: Editing,
     fonts: List,
+    /// What the last imported theme left out, or why it couldn't be imported.
+    imported: Option<(String, Vec<String>)>,
 }
 
 impl Default for Page {
@@ -49,9 +51,13 @@ impl Default for Page {
         let parsed = Parsed::new(Lang::TypeScript, &rope);
         Page {
             sample: parsed.map(|p| p.runs(&rope, 0..SAMPLE.len())).unwrap_or_default(),
-            theme: Editing::default(),
+            theme: Editing {
+                imports: true,
+                ..Editing::default()
+            },
             text: Editing::default(),
             fonts: List::default(),
+            imported: None,
         }
     }
 }
@@ -94,7 +100,11 @@ impl Page {
                 let pick = theme_cards(ui, look, p);
                 self.theme.pick(&mut look.theme, pick);
                 let (from, colors) = (look.theme.name.clone(), look.palette());
+                self.imported(ui, p);
                 self.theme.show(ui, p, &mut look.theme, &from, colors, dir);
+                if std::mem::take(&mut self.theme.import) {
+                    self.import(look);
+                }
                 section(ui, p, "Text colours", "Colours for code. Any set goes with any theme.");
                 let pick = text_cards(ui, look, p);
                 self.text.pick(&mut look.text, pick);
@@ -105,6 +115,37 @@ impl Page {
                 ui.add_space(24.0);
             });
         });
+    }
+
+    /// Pick a VS Code theme file and make it a theme and a set of text colours of the user's own.
+    pub fn import(&mut self, look: &mut Look) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Import a VS Code theme")
+            .add_filter("VS Code theme", &["json"])
+            .pick_file();
+        let Some(path) = picked else { return };
+        let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        match vscode::import_file(&path) {
+            Ok(theme) => {
+                self.theme.finish(&mut look.theme);
+                self.text.finish(&mut look.text);
+                look.theme.add_named(&theme.name, theme.theme);
+                look.text.add_named(&theme.name, theme.theme.syntax);
+                let title = format!("Imported {file} as the theme and text colours “{}”.", look.theme.name);
+                self.imported = Some((title, theme.notes));
+            }
+            Err(why) => self.imported = Some((format!("{file} wasn't imported."), vec![why])),
+        }
+    }
+
+    /// What the last import of a theme left out.
+    fn imported(&self, ui: &mut Ui, p: &Palette) {
+        let Some((title, notes)) = &self.imported else { return };
+        ui.add_space(12.0);
+        ui.label(RichText::new(title).color(p.text));
+        for note in notes {
+            ui.add(egui::Label::new(RichText::new(format!("• {note}")).color(p.muted)).wrap());
+        }
     }
 
     /// The first `lines` lines of the sample.
@@ -141,6 +182,10 @@ struct Editing {
     name: Option<String>,
     /// The delete button was clicked once.
     confirm: bool,
+    /// Offers to import a VS Code theme.
+    imports: bool,
+    /// That was clicked.
+    import: bool,
 }
 
 impl Editing {
@@ -170,6 +215,11 @@ impl Editing {
             if button(ui, p, "Make my own from this").clicked() {
                 self.finish(choice);
                 choice.add(from, colors);
+            }
+            let hint = "The theme's .json file, not the extension";
+            if self.imports && button(ui, p, "Import a VS Code theme…").on_hover_text(hint).clicked() {
+                self.finish(choice);
+                self.import = true;
             }
             let Some(own) = choice.current() else { return };
             let mut name = self.name.take().unwrap_or_else(|| own.name.clone());

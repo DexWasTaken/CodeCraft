@@ -209,8 +209,8 @@ pub struct Doc {
     pub sel: Selection,
     /// More carets, oldest first. `sel` is the newest.
     pub more: Vec<Selection>,
-    /// Where Tab goes next in what was completed, and all of that.
-    stops: Vec<Range<usize>>,
+    /// Where Tab goes next in what was completed, each place with its copies, and all of that.
+    stops: Vec<Vec<Range<usize>>>,
     template: Range<usize>,
     /// "Select next occurrence" started from a bare caret, so it looks for whole words.
     word: bool,
@@ -718,7 +718,7 @@ impl Doc {
         self.move_problems(&edits);
         for edit in &edits {
             self.template = edit.moved(self.template.start, false)..edit.moved(self.template.end, true);
-            for stop in &mut self.stops {
+            for stop in self.stops.iter_mut().flatten() {
                 *stop = edit.moved(stop.start, true)..edit.moved(stop.end, true);
             }
         }
@@ -1163,7 +1163,8 @@ impl Doc {
         let text = text.replace("\r\n", "\n").replace('\t', &self.indent_unit);
         let text = text.replace('\n', &format!("{}{indent}", self.buffer.line_ending()));
         let made = if snippet {
-            Snippet::parse(&text)
+            let (path, lang) = (self.path(), self.lang_at_caret());
+            Snippet::parse_with(&text, &|name| crate::snippets::value(name, path, lang, line))
         } else {
             Snippet { text, stops: Vec::new() }
         };
@@ -1196,7 +1197,7 @@ impl Doc {
             result = result.and_then(|()| self.buffer.replace(at.clone(), text, EditKind::Other, caret, caret));
         }
         let len = made.text.chars().count();
-        let stop = made.stops.first().filter(|_| !finish).cloned().unwrap_or(len..len);
+        let first = made.stops.first().filter(|_| !finish);
         // Where each name ended up, by caret.
         let mut starts = Vec::new();
         let mut shift = 0isize;
@@ -1205,7 +1206,15 @@ impl Doc {
             shift += text.chars().count() as isize - at.len() as isize;
         }
         starts.sort_unstable();
-        let sels: Vec<Selection> = starts.iter().map(|s| Selection::new(s.1 + stop.start, s.1 + stop.end)).collect();
+        // With one caret, every copy of the first place gets one.
+        let one = starts.len() == 1;
+        let copies = first.map_or(&[][..], |c| if one { c } else { &c[..1] });
+        let places = |at: usize| copies.iter().map(move |r| Selection::new(at + r.start, at + r.end));
+        let sels: Vec<Selection> = if copies.is_empty() {
+            starts.iter().map(|s| Selection::caret(s.1 + len)).collect()
+        } else {
+            starts.iter().flat_map(|s| places(s.1)).collect()
+        };
         self.set_carets(&sels);
         self.buffer.finish(&sels);
         self.buffer.seal();
@@ -1216,8 +1225,8 @@ impl Doc {
             self.stops.clear();
             self.template = start..start + len;
         }
-        if !finish && self.more.is_empty() {
-            let next = made.stops.iter().skip(1).map(|s| start + s.start..start + s.end);
+        if !finish && one {
+            let next = made.stops.iter().skip(1).map(|c| c.iter().map(|s| start + s.start..start + s.end).collect());
             self.stops.splice(0..0, next);
         }
         result.err().map(|e| e.to_string())
@@ -1250,7 +1259,8 @@ impl Doc {
     /// Go to the next place in what was completed. Not from the start of a line, where Tab indents.
     fn next_stop(&mut self) -> bool {
         let at = self.sel.range();
-        if self.stops.is_empty() || !self.more.is_empty() || at.start < self.template.start || at.end > self.template.end {
+        let outside = |s: &Selection| s.range().start < self.template.start || s.range().end > self.template.end;
+        if self.stops.is_empty() || self.carets().iter().any(outside) {
             self.stops.clear();
             return false;
         }
@@ -1259,7 +1269,8 @@ impl Doc {
             return false;
         }
         let stop = self.stops.remove(0);
-        self.sel = Selection::new(stop.start, stop.end);
+        let sels: Vec<Selection> = stop.iter().map(|r| Selection::new(r.start, r.end)).collect();
+        self.set_carets(&sels);
         self.buffer.seal();
         self.after_move(false);
         true
@@ -2677,6 +2688,21 @@ mod tests {
         assert_eq!(doc.states[3], syntax::State::Normal);
         assert!(doc.breakpoints.contains(&4), "a breakpoint below moves down with its line");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn typing_in_a_place_of_a_snippet_types_in_its_copies_and_tab_goes_on() {
+        let mut doc = doc("a.go", "fo");
+        doc.sel = Selection::caret(2);
+        let error = doc.insert_name(0..2, "for ${1:i} := 0; $1 < ${2:n}; $1++ {$0}", true, &[], false);
+        assert_eq!(error, None);
+        assert_eq!(doc.carets().len(), 3);
+        doc.edit(|b, s, _| ops::type_text(b, s, "k"));
+        assert_eq!(doc.buffer.text(), "for k := 0; k < n; k++ {}");
+        assert!(doc.next_stop());
+        assert_eq!((doc.carets().len(), doc.sel.range()), (1, 16..17));
+        assert!(doc.next_stop());
+        assert_eq!(doc.sel.range(), 24..24);
     }
 
     fn doc(name: &str, text: &str) -> Doc {

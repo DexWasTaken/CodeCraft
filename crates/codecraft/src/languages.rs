@@ -45,9 +45,15 @@ pub fn show(ui: &mut Ui, p: &Palette, servers: &Servers, folder: &str, radius: u
                 group_card(ui, p, radius, &rows, &mut picked);
             }
             let grammars = codecraft_syntax::grammar_problems();
-            if !crate::packs::broken().is_empty() || !grammars.is_empty() {
-                section(ui, p, "Packs with problems", "Language packs that were skipped, or whose grammar can't be used.");
-                let skipped = crate::packs::broken().iter().map(|pack| (pack.folder.as_str(), pack.why.as_str()));
+            let snippets = crate::snippets::broken();
+            if !crate::packs::broken().is_empty() || !grammars.is_empty() || !snippets.is_empty() {
+                section(
+                    ui,
+                    p,
+                    "Packs and snippets with problems",
+                    "Language packs that were skipped, grammars that can't be used, and files of snippets with mistakes.",
+                );
+                let skipped = crate::packs::broken().iter().chain(&snippets).map(|pack| (pack.folder.as_str(), pack.why.as_str()));
                 for (name, why) in skipped.chain(grammars.iter().map(|(name, why)| (*name, why.as_str()))) {
                     card(ui, p, radius, |ui| {
                         ui.label(RichText::new(name).font(icons::semibold(14.0)).color(p.text));

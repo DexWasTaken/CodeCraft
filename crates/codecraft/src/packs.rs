@@ -49,6 +49,7 @@ const BUILT_IN: &[Bundled] = &[
             ("grammar.wasm", include_bytes!("../packs/go/grammar.wasm")),
             ("highlights.scm", include_bytes!("../packs/go/highlights.scm")),
             ("outline.scm", include_bytes!("../packs/go/outline.scm")),
+            ("snippets.json", include_bytes!("../packs/go/snippets.json")),
         ],
     },
     Bundled {
@@ -100,11 +101,14 @@ const MAX_QUERY: u64 = 256 * 1024;
 const HIGHLIGHTS: &str = "highlights.scm";
 const OUTLINE: &str = "outline.scm";
 const MAX_SERVERS: usize = 4;
+const MAX_SNIPPETS: u64 = 1024 * 1024;
 
 pub struct Pack {
     pub lang: Lang,
     /// What its own icon is known as, and the picture.
     pub icon: Option<(&'static str, &'static [u8])>,
+    /// The text of its snippets file.
+    pub snippets: Option<String>,
 }
 
 /// What a program of a pack is for.
@@ -247,6 +251,15 @@ pub fn has_server(lang: Lang) -> bool {
     tool_for(lang, Role::Server).is_some()
 }
 
+pub fn packs() -> &'static [Pack] {
+    &loaded().packs
+}
+
+/// The languages of the packs, with what is in their snippets files.
+pub fn snippets() -> impl Iterator<Item = (Lang, &'static str)> {
+    loaded().packs.iter().filter_map(|p| Some((p.lang, p.snippets.as_deref()?)))
+}
+
 /// The icon that the pack of a language brings.
 pub fn icon(lang: Lang) -> Option<(&'static str, &'static [u8])> {
     loaded().packs.iter().find(|p| p.lang == lang)?.icon
@@ -269,6 +282,9 @@ struct Definition {
     grammar: Option<GrammarSpec>,
     /// The files of the grammar, once they are read.
     grammar_files: Option<GrammarFiles>,
+    /// The name of its snippets file, and then what is in it.
+    snippets: Option<String>,
+    snippets_text: Option<String>,
     /// Never read from `pack.json`.
     installs: Installable,
 }
@@ -351,6 +367,7 @@ fn bundled_pack(bundled: &Bundled) -> Result<Definition, String> {
     pack.installs = bundled.installs;
     let find = |name: &str, _: u64| Ok(bundled.files.iter().find(|f| f.0 == name).map(|f| f.1.to_vec()));
     pack.read_grammar(find)?;
+    pack.read_snippets(find)?;
     Ok(pack)
 }
 
@@ -394,6 +411,7 @@ fn read(folder: &Path) -> Result<Found, String> {
     // Notepad may put a mark at the start.
     let mut pack = parse(text.trim_start_matches('\u{feff}'))?;
     pack.read_grammar(|name, max| bytes(&folder.join(name), max))?;
+    pack.read_snippets(|name, max| bytes(&folder.join(name), max))?;
     Ok((pack, bytes(&folder.join(ICON), MAX_ICON)?))
 }
 
@@ -408,6 +426,15 @@ fn bytes(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
 }
 
 impl Definition {
+    /// Read the snippets file it names with `read`, as for the grammar.
+    fn read_snippets(&mut self, read: impl Fn(&str, u64) -> Result<Option<Vec<u8>>, String>) -> Result<(), String> {
+        let Some(file) = &self.snippets else { return Ok(()) };
+        let bytes = read(file, MAX_SNIPPETS)?.ok_or_else(|| format!("There is no {file} in it."))?;
+        let text = String::from_utf8(bytes).map_err(|_| format!("{file} isn't UTF-8 text."))?;
+        self.snippets_text = Some(text);
+        Ok(())
+    }
+
     /// Read the files of the grammar with `read`, which gives a file of at most so many bytes, or nothing.
     fn read_grammar(&mut self, read: impl Fn(&str, u64) -> Result<Option<Vec<u8>>, String>) -> Result<(), String> {
         let Some(spec) = &self.grammar else { return Ok(()) };
@@ -470,6 +497,8 @@ fn parse(text: &str) -> Result<Definition, String> {
         linter: one("linter")?,
         grammar: parse_grammar(&all, &name)?,
         grammar_files: None,
+        snippets: file_name(&all, "snippets")?,
+        snippets_text: None,
         name,
         extensions,
         files,
@@ -618,7 +647,11 @@ fn add(loaded: &mut Loaded, lang: Lang, pack: Definition, icon: Option<Vec<u8>>)
         let svg: &'static [u8] = svg.leak();
         (uri(svg), svg)
     });
-    loaded.packs.push(Pack { lang, icon });
+    loaded.packs.push(Pack {
+        lang,
+        icon,
+        snippets: pack.snippets_text,
+    });
     let formatter = pack.formatter.map(|p| (Role::Formatter, p));
     let servers = pack.servers.into_iter().map(|p| (Role::Server, p));
     let linter = pack.linter.map(|p| (Role::Linter, p));

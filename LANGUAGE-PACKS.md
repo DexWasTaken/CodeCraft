@@ -1,6 +1,6 @@
 # Language packs plan (M11)
 
-**Parts 1, 2 and 3 are built.** Part 4 isn't there yet. The servers of YAML, Shell (npm) and Go (`go install`, at a fixed version) install in one click, and so do clangd, shfmt, shellcheck, clang-format and Go with gofmt, downloaded with a pinned size and SHA-256 (`download.rs`, Windows only). Installing gopls downloads Go first when there is none. The Languages page shows one row for each language, and one Install or Remove for its server, formatter and linter together; so does the Install button in the bar above a file.
+**All four parts are built.** The servers of YAML, Shell (npm) and Go (`go install`, at a fixed version) install in one click, and so do clangd, shfmt, shellcheck, clang-format and Go with gofmt, downloaded with a pinned size and SHA-256 (`download.rs`, Windows only). Installing gopls downloads Go first when there is none. The Languages page shows one row for each language, and one Install or Remove for its server, formatter and linter together; so does the Install button in the bar above a file.
 
 Goal: anyone can add a language to CodeCraft with a small folder, without changing CodeCraft.
 
@@ -106,11 +106,18 @@ What was built, on that result:
 - Memory: about 4 MB for the runtime, and about 1 MB for each open file with a grammar.
 - Not done: a time limit for a grammar that never ends, and a Rust grammar loaded once for all files.
 
-### Part 4: yours to share
+### Part 4: yours to share (done)
 
 Your own snippets, importing VS Code themes, a guide for making packs and contributing, automatic checks for every change, and a list of small first tasks.
 
-Debug adapters in packs wait for the debugger.
+What was built:
+
+- **Snippets** in the format of VS Code's snippet files, from `snippets` in the settings folder (`python.json`, `all.json`, or `.code-snippets` files that name their languages) and from a pack that names a file in `"snippets"`. Go comes with a few. They are in the completion list after the names that fit as well, and Ctrl+J lists only them. A place used more than once gets what is typed in all of its copies, as several carets. Variables for the file, the line and the comment marks are filled in. A file with mistakes is listed on the Languages page.
+- **Importing a VS Code theme** from its `.json` file, and the files next to it that it includes, as a theme and a set of text colours of the user's own. Window colours come from `colors`, text colours from the scopes of `tokenColors` that fit CodeCraft's nine kinds best. What is missing is worked out from the other colours, or taken from Dark or Light, and a list on the Appearance page says what that was and what couldn't be used.
+- **[CONTRIBUTING.md](CONTRIBUTING.md):** building, the checks, how the code is written, the safety rules, making a pack step by step, snippets, themes, and ten small first tasks.
+- **Checks on GitHub** (`.github/workflows/checks.yml`): formatting, clippy and the tests on Windows, for every push to main and every pull request.
+
+Not done: variables for the date and time, which need the local time zone, and the clipboard. Debug adapters in packs wait for the debugger.
 
 ## What can go wrong
 

@@ -36,6 +36,7 @@ mod guides;
 mod history;
 mod icons;
 mod index;
+mod jsonc;
 mod languages;
 mod launch;
 mod layout;
@@ -59,6 +60,7 @@ mod setup;
 mod setups;
 mod shells;
 mod snippet;
+mod snippets;
 mod start;
 mod terminal;
 mod testing;
@@ -67,6 +69,7 @@ mod tips;
 mod tools;
 mod tree;
 mod vcs;
+mod vscode;
 mod watch;
 mod welcome;
 mod words;
@@ -325,6 +328,8 @@ struct App {
     error: Option<String>,
     /// Something to know that isn't an error, and since when it shows.
     note: Option<(String, Instant)>,
+    /// A message in a popup at the bottom of the window, and since when.
+    popup: Option<(String, Instant)>,
     capture: Option<Capture>,
     script: Option<script::Script>,
     frames: timings::Frames,
@@ -347,6 +352,7 @@ impl App {
         let (store, look) = look::Store::open();
         // Before anything looks at what language a file is in.
         packs::load(store.dir());
+        snippets::load(store.dir());
         let folders = recent::Recent::load(store.dir().map(Path::to_path_buf));
         let (root, file) = match start {
             Start::Last => (folders.last.clone().filter(|f| f.is_dir()).unwrap_or_default(), None),
@@ -406,6 +412,7 @@ impl App {
             double_shift: commands::DoubleShift::default(),
             find_now: false,
             note: None,
+            popup: None,
             root,
             tree,
             tabs: Vec::new(),
@@ -556,6 +563,38 @@ impl App {
         self.note = Some((note.into(), Instant::now()));
     }
 
+    /// Show a message in a popup that is hard to miss.
+    fn pop(&mut self, note: impl Into<String>) {
+        self.popup = Some((note.into(), Instant::now()));
+    }
+
+    /// The popup, low in the middle of the window, until it times out or is clicked.
+    fn show_popup(&mut self, ui: &Ui) {
+        let Some((note, since)) = &self.popup else { return };
+        let left = NOTE_TIME.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            self.popup = None;
+            return;
+        }
+        ui.ctx().request_repaint_after(left);
+        let p = self.palette;
+        let at = ui.ctx().content_rect().center_bottom() - egui::vec2(0.0, 48.0);
+        let frame = egui::Frame::popup(ui.style())
+            .fill(p.raised)
+            .stroke(egui::Stroke::new(1.0, p.indicator))
+            .inner_margin(egui::Margin::symmetric(16, 12));
+        let shown = egui::Area::new(ui.scope_id().with("popup"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(at)
+            .sense(egui::Sense::click())
+            .constrain(true)
+            .show(ui.ctx(), |ui| frame.show(ui, |ui| ui.label(egui::RichText::new(note.as_str()).color(p.text))));
+        if shown.response.clicked() {
+            self.popup = None;
+        }
+    }
+
     /// The text of every open file.
     fn open_texts(&self) -> Vec<index::Open> {
         let text = |t: &editor::Doc| Some((t.path()?.to_path_buf(), t.buffer.rope().clone(), t.buffer.is_modified()));
@@ -572,18 +611,30 @@ impl App {
         self.rename = None;
         self.exact = None;
         packs::reload(self.store.dir());
+        snippets::reload(self.store.dir());
         self.servers.reload();
         for tab in &mut self.tabs {
             tab.repack();
             tab.set_problems(Vec::new());
         }
-        let skipped = packs::broken().len();
+        let skipped = packs::broken().len() + snippets::broken().len();
         let skipped = if skipped == 0 {
             String::new()
         } else {
-            format!(" {skipped} skipped: see Languages in the settings.")
+            format!(" {skipped} with problems: see Languages in the settings.")
         };
-        self.say(format!("Read {} language packs.{skipped}", packs::count()));
+        self.pop(format!("Read {} language packs and {} snippets.{skipped}", packs::count(), snippets::count()));
+    }
+
+    /// Show the folder of the user's snippets in Explorer, made first if need be.
+    fn open_snippets_folder(&mut self) {
+        let Some(dir) = self.store.dir().map(|d| d.join(snippets::FOLDER)) else {
+            return;
+        };
+        let shown = std::fs::create_dir_all(&dir).and_then(|()| files::show_in_explorer(&dir, true));
+        if let Err(e) = shown {
+            self.error = Some(format!("Couldn't open the folder of your snippets: {e}"));
+        }
     }
 
     /// Look up where the name at the caret is defined, or used.
@@ -1010,6 +1061,8 @@ impl App {
                 | Command::EditorPage
                 | Command::Languages
                 | Command::ReloadPacks
+                | Command::SnippetsFolder
+                | Command::ImportTheme
                 | Command::ZoomIn
                 | Command::ZoomOut
                 | Command::ZoomReset
@@ -1154,6 +1207,10 @@ impl App {
             Command::UndoChanges => self.undo_changes(),
             Command::History => self.show_window(Tool::History),
             Command::Appearance => self.open_page(welcome::Section::Appearance),
+            Command::ImportTheme => {
+                self.open_page(welcome::Section::Appearance);
+                self.welcome.look.import(&mut self.look);
+            }
             Command::EditorPage => self.open_page(welcome::Section::Editor),
             Command::Languages => self.open_page(welcome::Section::Languages),
             Command::ReloadPacks => self.reload_packs(),
@@ -1177,6 +1234,13 @@ impl App {
                     ctx.request_repaint();
                 }
             }
+            Command::Snippets => {
+                if let Some(doc) = doc {
+                    self.complete.request_snippets(doc);
+                    ctx.request_repaint();
+                }
+            }
+            Command::SnippetsFolder => self.open_snippets_folder(),
             Command::Edit(edit) => {
                 if let Some(error) = doc.and_then(|d| d.run(edit)) {
                     self.error = Some(error);
@@ -2079,6 +2143,7 @@ impl eframe::App for App {
         ui.input(|i| self.frames.next(frame.info().cpu_usage, i, indexing));
         self.tick_capture(ui);
         self.palette = self.look.palette();
+        self.show_popup(ui);
         let now = (self.palette, self.look.corners);
         if self.applied != Some(now) {
             ui.ctx().set_global_style(codecraft_theme::style(&now.0, now.1));
